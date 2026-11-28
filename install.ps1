@@ -45,6 +45,8 @@ if ([string]::IsNullOrWhiteSpace($commonDesktopDirectory)) {
 $desktopShortcut = Join-Path $commonDesktopDirectory "blackshard.lnk"
 $dataDirectory = Join-Path $env:ProgramData "blackshard"
 $amsiClsid = "{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"
+$runKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run"
+$notificationRunValue = "blackshard-notification-agent"
 $serviceRegistryPath = "HKLM:\System\CurrentControlSet\Services\$driverName"
 # Safe Mode starts only the drivers and services listed here. Without an entry, rebooting into Safe
 # Mode is a way around blackshard; some ransomware does exactly that.
@@ -243,6 +245,10 @@ function Remove-blackshardInstallation {
         & reg.exe delete "HKLM\Software\Microsoft\AMSI\Providers\$amsiClsid" /f "/reg:$registryView" 2>$null | Out-Null
         & reg.exe delete "HKLM\Software\Classes\CLSID\$amsiClsid" /f "/reg:$registryView" 2>$null | Out-Null
     }
+    Remove-ItemProperty -Path $runKey -Name $notificationRunValue -ErrorAction SilentlyContinue
+    Get-Process -Name "blackshard-service" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.Equals($destinationService, [StringComparison]::OrdinalIgnoreCase) } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
 
     # The minifilter refuses to unload, so a loaded one is only marked for deletion here and its
     # file moved aside: it does not load at the next restart, and Windows removes both then.
@@ -530,6 +536,12 @@ foreach ($safeBootRoot in $safeBootRoots) {
         New-Item -Path (Join-Path $safeBootRoot $driverName) -Value "Driver" -Force | Out-Null
     }
 }
+
+# The notification helper pops up a warning when a threat is stopped. It starts at every sign-in,
+# through the windowless UI program so no console flashes up. The driver guards this value while
+# the service runs, so it is written before the service starts.
+New-ItemProperty -Path $runKey -Name $notificationRunValue `
+    -Value "`"$destinationUi`" --notification-agent" -PropertyType String -Force | Out-Null
 Start-Service -Name $protectionServiceName
 
 $serviceRunning = $false

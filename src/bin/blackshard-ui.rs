@@ -28,6 +28,7 @@ const SELF_TEST_ARGUMENT: &str = "--blackshard-self-test-open";
 const VALIDATE_RELEASE_CONFIGURATION_ARGUMENT: &str = "--validate-release-configuration";
 const VERIFY_DEFINITION_UPDATE_ARGUMENT: &str = "--verify-definition-update";
 const EVALUATE_CORPUS_ARGUMENT: &str = "--evaluate-corpus";
+const NOTIFICATION_AGENT_ARGUMENT: &str = "--notification-agent";
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const HEALTH_STALE_AFTER_SECONDS: i64 = 10;
 
@@ -368,6 +369,7 @@ fn apply_service_health(runtime: &SharedUiState, health: ServiceHealthSnapshot) 
 
     state.engine_version = health.product_version;
     state.freshclam_version = health.definition_database_version.clone();
+    state.notification_agent_seen_at = health.notification_agent_seen_at;
     state.realtime_scanned_files = health.counters.scanned;
     state.realtime_blocked_files = health.counters.blocked_replies;
     state.realtime_bypassed_requests = health
@@ -671,6 +673,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(exit_code) = corpus_evaluation_exit_code() {
         std::process::exit(exit_code);
     }
+    // The sign-in Run key starts the notification helper through this windowless program: the
+    // helper is the service program, which would otherwise open a console window to run in.
+    if std::env::args().nth(1).as_deref() == Some(NOTIFICATION_AGENT_ARGUMENT) {
+        std::process::exit(match ui::start_notification_agent() {
+            Ok(()) => 0,
+            Err(_) => 1,
+        });
+    }
     run_ui().inspect_err(|error| show_startup_error(&error.to_string()))
 }
 
@@ -742,6 +752,7 @@ mod tests {
             counters: service::ServiceCounters::default(),
             definition_database_version: Some("1".to_owned()),
             tier: blackshard::readiness::ProtectionTier::Kernel,
+            notification_agent_seen_at: Some(now),
         };
 
         apply_service_health(&runtime, health);
@@ -774,6 +785,7 @@ mod tests {
             counters: service::ServiceCounters::default(),
             definition_database_version: Some("1".to_owned()),
             tier: blackshard::readiness::ProtectionTier::Kernel,
+            notification_agent_seen_at: None,
         };
 
         apply_service_health(&runtime, health);

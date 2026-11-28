@@ -7,6 +7,22 @@ changes are listed here, newest first.
 ## Unreleased
 
 ### Security
+- While the service runs, the driver lets no other process, administrators included, change
+  blackshard's own files: settings (so no exclusion can be slipped in), history, quarantine,
+  signatures and the status the UI shows, under ProgramData, and the programs under Program Files
+  (so the UI cannot be swapped for one that always says all is well, nor given a DLL to load).
+  Renaming or linking files into those folders is refused too. Reading stays open. Installing
+  and uninstalling stop the service first, which lifts this as it does the registry protection.
+- No other process may inject into, freeze or borrow handles from blackshard's UI or its
+  notification helper, so a sample cannot make the real window show a clean machine or keep a
+  warning from popping up. Copying the service's handles is refused as well: a copy of its port
+  to the driver would have let another process answer the driver's questions in its place.
+- The AMSI provider's registration and COM class, and the notification helper's Run value, are
+  guarded like the service's registry keys, so script scanning and pop-up warnings cannot be
+  switched off quietly.
+- The status page shows whether pop-up warnings are running. The service sees the notification
+  helper poll through the control pipe, which only answers blackshard's own programs; if it stops,
+  the row turns red and the UI starts it again.
 - blackshard also starts in Safe Mode (with and without networking), so rebooting into Safe Mode
   no longer gets around it, and those Safe Mode entries are protected like its service keys.
 - More ways of destroying a protected document now count as modifications, and the original is
@@ -150,6 +166,9 @@ changes are listed here, newest first.
   scripts only, which AMSI still hands it, and CI's clean files include that DLL.
 - A suspicious file that was only observed, not blocked, was recorded as blocked, so it raised a
   "threat blocked" notification and counted as a blocked threat.
+- Installs with `install.ps1` never started the notification helper, so nothing popped up when a
+  threat was stopped. It now starts at every sign-in, through the windowless UI program, which the
+  MSI uses too instead of the console-subsystem service program.
 - Every service start put blackshard's own harmless self-test file in quarantine, counted it as a
   blocked threat and wrote two "detection" entries to the activity list. The driver still blocks
   the test file, which is the test; it is no longer quarantined, counted or listed. The

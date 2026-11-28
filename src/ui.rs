@@ -130,6 +130,8 @@ pub struct UiRuntimeState {
     pub engine_version: String,
     /// The ClamAV daily database version the service has loaded; `None` until it has one.
     pub freshclam_version: Option<String>,
+    /// When the notification helper last polled the service, as the service saw it.
+    pub notification_agent_seen_at: Option<DateTime<Utc>>,
     pub attention: Option<String>,
     pub readiness: Option<crate::readiness::ReadinessState>,
 }
@@ -154,6 +156,7 @@ impl Default for UiRuntimeState {
             update_check_requested: false,
             engine_version: crate::product_version(),
             freshclam_version: None,
+            notification_agent_seen_at: None,
             attention: None,
             readiness: None,
         }
@@ -253,6 +256,9 @@ pub struct BlackshardApp {
     /// When to repaint the desktop again: the service freezes what started during the pause on
     /// the hunt's own thread, a moment after the hunt starts.
     turbo_repaint_at: Option<Instant>,
+    /// When this window last started the notification helper, so a helper that keeps dying is
+    /// not restarted in a tight loop.
+    last_agent_start: Option<Instant>,
     /// Until when to keep asking the service whether a pause sent through the administrator
     /// prompt took effect.
     pause_watch_until: Option<Instant>,
@@ -328,6 +334,7 @@ impl BlackshardApp {
             settings_save_at: None,
             turbo_pending: false,
             turbo_repaint_at: None,
+            last_agent_start: None,
             pause_watch_until: None,
             pause_poll_at: Instant::now(),
             page: Page::Dashboard,
@@ -892,6 +899,31 @@ impl BlackshardApp {
         });
     }
 
+    /// Restarts the notification helper when the service has not heard from it, at most once a
+    /// minute. Something that ends it, or keeps it from starting, is undone while this window is
+    /// open, and the status page says so meanwhile.
+    fn keep_notification_agent_running(&mut self, runtime: &UiRuntimeState) {
+        const RESTART_INTERVAL: Duration = Duration::from_secs(60);
+        let service_answering = matches!(
+            runtime.protection,
+            ProtectionStatus::Active | ProtectionStatus::Paused | ProtectionStatus::Degraded(_)
+        );
+        if !self.settings_loaded
+            || !self.settings.notify_on_detection
+            || !service_answering
+            || notification_agent_running(runtime.notification_agent_seen_at, Utc::now())
+            || self
+                .last_agent_start
+                .is_some_and(|started| started.elapsed() < RESTART_INTERVAL)
+        {
+            return;
+        }
+        self.last_agent_start = Some(Instant::now());
+        if let Err(error) = start_notification_agent() {
+            log::warn!("Could not start the notification helper: {error}");
+        }
+    }
+
     fn render_notice(&mut self, ui: &mut egui::Ui) {
         let Some(notice) = &self.notice else {
             return;
@@ -1057,6 +1089,15 @@ impl BlackshardApp {
                 ui,
                 "blackshard rules",
                 definition_label(&runtime.definitions),
+            );
+            health_row(
+                ui,
+                "pop-up warnings",
+                notification_label(
+                    self.settings.notify_on_detection,
+                    runtime.notification_agent_seen_at,
+                    Utc::now(),
+                ),
             );
             ui.add_space(10.0);
 
@@ -1860,6 +1901,7 @@ impl eframe::App for BlackshardApp {
         }
 
         start_global_turbo_hotkey(ctx);
+        self.keep_notification_agent_running(&runtime);
         if ctx.input(|input| {
             input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::T)
         }) || GLOBAL_TURBO.swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -2501,6 +2543,48 @@ fn certification_label(status: &CertificationStatus) -> (String, Color32) {
     }
 }
 
+/// How long after its last poll the notification helper counts as gone. It polls every 2 s.
+const NOTIFICATION_AGENT_STALE_SECONDS: i64 = 20;
+
+fn notification_agent_running(seen_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    seen_at.is_some_and(|seen| (now - seen).num_seconds() < NOTIFICATION_AGENT_STALE_SECONDS)
+}
+
+/// Whether a threat stopped while this window is closed would still pop up a warning. A program
+/// that ends the helper, or keeps it from starting, shows up here instead of going unnoticed.
+fn notification_label(
+    enabled: bool,
+    seen_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> (String, Color32) {
+    if !enabled {
+        ("off in settings".to_owned(), MUTED)
+    } else if notification_agent_running(seen_at, now) {
+        ("on".to_owned(), OK)
+    } else {
+        ("not running; starting them again".to_owned(), ALARM)
+    }
+}
+
+/// Starts the notification helper (the service program, in its `--notification-agent` mode)
+/// without a console window. A copy already running keeps its place and the new one exits.
+pub fn start_notification_agent() -> std::io::Result<()> {
+    let helper = std::env::current_exe()?.with_file_name("blackshard-service.exe");
+    let mut command = std::process::Command::new(helper);
+    command
+        .arg("--notification-agent")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.spawn().map(|_| ())
+}
+
 /// The ClamAV signature database, which the service downloads and loads on its own schedule.
 fn clamav_label(daily_version: Option<&str>) -> (String, Color32) {
     match daily_version {
@@ -2800,6 +2884,21 @@ mod tests {
     fn an_absent_driver_is_not_reported_in_red_when_none_is_installed() {
         assert_eq!(driver_label(&DriverStatus::NotRequired).1, ATTENTION);
         assert_eq!(driver_label(&DriverStatus::NotInstalled).1, ALARM);
+    }
+
+    #[test]
+    fn missing_pop_up_warnings_are_shown_in_red() {
+        let now = Utc::now();
+        assert_eq!(
+            notification_label(true, Some(now - chrono::Duration::seconds(3)), now),
+            ("on".to_owned(), OK)
+        );
+        assert_eq!(notification_label(true, None, now).1, ALARM);
+        assert_eq!(
+            notification_label(true, Some(now - chrono::Duration::seconds(60)), now).1,
+            ALARM
+        );
+        assert_eq!(notification_label(false, None, now).1, MUTED);
     }
 
     #[test]

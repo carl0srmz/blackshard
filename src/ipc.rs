@@ -39,6 +39,23 @@ const MAX_WIRE_TEXT_CHARS: usize = 512;
 /// Written into a detection's details when the driver accepted a block; see `sanitize_event`.
 pub const BLOCK_ACCEPTED_TOKEN: &str = "block_reply_accepted=true";
 
+/// When the notification helper last polled for news, in Unix seconds; 0 before it ever has.
+/// Only a caller the pipe identified as that helper updates it.
+static NOTIFICATION_AGENT_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// When the notification helper last polled the service, if it has since the service started.
+pub fn notification_agent_last_seen() -> Option<DateTime<Utc>> {
+    match NOTIFICATION_AGENT_SEEN.load(Ordering::Acquire) {
+        0 => None,
+        seconds => DateTime::from_timestamp(seconds, 0),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn record_notification_agent_poll() {
+    NOTIFICATION_AGENT_SEEN.store(Utc::now().timestamp(), Ordering::Release);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestEnvelope {
@@ -1743,6 +1760,9 @@ mod windows_transport {
                     .into_iter()
                     .map(|event| sanitize_event(event, caller.elevated_admin))
                     .collect();
+                if caller.component == TrustedClientComponent::NotificationAgent {
+                    record_notification_agent_poll();
+                }
                 Ok(RpcResponse::Activity { events })
             }
             RpcCommand::ClearActivity => {

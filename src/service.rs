@@ -108,6 +108,11 @@ pub struct ServiceHealthSnapshot {
     /// by an older build is not mistaken for a driverless install.
     #[serde(default)]
     pub tier: crate::readiness::ProtectionTier,
+    /// When the notification helper, the process that pops up a warning when a threat is
+    /// stopped, last asked for news. Seen through the control pipe, which only answers
+    /// blackshard's own programs, so a stand-in cannot fake it.
+    #[serde(default)]
+    pub notification_agent_seen_at: Option<DateTime<Utc>>,
 }
 
 impl ServiceHealthSnapshot {
@@ -132,6 +137,7 @@ impl ServiceHealthSnapshot {
             readiness: Some(crate::readiness::ReadinessState::Starting),
             definition_database_version: None,
             tier: crate::readiness::ProtectionTier::default(),
+            notification_agent_seen_at: None,
         }
     }
 }
@@ -914,6 +920,7 @@ mod windows_service_host {
 
             if changed || last_health_write.elapsed() >= HEALTH_WRITE_INTERVAL {
                 snapshot.updated_at = Utc::now();
+                snapshot.notification_agent_seen_at = crate::ipc::notification_agent_last_seen();
                 snapshot.counters =
                     counter_snapshot(&counters, &protection, &mut snapshot.last_error);
                 write_health_best_effort(&health_path, &snapshot, &history);
