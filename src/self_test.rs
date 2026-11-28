@@ -10,6 +10,18 @@ use uuid::Uuid;
 pub const PAYLOAD: &[u8] =
     b"BLACKSHARD-HARMLESS-SELF-TEST-V2\nThis file contains no executable code.\n";
 
+/// The SHA-256 of [`PAYLOAD`], lower-case hex, as detection reports give file hashes.
+pub fn payload_sha256() -> &'static str {
+    use sha2::Digest;
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| hex::encode(sha2::Sha256::digest(PAYLOAD)))
+}
+
+/// Whether a scanned file is blackshard's own harmless test file, by its exact content.
+pub fn is_payload(sha256: Option<&str>) -> bool {
+    sha256.is_some_and(|hash| hash.eq_ignore_ascii_case(payload_sha256()))
+}
+
 /// Runs whichever self-test the active protection tier can actually satisfy.
 ///
 /// The kernel tier proves enforcement end to end by having the driver block a real open. Without a
@@ -79,6 +91,16 @@ pub fn run_self_test() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_payload_is_recognised_by_its_hash_and_nothing_else_is() {
+        let engine = DetectionEngine::builtin().unwrap();
+        let report = engine.scan_bytes(PAYLOAD);
+        assert!(is_payload(report.sha256.as_deref()));
+        assert!(is_payload(Some(&payload_sha256().to_ascii_uppercase())));
+        assert!(!is_payload(None));
+        assert!(!is_payload(Some(&"0".repeat(64))));
+    }
 
     #[test]
     fn the_detection_self_test_convicts_the_payload() {

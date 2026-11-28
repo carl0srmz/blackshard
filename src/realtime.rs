@@ -763,6 +763,17 @@ pub(crate) fn realtime_worker(
             report.risk_score as u32,
         );
 
+        // blackshard's own harmless test file, opened by the service's start-up self-test and the
+        // "run the harmless protection test" button. The block just sent is the test; nothing
+        // else applies. Quarantined, counted and recorded like a threat, it put a test file in
+        // quarantine and a "threat blocked" on the status page at every start.
+        if crate::self_test::is_payload(report.sha256.as_deref()) {
+            log::info!(
+                "Blocked the harmless self-test file {path:?} (reply accepted: {reply_accepted})"
+            );
+            continue;
+        }
+
         // No process is terminated here. For an open, the requester only read the file and may
         // well be innocent: Explorer drawing an icon, the indexer, a browser checking a download.
         // For an execution, denying the image section already stops the program, and the process
@@ -855,13 +866,23 @@ pub(crate) fn realtime_worker(
             }
         }
 
-        if report.verdict != DetectionVerdict::Clean {
+        // A file that could not be scanned and was let through is not a detection: an updater's
+        // half-written download or a locked file. It goes to the service log; the activity list
+        // records it only when it was blocked for it.
+        let unscanned_and_allowed = report.verdict == DetectionVerdict::Error && !blocked;
+        if unscanned_and_allowed {
+            log::warn!(
+                "Real-time scan of {path:?} failed and it was allowed: {}",
+                report.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+        if report.verdict != DetectionVerdict::Clean && !unscanned_and_allowed {
             let mut event = SecurityEvent::new(
                 EventKind::Detection,
                 match report.verdict {
                     DetectionVerdict::Malicious => "Real-time malicious file detected",
                     DetectionVerdict::Suspicious => "Real-time suspicious file observed",
-                    DetectionVerdict::Error => "Real-time scan failed",
+                    DetectionVerdict::Error => "Real-time scan failed; blocked",
                     DetectionVerdict::Clean => unreachable!(),
                 },
             );
