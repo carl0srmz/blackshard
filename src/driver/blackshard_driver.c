@@ -78,14 +78,16 @@
 
 //
 // The UI and the notification helper show the user what blackshard found. Another process may
-// not inject into them, freeze them or borrow their handles, so a sample cannot make the real
-// window say all is well or keep a warning from appearing. Ending them stays allowed: Windows does
-// it at sign-out, and a window that vanishes is not reassuring. A process younger than the grace
-// period is left alone while whoever started it finishes setting it up.
+// not inject into them or freeze them, so a sample cannot make the real window say all is well
+// or keep a warning from appearing. Ending them stays allowed: Windows does it at sign-out, and a
+// window that vanishes is not reassuring. Handle duplication stays allowed too: the elevation
+// service hands the UI its elevated helper's process handle that way, and every administrator
+// action the UI asks for goes through it. A process younger than the grace period is left alone
+// while whoever started it finishes setting it up.
 //
 #define BLACKSHARD_DENIED_COMPANION_PROCESS_ACCESS \
     (PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_SUSPEND_RESUME | \
-     PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE)
+     PROCESS_CREATE_THREAD)
 #define BLACKSHARD_DENIED_COMPANION_THREAD_ACCESS \
     (THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT)
 #define BLACKSHARD_MAX_COMPANIONS 32
