@@ -898,6 +898,7 @@ fn analyze_pe(
 
     let mut entry_section_found = pe.entry == 0;
     let mut executable_high_entropy = false;
+    let mut high_entropy_sections = Vec::new();
     let mut packed_section_name = false;
     let mut last_raw_end = 0usize;
 
@@ -977,15 +978,37 @@ fn analyze_pe(
             let entropy = shannon_entropy(&bytes[raw_start..raw_end]);
             if entropy >= HIGH_ENTROPY_THRESHOLD {
                 executable_high_entropy = true;
-                push_evidence(
-                    evidence,
-                    "pe.high_entropy_executable_section",
-                    EvidenceSeverity::Medium,
-                    15,
-                    format!("executable section {name:?} has high entropy ({entropy:.2})"),
-                );
+                high_entropy_sections.push(format!("{name:?} ({entropy:.2})"));
             }
         }
+    }
+
+    //
+    // Encrypted code is one fact however many sections it spans. Counted per section, Windows'
+    // own license driver (ClipSp.sys, four encrypted sections) reached the suspicious threshold on
+    // entropy alone, which never convicts anything by itself.
+    //
+    if !high_entropy_sections.is_empty() {
+        push_evidence(
+            evidence,
+            "pe.high_entropy_executable_section",
+            EvidenceSeverity::Medium,
+            15,
+            format!(
+                "executable section{} {} {} high entropy",
+                if high_entropy_sections.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                high_entropy_sections.join(", "),
+                if high_entropy_sections.len() == 1 {
+                    "has"
+                } else {
+                    "have"
+                }
+            ),
+        );
     }
 
     if !entry_section_found {
@@ -1863,6 +1886,19 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_code_in_several_sections_counts_once() {
+        let report = ScanEngine::default().scan_bytes(&pe_with_encrypted_sections(4));
+        let entropy_evidence: Vec<_> = report
+            .evidence
+            .iter()
+            .filter(|item| item.code == "pe.high_entropy_executable_section")
+            .collect();
+        assert_eq!(entropy_evidence.len(), 1, "{:?}", report.evidence);
+        assert_ne!(report.verdict, Verdict::Suspicious, "{:?}", report.evidence);
+        assert_ne!(report.verdict, Verdict::Malicious);
+    }
+
+    #[test]
     fn benign_powershell_is_clean_and_content_classified() {
         let script = b"param($Name)\r\nWrite-Output \"Hello $Name\"\r\n";
         let report = ScanEngine::default().scan_bytes(script);
@@ -2310,6 +2346,54 @@ mod tests {
             chunk.copy_from_slice(&generated[..chunk.len()]);
         }
         output
+    }
+
+    /// A 64-bit image whose only peculiarity is `count` read-only code sections full of
+    /// random-looking bytes, as Microsoft's own obfuscated drivers have.
+    fn pe_with_encrypted_sections(count: usize) -> Vec<u8> {
+        const HEADERS: usize = 0x400;
+        const SECTION: usize = 0x1000;
+        let mut bytes = vec![0u8; HEADERS + count * SECTION];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+
+        let coff = 0x84;
+        bytes[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&(count as u16).to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&0xf0u16.to_le_bytes());
+        bytes[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+
+        let optional = coff + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[optional + 16..optional + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[optional + 20..optional + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[optional + 24..optional + 32]
+            .copy_from_slice(&0x0000_0001_4000_0000u64.to_le_bytes());
+        bytes[optional + 32..optional + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[optional + 36..optional + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[optional + 56..optional + 60]
+            .copy_from_slice(&(((count + 1) * SECTION) as u32).to_le_bytes());
+        bytes[optional + 60..optional + 64].copy_from_slice(&(HEADERS as u32).to_le_bytes());
+        bytes[optional + 68..optional + 70].copy_from_slice(&3u16.to_le_bytes());
+        bytes[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let table = optional + 0xf0;
+        let random = deterministic_high_entropy(SECTION);
+        for index in 0..count {
+            let header = table + index * 40;
+            let name = format!("pagewx{index}");
+            bytes[header..header + name.len()].copy_from_slice(name.as_bytes());
+            let virtual_address = ((index + 1) * SECTION) as u32;
+            let raw = HEADERS + index * SECTION;
+            bytes[header + 8..header + 12].copy_from_slice(&(SECTION as u32).to_le_bytes());
+            bytes[header + 12..header + 16].copy_from_slice(&virtual_address.to_le_bytes());
+            bytes[header + 16..header + 20].copy_from_slice(&(SECTION as u32).to_le_bytes());
+            bytes[header + 20..header + 24].copy_from_slice(&(raw as u32).to_le_bytes());
+            bytes[header + 36..header + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+            bytes[raw..raw + SECTION].copy_from_slice(&random);
+        }
+        bytes
     }
 
     fn minimal_pe(writable_executable: bool, high_entropy: bool, section_name: &str) -> Vec<u8> {
