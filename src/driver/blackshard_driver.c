@@ -51,6 +51,9 @@
 #ifndef PROCESS_SUSPEND_RESUME
 #define PROCESS_SUSPEND_RESUME 0x0800
 #endif
+#ifndef PROCESS_DUP_HANDLE
+#define PROCESS_DUP_HANDLE 0x0040
+#endif
 #ifndef THREAD_TERMINATE
 #define THREAD_TERMINATE 0x0001
 #endif
@@ -63,13 +66,39 @@
 
 //
 // Rights other processes, administrators included, never get on the service: enough to kill,
-// freeze or inject into it. Its threads are covered too, or killing each thread would do.
+// freeze or inject into it. Its threads are covered too, or killing each thread would do. Copying
+// its handles is refused as well: a copy of its port to this driver would let another process
+// answer the driver's questions in its place.
 //
 #define BLACKSHARD_DENIED_PROCESS_ACCESS \
     (PROCESS_TERMINATE | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | \
-     PROCESS_SUSPEND_RESUME | PROCESS_CREATE_THREAD)
+     PROCESS_SUSPEND_RESUME | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE)
 #define BLACKSHARD_DENIED_THREAD_ACCESS \
     (THREAD_TERMINATE | THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT)
+
+//
+// The UI and the notification helper show the user what blackshard found. Another process may
+// not inject into them, freeze them or borrow their handles, so a sample cannot make the real
+// window say all is well or keep a warning from appearing. Ending them stays allowed: Windows does
+// it at sign-out, and a window that vanishes is not reassuring. A process younger than the grace
+// period is left alone while whoever started it finishes setting it up.
+//
+#define BLACKSHARD_DENIED_COMPANION_PROCESS_ACCESS \
+    (PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_SUSPEND_RESUME | \
+     PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE)
+#define BLACKSHARD_DENIED_COMPANION_THREAD_ACCESS \
+    (THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT)
+#define BLACKSHARD_MAX_COMPANIONS 32
+#define BLACKSHARD_COMPANION_GRACE_100NS (2LL * 10000000LL)
+
+//
+// Opening one of blackshard's own files with any of these could change it. MAXIMUM_ALLOWED is
+// counted because it grants whatever the file's ACL allows, write included.
+//
+#define BLACKSHARD_FILE_CHANGE_ACCESS \
+    (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | \
+     FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL | \
+     MAXIMUM_ALLOWED)
 
 #define BLACKSHARD_EXECUTE_TIMEOUT_MS 30000LL
 #define BLACKSHARD_PROTECTED_TIMEOUT_MS 5000LL
@@ -221,6 +250,11 @@ typedef struct _BLACKSHARD_DATA {
     volatile LONG OperationalPhase;
     volatile LONG EverReady;
     PFLT_VOLUME SystemVolume;
+    //
+    // The UI and notification-helper processes running from blackshard's folder, each holding a
+    // reference until it exits. Slots are claimed and freed with compare-exchange.
+    //
+    PEPROCESS volatile Companions[BLACKSHARD_MAX_COMPANIONS];
 } BLACKSHARD_DATA, *PBLACKSHARD_DATA;
 
 C_ASSERT(FIELD_OFFSET(BLACKSHARD_NOTIFICATION, FilePath) == 24);
@@ -451,6 +485,72 @@ BlackshardGetOrCreateStreamContext (
     _Outptr_ PBLACKSHARD_STREAM_CONTEXT *ReturnedContext
     );
 
+BOOLEAN
+BlackshardGuardsOwnObjects (
+    VOID
+    );
+
+BOOLEAN
+BlackshardIsOwnRelativePath (
+    _In_ PCUNICODE_STRING Relative
+    );
+
+BOOLEAN
+BlackshardIsOwnFileName (
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ PFLT_FILE_NAME_INFORMATION NameInfo
+    );
+
+BOOLEAN
+BlackshardRequestIsForOwnFile (
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects
+    );
+
+BOOLEAN
+BlackshardRefusesOwnFileOpen (
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects
+    );
+
+BOOLEAN
+BlackshardRefusesOwnFileChange (
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ FILE_INFORMATION_CLASS InformationClass
+    );
+
+BOOLEAN
+BlackshardIsOwnImage (
+    _In_ PPS_CREATE_NOTIFY_INFO CreateInfo
+    );
+
+VOID
+BlackshardGuardCompanion (
+    _In_ PEPROCESS Process
+    );
+
+VOID
+BlackshardForgetCompanion (
+    _In_ PEPROCESS Process
+    );
+
+VOID
+BlackshardForgetAllCompanions (
+    VOID
+    );
+
+BOOLEAN
+BlackshardIsGuardedCompanion (
+    _In_ PEPROCESS Process
+    );
+
+BOOLEAN
+BlackshardIsProtectedRegistryValue (
+    _In_ PCUNICODE_STRING KeyName,
+    _In_opt_ PCUNICODE_STRING ValueName
+    );
+
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, BlackshardUnload)
 #pragma alloc_text(PAGE, BlackshardPortConnect)
@@ -471,6 +571,14 @@ BlackshardGetOrCreateStreamContext (
 #pragma alloc_text(PAGE, BlackshardUnregisterProcessNotifications)
 #pragma alloc_text(PAGE, BlackshardProcessNotify)
 #pragma alloc_text(PAGE, BlackshardEvaluateTruncatingOpen)
+#pragma alloc_text(PAGE, BlackshardIsOwnRelativePath)
+#pragma alloc_text(PAGE, BlackshardIsOwnFileName)
+#pragma alloc_text(PAGE, BlackshardRequestIsForOwnFile)
+#pragma alloc_text(PAGE, BlackshardRefusesOwnFileOpen)
+#pragma alloc_text(PAGE, BlackshardRefusesOwnFileChange)
+#pragma alloc_text(PAGE, BlackshardIsOwnImage)
+#pragma alloc_text(PAGE, BlackshardForgetAllCompanions)
+#pragma alloc_text(PAGE, BlackshardIsProtectedRegistryValue)
 
 CONST FLT_CONTEXT_REGISTRATION Contexts[] = {
     {
@@ -807,6 +915,7 @@ BlackshardUnload (
 
     BlackshardUnregisterProcessNotifications();
     BlackshardUnregisterSelfProtection();
+    BlackshardForgetAllCompanions();
 
     if (gBlackshardData.ServerPort != NULL) {
         FltCloseCommunicationPort(gBlackshardData.ServerPort);
@@ -837,10 +946,18 @@ BlackshardPreCreate (
     UCHAR createDisposition;
     ACCESS_MASK desiredAccess;
 
-    UNREFERENCED_PARAMETER(FltObjects);
-
     if (CompletionContext != NULL) {
         *CompletionContext = NULL;
+    }
+
+    //
+    // Before anything else, and for folders and rename targets too: nobody but the service
+    // changes blackshard's own files while it runs.
+    //
+    if (BlackshardRefusesOwnFileOpen(Data, FltObjects)) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
     }
 
     if (Data->RequestorMode != UserMode ||
@@ -1218,6 +1335,16 @@ BlackshardPreSetInformation (
             FALSE
             );
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    //
+    // Deleting, renaming, shrinking or linking one of blackshard's own files, or renaming or
+    // linking another file into its folders, through a handle the open checks did not see.
+    //
+    if (BlackshardRefusesOwnFileChange(Data, FltObjects, informationClass)) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
     }
 
     block = BlackshardEvaluateOpenedObject(
@@ -1970,6 +2097,382 @@ BlackshardNameContainsInsensitive (
     return FALSE;
 }
 
+//
+// blackshard's own folders, from the root of the system volume. Under ProgramData: settings
+// (exclusions among them), history, quarantine, signatures, keys and the status the UI shows.
+// Under Program Files: the programs, so the UI cannot be swapped for one that always says all is
+// well, nor given a DLL to load.
+//
+static const UNICODE_STRING BlackshardOwnFolders[] = {
+    RTL_CONSTANT_STRING(L"\\ProgramData\\blackshard"),
+    RTL_CONSTANT_STRING(L"\\Program Files\\blackshard")
+};
+
+BOOLEAN
+BlackshardGuardsOwnObjects (
+    VOID
+    )
+{
+    //
+    // While the service is connected and has not said it is stopping. An install or uninstall
+    // stops it first, through the service manager, and then may change everything.
+    //
+    return (BOOLEAN)(
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&gBlackshardData.ClientProcess,
+            NULL,
+            NULL
+            ) != NULL &&
+        BlackshardSelfProtectionActive()
+        );
+}
+
+BOOLEAN
+BlackshardIsOwnRelativePath (
+    _In_ PCUNICODE_STRING Relative
+    )
+{
+    ULONG index;
+    USHORT folderCharacters;
+    WCHAR next;
+
+    PAGED_CODE();
+
+    for (index = 0; index < RTL_NUMBER_OF(BlackshardOwnFolders); index++) {
+        if (!RtlPrefixUnicodeString(&BlackshardOwnFolders[index], Relative, TRUE)) {
+            continue;
+        }
+        //
+        // The folder itself, a file in it, or one of its streams; not a sibling that only
+        // starts with the same name.
+        //
+        if (Relative->Length == BlackshardOwnFolders[index].Length) {
+            return TRUE;
+        }
+        folderCharacters = (USHORT)(BlackshardOwnFolders[index].Length / sizeof(WCHAR));
+        next = Relative->Buffer[folderCharacters];
+        if (next == L'\\' || next == L':') {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+BOOLEAN
+BlackshardIsOwnFileName (
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ PFLT_FILE_NAME_INFORMATION NameInfo
+    )
+{
+    UNICODE_STRING relative;
+
+    PAGED_CODE();
+
+    if (gBlackshardData.SystemVolume != NULL &&
+        FltObjects->Volume != gBlackshardData.SystemVolume) {
+        return FALSE;
+    }
+    if (NameInfo->Name.Length <= NameInfo->Volume.Length) {
+        return FALSE;
+    }
+    relative.Buffer = NameInfo->Name.Buffer + NameInfo->Volume.Length / sizeof(WCHAR);
+    relative.Length = (USHORT)(NameInfo->Name.Length - NameInfo->Volume.Length);
+    relative.MaximumLength = relative.Length;
+    return BlackshardIsOwnRelativePath(&relative);
+}
+
+BOOLEAN
+BlackshardRequestIsForOwnFile (
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects
+    )
+{
+    PFLT_FILE_NAME_INFORMATION nameInfo;
+    BOOLEAN own;
+
+    PAGED_CODE();
+
+    //
+    // The normalized name has short names expanded, so PROGRA~3\BLACKS~1 is recognised. If the
+    // name cannot be had at all the request is let through: refusing every open whose name a
+    // file system will not give would break Windows, not just a sample.
+    //
+    nameInfo = NULL;
+    if (!NT_SUCCESS(FltGetFileNameInformation(
+            Data,
+            FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+            &nameInfo
+            )) &&
+        !NT_SUCCESS(FltGetFileNameInformation(
+            Data,
+            FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT,
+            &nameInfo
+            ))) {
+        return FALSE;
+    }
+    own = (BOOLEAN)(
+        NT_SUCCESS(FltParseFileNameInformation(nameInfo)) &&
+        BlackshardIsOwnFileName(FltObjects, nameInfo)
+        );
+    FltReleaseFileNameInformation(nameInfo);
+    return own;
+}
+
+BOOLEAN
+BlackshardRefusesOwnFileOpen (
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects
+    )
+{
+    PEPROCESS service;
+    ACCESS_MASK desiredAccess;
+    UCHAR createDisposition;
+
+    PAGED_CODE();
+
+    if (Data->RequestorMode != UserMode ||
+        Data->Iopb->Parameters.Create.SecurityContext == NULL ||
+        !BlackshardGuardsOwnObjects() ||
+        KeAreAllApcsDisabled() ||
+        IoGetTopLevelIrp() != NULL) {
+        return FALSE;
+    }
+    service = (PEPROCESS)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&gBlackshardData.ClientProcess,
+        NULL,
+        NULL
+        );
+    if (service != NULL && FltGetRequestorProcess(Data) == service) {
+        return FALSE;
+    }
+
+    //
+    // Reading stays open to everyone the folder ACL allows: the UI reads the status this way.
+    // Anything that could change a file, create one, or delete one on close is refused.
+    //
+    desiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
+    createDisposition = (UCHAR)(Data->Iopb->Parameters.Create.Options >> 24);
+    if ((desiredAccess & BLACKSHARD_FILE_CHANGE_ACCESS) == 0 &&
+        createDisposition == FILE_OPEN &&
+        !FlagOn(Data->Iopb->Parameters.Create.Options, FILE_DELETE_ON_CLOSE)) {
+        return FALSE;
+    }
+    return BlackshardRequestIsForOwnFile(Data, FltObjects);
+}
+
+BOOLEAN
+BlackshardRefusesOwnFileChange (
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ FILE_INFORMATION_CLASS InformationClass
+    )
+{
+    PEPROCESS service;
+    PFILE_RENAME_INFORMATION destination;
+    PFLT_FILE_NAME_INFORMATION nameInfo;
+    BOOLEAN own;
+
+    PAGED_CODE();
+
+    if (!BlackshardGuardsOwnObjects()) {
+        return FALSE;
+    }
+    service = (PEPROCESS)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&gBlackshardData.ClientProcess,
+        NULL,
+        NULL
+        );
+    if (service != NULL && FltGetRequestorProcess(Data) == service) {
+        return FALSE;
+    }
+    if (BlackshardRequestIsForOwnFile(Data, FltObjects)) {
+        return TRUE;
+    }
+    if (InformationClass != FileRenameInformation &&
+        InformationClass != FileRenameInformationEx &&
+        InformationClass != FileLinkInformation &&
+        InformationClass != FileLinkInformationEx) {
+        return FALSE;
+    }
+
+    //
+    // FILE_LINK_INFORMATION has the same layout up to the name. The I/O manager has already
+    // copied the buffer into system memory.
+    //
+    destination = (PFILE_RENAME_INFORMATION)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+    if (destination == NULL) {
+        return FALSE;
+    }
+    nameInfo = NULL;
+    if (!NT_SUCCESS(FltGetDestinationFileNameInformation(
+            FltObjects->Instance,
+            FltObjects->FileObject,
+            destination->RootDirectory,
+            destination->FileName,
+            destination->FileNameLength,
+            FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+            &nameInfo
+            ))) {
+        return FALSE;
+    }
+    own = (BOOLEAN)(
+        NT_SUCCESS(FltParseFileNameInformation(nameInfo)) &&
+        BlackshardIsOwnFileName(FltObjects, nameInfo)
+        );
+    FltReleaseFileNameInformation(nameInfo);
+    return own;
+}
+
+BOOLEAN
+BlackshardIsOwnImage (
+    _In_ PPS_CREATE_NOTIFY_INFO CreateInfo
+    )
+{
+    static const UNICODE_STRING dosPrefix = RTL_CONSTANT_STRING(L"\\??\\");
+    static const UNICODE_STRING devicePrefix = RTL_CONSTANT_STRING(L"\\Device\\");
+    static const UNICODE_STRING programFolder = RTL_CONSTANT_STRING(L"\\Program Files\\blackshard\\");
+    PFLT_VOLUME volume;
+    BOOLEAN onSystemVolume;
+    UNICODE_STRING rest;
+    USHORT characters;
+    USHORT index;
+
+    PAGED_CODE();
+
+    if (CreateInfo->ImageFileName == NULL || CreateInfo->ImageFileName->Buffer == NULL) {
+        return FALSE;
+    }
+    //
+    // Only the copy on the Windows volume: anyone may create \Program Files\blackshard on a
+    // second disk, and a program there must not be shielded like blackshard's own.
+    //
+    if (CreateInfo->FileObject != NULL && gBlackshardData.SystemVolume != NULL) {
+        if (!NT_SUCCESS(FltGetVolumeFromFileObject(
+                gBlackshardData.FilterHandle,
+                CreateInfo->FileObject,
+                &volume
+                ))) {
+            return FALSE;
+        }
+        onSystemVolume = (BOOLEAN)(volume == gBlackshardData.SystemVolume);
+        FltObjectDereference(volume);
+        if (!onSystemVolume) {
+            return FALSE;
+        }
+    }
+
+    //
+    // The path arrives as \??\C:\... or \Device\HarddiskVolumeN\...; what follows the volume
+    // must be the program folder.
+    //
+    rest = *CreateInfo->ImageFileName;
+    characters = rest.Length / sizeof(WCHAR);
+    if (RtlPrefixUnicodeString(&dosPrefix, &rest, FALSE) &&
+        characters > 6 &&
+        rest.Buffer[5] == L':') {
+        index = 6;
+    } else if (RtlPrefixUnicodeString(&devicePrefix, &rest, TRUE)) {
+        for (index = devicePrefix.Length / sizeof(WCHAR);
+             index < characters && rest.Buffer[index] != L'\\';
+             index++) {
+        }
+    } else {
+        return FALSE;
+    }
+    rest.Buffer += index;
+    rest.Length = (USHORT)(rest.Length - index * sizeof(WCHAR));
+    rest.MaximumLength = rest.Length;
+    return RtlPrefixUnicodeString(&programFolder, &rest, TRUE);
+}
+
+VOID
+BlackshardGuardCompanion (
+    _In_ PEPROCESS Process
+    )
+{
+    ULONG index;
+
+    ObReferenceObject(Process);
+    for (index = 0; index < BLACKSHARD_MAX_COMPANIONS; index++) {
+        if (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&gBlackshardData.Companions[index],
+                Process,
+                NULL
+                ) == NULL) {
+            return;
+        }
+    }
+    //
+    // More copies running than slots: this one goes unshielded rather than unrecorded with a
+    // reference held.
+    //
+    ObDereferenceObject(Process);
+}
+
+VOID
+BlackshardForgetCompanion (
+    _In_ PEPROCESS Process
+    )
+{
+    ULONG index;
+
+    for (index = 0; index < BLACKSHARD_MAX_COMPANIONS; index++) {
+        if (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&gBlackshardData.Companions[index],
+                NULL,
+                Process
+                ) == Process) {
+            ObDereferenceObject(Process);
+            return;
+        }
+    }
+}
+
+VOID
+BlackshardForgetAllCompanions (
+    VOID
+    )
+{
+    ULONG index;
+    PEPROCESS process;
+
+    PAGED_CODE();
+
+    for (index = 0; index < BLACKSHARD_MAX_COMPANIONS; index++) {
+        process = (PEPROCESS)InterlockedExchangePointer(
+            (PVOID volatile *)&gBlackshardData.Companions[index],
+            NULL
+            );
+        if (process != NULL) {
+            ObDereferenceObject(process);
+        }
+    }
+}
+
+BOOLEAN
+BlackshardIsGuardedCompanion (
+    _In_ PEPROCESS Process
+    )
+{
+    ULONG index;
+    LARGE_INTEGER now;
+
+    for (index = 0; index < BLACKSHARD_MAX_COMPANIONS; index++) {
+        if (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&gBlackshardData.Companions[index],
+                NULL,
+                NULL
+                ) == Process) {
+            KeQuerySystemTime(&now);
+            return (BOOLEAN)(
+                now.QuadPart - PsGetProcessCreateTimeQuadPart(Process) >=
+                BLACKSHARD_COMPANION_GRACE_100NS
+                );
+        }
+    }
+    return FALSE;
+}
+
 NTSTATUS
 BlackshardPortConnect (
     _In_ PFLT_PORT ClientPort,
@@ -2283,31 +2786,40 @@ BlackshardPreObjectHandle (
     _Inout_ POB_PRE_OPERATION_INFORMATION OperationInformation
     )
 {
-    PEPROCESS protectedProcess;
+    PEPROCESS service;
+    PEPROCESS current;
     PEPROCESS target;
+    BOOLEAN processHandle;
     ACCESS_MASK denied;
 
     UNREFERENCED_PARAMETER(RegistrationContext);
 
-    protectedProcess = (PEPROCESS)InterlockedCompareExchangePointer(
+    if (OperationInformation->KernelHandle) {
+        return OB_PREOP_SUCCESS;
+    }
+    service = (PEPROCESS)InterlockedCompareExchangePointer(
         (PVOID volatile *)&gBlackshardData.ClientProcess,
         NULL,
         NULL
         );
-    if (protectedProcess == NULL ||
-        OperationInformation->KernelHandle ||
-        PsGetCurrentProcess() == protectedProcess) {
+    current = PsGetCurrentProcess();
+    processHandle = (BOOLEAN)(OperationInformation->ObjectType == *PsProcessType);
+    target = processHandle
+        ? (PEPROCESS)OperationInformation->Object
+        : IoThreadToProcess((PETHREAD)OperationInformation->Object);
+    if (target == current || (service != NULL && current == service)) {
         return OB_PREOP_SUCCESS;
     }
 
-    if (OperationInformation->ObjectType == *PsProcessType) {
-        target = (PEPROCESS)OperationInformation->Object;
-        denied = BLACKSHARD_DENIED_PROCESS_ACCESS;
+    if (service != NULL && target == service) {
+        denied = processHandle
+            ? BLACKSHARD_DENIED_PROCESS_ACCESS
+            : BLACKSHARD_DENIED_THREAD_ACCESS;
+    } else if (BlackshardSelfProtectionActive() && BlackshardIsGuardedCompanion(target)) {
+        denied = processHandle
+            ? BLACKSHARD_DENIED_COMPANION_PROCESS_ACCESS
+            : BLACKSHARD_DENIED_COMPANION_THREAD_ACCESS;
     } else {
-        target = IoThreadToProcess((PETHREAD)OperationInformation->Object);
-        denied = BLACKSHARD_DENIED_THREAD_ACCESS;
-    }
-    if (target != protectedProcess) {
         return OB_PREOP_SUCCESS;
     }
 
@@ -2329,6 +2841,7 @@ BlackshardRegistryCallback (
     PEPROCESS service;
     PVOID keyObject;
     PCUNICODE_STRING keyName;
+    PCUNICODE_STRING valueName;
     BOOLEAN protectedKey;
     NTSTATUS status;
 
@@ -2354,12 +2867,15 @@ BlackshardRegistryCallback (
         return STATUS_SUCCESS;
     }
 
+    valueName = NULL;
     switch ((REG_NOTIFY_CLASS)(ULONG_PTR)Argument1) {
     case RegNtPreSetValueKey:
         keyObject = ((PREG_SET_VALUE_KEY_INFORMATION)Argument2)->Object;
+        valueName = ((PREG_SET_VALUE_KEY_INFORMATION)Argument2)->ValueName;
         break;
     case RegNtPreDeleteValueKey:
         keyObject = ((PREG_DELETE_VALUE_KEY_INFORMATION)Argument2)->Object;
+        valueName = ((PREG_DELETE_VALUE_KEY_INFORMATION)Argument2)->ValueName;
         break;
     case RegNtPreDeleteKey:
         keyObject = ((PREG_DELETE_KEY_INFORMATION)Argument2)->Object;
@@ -2391,9 +2907,36 @@ BlackshardRegistryCallback (
     if (!NT_SUCCESS(status) || keyName == NULL) {
         return STATUS_SUCCESS;
     }
-    protectedKey = BlackshardIsProtectedRegistryKey(keyName);
+    protectedKey = (BOOLEAN)(
+        BlackshardIsProtectedRegistryKey(keyName) ||
+        BlackshardIsProtectedRegistryValue(keyName, valueName)
+        );
     CmCallbackReleaseKeyObjectIDEx(keyName);
     return protectedKey ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+}
+
+BOOLEAN
+BlackshardIsProtectedRegistryValue (
+    _In_ PCUNICODE_STRING KeyName,
+    _In_opt_ PCUNICODE_STRING ValueName
+    )
+{
+    //
+    // The Run key is shared with every other program, so only blackshard's value in it is
+    // guarded: without it the notification helper would not start at sign-in, and nothing would
+    // pop up when a threat is stopped.
+    //
+    static const UNICODE_STRING runKey = RTL_CONSTANT_STRING(
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+    static const UNICODE_STRING helperValue = RTL_CONSTANT_STRING(L"blackshard-notification-agent");
+
+    PAGED_CODE();
+
+    return (BOOLEAN)(
+        ValueName != NULL &&
+        RtlEqualUnicodeString(KeyName, &runKey, TRUE) &&
+        RtlEqualUnicodeString(ValueName, &helperValue, TRUE)
+        );
 }
 
 BOOLEAN
@@ -2415,12 +2958,32 @@ BlackshardIsProtectedRegistryKey (
         RTL_CONSTANT_STRING(L"\\Control\\SafeBoot\\Network\\blackshard"),
         RTL_CONSTANT_STRING(L"\\Control\\SafeBoot\\Network\\blackshard-protection-service")
     };
+    /*
+     * blackshard's AMSI provider: its registration and its COM class, in both registry views.
+     * Without them Windows stops handing scripts to blackshard, and nothing says so.
+     */
+    static const UNICODE_STRING softwareKeys[] = {
+        RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\AMSI\\Providers\\{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"),
+        RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\AMSI\\Providers\\{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"),
+        RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\CLSID\\{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"),
+        RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"),
+        RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Classes\\CLSID\\{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}")
+    };
     UNICODE_STRING rest;
     USHORT skipped;
     ULONG index;
     USHORT keyCharacters;
 
     PAGED_CODE();
+
+    for (index = 0; index < RTL_NUMBER_OF(softwareKeys); index++) {
+        keyCharacters = (USHORT)(softwareKeys[index].Length / sizeof(WCHAR));
+        if (RtlPrefixUnicodeString(&softwareKeys[index], KeyName, TRUE) &&
+            (KeyName->Length == softwareKeys[index].Length ||
+             KeyName->Buffer[keyCharacters] == L'\\')) {
+            return TRUE;
+        }
+    }
 
     if (!RtlPrefixUnicodeString(&systemHive, KeyName, TRUE)) {
         return FALSE;
@@ -2538,7 +3101,18 @@ BlackshardProcessNotify (
 
     PAGED_CODE();
 
-    if (CreateInfo == NULL || gBlackshardData.ClientPort == NULL) {
+    //
+    // blackshard's UI and notification helper are recorded whether or not the service is up yet,
+    // so they are shielded from the moment it is.
+    //
+    if (CreateInfo == NULL) {
+        BlackshardForgetCompanion(Process);
+        return;
+    }
+    if (BlackshardIsOwnImage(CreateInfo)) {
+        BlackshardGuardCompanion(Process);
+    }
+    if (gBlackshardData.ClientPort == NULL) {
         return;
     }
     creatingProcessId = HandleToULong(CreateInfo->CreatingThreadId.UniqueProcess);

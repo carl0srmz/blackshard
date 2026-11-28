@@ -248,7 +248,7 @@
           Key="Software\Microsoft\Windows\CurrentVersion\Run"
           Name="blackshard-notification-agent"
           Type="string"
-          Value="&quot;[#BlackshardServiceExecutable]&quot; --notification-agent"
+          Value="&quot;[#BlackshardUiExecutable]&quot; --notification-agent"
           KeyPath="yes" />
     </Component>
 
