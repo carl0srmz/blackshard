@@ -20,5 +20,16 @@ if (-not (Get-VMDvdDrive @slot -ErrorAction SilentlyContinue)) { throw 'The payl
 # named by its slot each time: on a running VM, the object from before the eject is stale after it.
 Set-VMDvdDrive @slot -Path $null
 $iso = New-LabPayload -DistPath $DistPath
-Set-VMDvdDrive @slot -Path $iso
+# A running VM finishes an eject in its own time, and until it has, inserting fails with "object
+# was not found". It is tried again for a while rather than leaving the drive empty.
+for ($attempt = 1; ; $attempt++) {
+    try {
+        Set-VMDvdDrive @slot -Path $iso -ErrorAction Stop
+        break
+    }
+    catch {
+        if ($attempt -ge 15) { throw }
+        Start-Sleep -Seconds 2
+    }
+}
 Write-Host "[+] New payload inserted: $iso" -ForegroundColor Green
