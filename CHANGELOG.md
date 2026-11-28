@@ -165,6 +165,10 @@ changes are listed here, newest first.
   scripts only, which AMSI still hands it, and CI's clean files include that DLL.
 - A suspicious file that was only observed, not blocked, was recorded as blocked, so it raised a
   "threat blocked" notification and counted as a blocked threat.
+- The status page showed tens of thousands of "checks skipped under load" on an idle machine.
+  Almost all were files Windows opened during boot, before the service was running, and none
+  were due to load. It now counts only checks skipped since protection first became ready, labelled
+  "checks skipped", with the reason on hover.
 - Windows 10's own license driver, `ClipSp.sys`, was flagged as suspicious: each of its four
   encrypted code sections counted as separate evidence, enough together to cross the threshold on
   entropy alone. Encrypted code now counts once per program.

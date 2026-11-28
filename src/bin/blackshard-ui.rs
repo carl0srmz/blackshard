@@ -372,15 +372,10 @@ fn apply_service_health(runtime: &SharedUiState, health: ServiceHealthSnapshot) 
     state.notification_agent_seen_at = health.notification_agent_seen_at;
     state.realtime_scanned_files = health.counters.scanned;
     state.realtime_blocked_files = health.counters.blocked_replies;
-    state.realtime_bypassed_requests = health
-        .counters
-        .bypassed_due_to_load
-        .saturating_add(health.counters.driver_timeouts)
-        .saturating_add(health.counters.service_unavailable_bypasses)
-        .saturating_add(health.counters.object_resolution_bypasses)
-        .saturating_add(health.counters.oversize_path_bypasses)
-        .saturating_add(health.counters.irql_bypasses)
-        .saturating_add(health.counters.enforcement_bypasses);
+    // Since protection became ready, not since the driver loaded: the driver counts every file
+    // Windows opens during boot, before the service runs, and that reads as tens of thousands of
+    // skipped checks on a machine where nothing was missed while it said "protected".
+    state.realtime_bypassed_requests = health.checks_skipped_since_ready;
     state.definitions = match health.definitions {
         ServiceDefinitionHealth::BuiltIn { version } => DefinitionStatus::BuiltInOnly { version },
         ServiceDefinitionHealth::Updating { current_version } => {
@@ -753,6 +748,7 @@ mod tests {
             definition_database_version: Some("1".to_owned()),
             tier: blackshard::readiness::ProtectionTier::Kernel,
             notification_agent_seen_at: Some(now),
+            checks_skipped_since_ready: 0,
         };
 
         apply_service_health(&runtime, health);
@@ -786,6 +782,7 @@ mod tests {
             definition_database_version: Some("1".to_owned()),
             tier: blackshard::readiness::ProtectionTier::Kernel,
             notification_agent_seen_at: None,
+            checks_skipped_since_ready: 0,
         };
 
         apply_service_health(&runtime, health);
