@@ -150,6 +150,13 @@ changes are listed here, newest first.
   scripts only, which AMSI still hands it, and CI's clean files include that DLL.
 - A suspicious file that was only observed, not blocked, was recorded as blocked, so it raised a
   "threat blocked" notification and counted as a blocked threat.
+- Every service start put blackshard's own harmless self-test file in quarantine, counted it as a
+  blocked threat and wrote two "detection" entries to the activity list. The driver still blocks
+  the test file, which is the test; it is no longer quarantined, counted or listed. The
+  "run the harmless protection test" button behaves the same way.
+- A file that could not be scanned and was let through (an updater's half-written download, a
+  locked file) was listed as a red "detection". It now goes to the service log; the activity list
+  shows scan failures only when something was blocked for one.
 - The status page warned "built-in rules only" in yellow on every install and never showed the
   ClamAV signatures, though the service had them loaded. It now shows both: the ClamAV daily
   version, and blackshard's own built-in rules as the normal state they are. "Check now" in a
