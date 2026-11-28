@@ -13,8 +13,7 @@ changes are listed here, newest first.
   (so the UI cannot be swapped for one that always says all is well, nor given a DLL to load).
   Renaming or linking files into those folders is refused too. Reading stays open. Installing
   and uninstalling stop the service first, which lifts this as it does the registry protection.
-- No other process may inject into, freeze or borrow handles from blackshard's UI or its
-  notification helper, so a sample cannot make the real window show a clean machine or keep a
+- No other process may inject into or freeze blackshard's UI or its notification helper, so a sample cannot make the real window show a clean machine or keep a
   warning from popping up. Copying the service's handles is refused as well: a copy of its port
   to the driver would have let another process answer the driver's questions in its place.
 - The AMSI provider's registration and COM class, and the notification helper's Run value, are
