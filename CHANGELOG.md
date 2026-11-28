@@ -165,6 +165,9 @@ changes are listed here, newest first.
   scripts only, which AMSI still hands it, and CI's clean files include that DLL.
 - A suspicious file that was only observed, not blocked, was recorded as blocked, so it raised a
   "threat blocked" notification and counted as a blocked threat.
+- Windows 10's own license driver, `ClipSp.sys`, was flagged as suspicious: each of its four
+  encrypted code sections counted as separate evidence, enough together to cross the threshold on
+  entropy alone. Encrypted code now counts once per program.
 - Installs with `install.ps1` never started the notification helper, so nothing popped up when a
   threat was stopped. It now starts at every sign-in, through the windowless UI program, which the
   MSI uses too instead of the console-subsystem service program.
