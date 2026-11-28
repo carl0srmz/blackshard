@@ -1027,11 +1027,20 @@ impl BlackshardApp {
                 TEXT,
             );
             if runtime.realtime_bypassed_requests > 0 {
+                let skipped = runtime.realtime_bypassed_requests;
                 fact(
                     ui,
-                    runtime.realtime_bypassed_requests,
-                    "checks skipped under load",
+                    skipped,
+                    if skipped == 1 {
+                        "check skipped"
+                    } else {
+                        "checks skipped"
+                    },
                     ATTENTION,
+                )
+                .on_hover_text(
+                    "files opened or started since protection began that were let through \
+                     without a verdict, because the service did not answer in time",
                 );
             }
         });
@@ -2236,7 +2245,7 @@ fn section<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) 
 }
 
 /// One line of the status page's tally: the number in bold, then what it counts.
-fn fact(ui: &mut egui::Ui, value: u64, words: &str, color: Color32) {
+fn fact(ui: &mut egui::Ui, value: u64, words: &str, color: Color32) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &group_digits(value),
@@ -2249,7 +2258,7 @@ fn fact(ui: &mut egui::Ui, value: u64, words: &str, color: Color32) {
         egui::TextFormat::simple(FontId::new(14.0, FontFamily::Proportional), MUTED),
     );
     // Never broken inside: a count that does not fit moves to the next line whole.
-    ui.add(egui::Label::new(job).extend());
+    ui.add(egui::Label::new(job).extend())
 }
 
 fn metric(ui: &mut egui::Ui, label: &str, value: u64, color: Color32) {

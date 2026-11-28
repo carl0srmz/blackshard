@@ -113,6 +113,24 @@ pub struct ServiceHealthSnapshot {
     /// blackshard's own programs, so a stand-in cannot fake it.
     #[serde(default)]
     pub notification_agent_seen_at: Option<DateTime<Utc>>,
+    /// Opens and program starts let through without a verdict since protection last became
+    /// ready: timeouts, overload, unreadable names. The driver's own counters run from the moment
+    /// it loads, early in boot, and are dominated by the thousands of files Windows opens before
+    /// this service is even running.
+    #[serde(default)]
+    pub checks_skipped_since_ready: u64,
+}
+
+/// Everything the counters record as a check that did not happen.
+pub fn skipped_checks(counters: &ServiceCounters) -> u64 {
+    counters
+        .bypassed_due_to_load
+        .saturating_add(counters.driver_timeouts)
+        .saturating_add(counters.service_unavailable_bypasses)
+        .saturating_add(counters.object_resolution_bypasses)
+        .saturating_add(counters.oversize_path_bypasses)
+        .saturating_add(counters.irql_bypasses)
+        .saturating_add(counters.enforcement_bypasses)
 }
 
 impl ServiceHealthSnapshot {
@@ -138,6 +156,7 @@ impl ServiceHealthSnapshot {
             definition_database_version: None,
             tier: crate::readiness::ProtectionTier::default(),
             notification_agent_seen_at: None,
+            checks_skipped_since_ready: 0,
         }
     }
 }
@@ -602,6 +621,7 @@ mod windows_service_host {
         }
 
         let mut last_health_write = Instant::now();
+        let mut skipped_at_ready: Option<u64> = None;
         let mut last_settings_check = Instant::now();
         let mut observed_settings_stamp = settings_stamp;
         let mut runtime_error = None;
@@ -923,6 +943,20 @@ mod windows_service_host {
                 snapshot.notification_agent_seen_at = crate::ipc::notification_agent_last_seen();
                 snapshot.counters =
                     counter_snapshot(&counters, &protection, &mut snapshot.last_error);
+                // Counted from the first time protection was ready in this run: what went
+                // unchecked before then happened while the status page did not claim
+                // protection. Later dips stay in the count; they are worth seeing.
+                let skipped = skipped_checks(&snapshot.counters);
+                if skipped_at_ready.is_none()
+                    && matches!(
+                        snapshot.readiness,
+                        Some(crate::readiness::ReadinessState::Ready)
+                    )
+                {
+                    skipped_at_ready = Some(skipped);
+                }
+                snapshot.checks_skipped_since_ready =
+                    skipped_at_ready.map_or(0, |baseline| skipped.saturating_sub(baseline));
                 write_health_best_effort(&health_path, &snapshot, &history);
                 last_health_write = Instant::now();
             }
@@ -1402,6 +1436,24 @@ mod tests {
             path,
             PathBuf::from(r"D:\MachineData\blackshard\service-health.json")
         );
+    }
+
+    #[test]
+    fn skipped_checks_add_every_kind_of_bypass_and_nothing_else() {
+        let counters = ServiceCounters {
+            scanned: 1_000,
+            blocked_replies: 7,
+            bypassed_due_to_load: 1,
+            driver_timeouts: 2,
+            service_unavailable_bypasses: 4,
+            object_resolution_bypasses: 8,
+            oversize_path_bypasses: 16,
+            irql_bypasses: 32,
+            enforcement_bypasses: 64,
+            driver_boot_policy_allows: 64,
+            ..ServiceCounters::default()
+        };
+        assert_eq!(skipped_checks(&counters), 127);
     }
 
     #[test]
