@@ -128,8 +128,8 @@ pub struct UiRuntimeState {
     pub desired_real_time_protection: bool,
     pub update_check_requested: bool,
     pub engine_version: String,
+    /// The ClamAV daily database version the service has loaded; `None` until it has one.
     pub freshclam_version: Option<String>,
-    pub freshclam_age_hours: Option<u64>,
     pub attention: Option<String>,
     pub readiness: Option<crate::readiness::ReadinessState>,
 }
@@ -154,7 +154,6 @@ impl Default for UiRuntimeState {
             update_check_requested: false,
             engine_version: crate::product_version(),
             freshclam_version: None,
-            freshclam_age_hours: None,
             attention: None,
             readiness: None,
         }
@@ -1049,17 +1048,16 @@ impl BlackshardApp {
                 protection_label(&runtime.protection),
             );
             health_row(ui, "kernel filter", driver_label(&runtime.driver));
-            if let (Some(version), Some(age)) =
-                (&runtime.freshclam_version, runtime.freshclam_age_hours)
-            {
-                health_row(
-                    ui,
-                    "clamav signatures",
-                    (format!("version {version}, {age}h old"), OK),
-                );
-            } else {
-                health_row(ui, "definitions", definition_label(&runtime.definitions));
-            }
+            health_row(
+                ui,
+                "clamav signatures",
+                clamav_label(runtime.freshclam_version.as_deref()),
+            );
+            health_row(
+                ui,
+                "blackshard rules",
+                definition_label(&runtime.definitions),
+            );
             ui.add_space(10.0);
 
             if let Some(until) = self
@@ -1585,8 +1583,16 @@ impl BlackshardApp {
                     update_requested = true;
                 }
             });
-            let (definition, color) = definition_label(&runtime.definitions);
-            ui.colored_label(color, definition);
+            health_row(
+                ui,
+                "clamav signatures",
+                clamav_label(runtime.freshclam_version.as_deref()),
+            );
+            health_row(
+                ui,
+                "blackshard rules",
+                definition_label(&runtime.definitions),
+            );
         });
 
         section(ui, |ui| {
@@ -2495,11 +2501,25 @@ fn certification_label(status: &CertificationStatus) -> (String, Color32) {
     }
 }
 
+/// The ClamAV signature database, which the service downloads and loads on its own schedule.
+fn clamav_label(daily_version: Option<&str>) -> (String, Color32) {
+    match daily_version {
+        Some(version) => (format!("loaded, daily {version}"), OK),
+        None => ("not loaded yet".to_owned(), ATTENTION),
+    }
+}
+
+/// blackshard's own rules. The ones built into the program are the normal state until a build
+/// ships with a signed update channel, so they are not a warning.
 fn definition_label(status: &DefinitionStatus) -> (String, Color32) {
     match status {
-        DefinitionStatus::BuiltInOnly { version } => {
-            (format!("built-in rules only ({version})"), ATTENTION)
-        }
+        DefinitionStatus::BuiltInOnly { version } => (
+            format!(
+                "built in, version {}",
+                version.strip_prefix("embedded-").unwrap_or(version)
+            ),
+            OK,
+        ),
         DefinitionStatus::Updating { current_version } => (
             format!(
                 "updating from {}",
@@ -2780,6 +2800,21 @@ mod tests {
     fn an_absent_driver_is_not_reported_in_red_when_none_is_installed() {
         assert_eq!(driver_label(&DriverStatus::NotRequired).1, ATTENTION);
         assert_eq!(driver_label(&DriverStatus::NotInstalled).1, ALARM);
+    }
+
+    #[test]
+    fn built_in_rules_are_not_a_warning_and_clamav_shows_its_version() {
+        let (label, colour) = definition_label(&DefinitionStatus::BuiltInOnly {
+            version: "embedded-0.1.0".to_owned(),
+        });
+        assert_eq!(label, "built in, version 0.1.0");
+        assert_eq!(colour, OK);
+
+        assert_eq!(
+            clamav_label(Some("28194")),
+            ("loaded, daily 28194".to_owned(), OK)
+        );
+        assert_eq!(clamav_label(None).1, ATTENTION);
     }
 
     #[test]

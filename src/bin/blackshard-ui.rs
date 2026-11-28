@@ -367,6 +367,7 @@ fn apply_service_health(runtime: &SharedUiState, health: ServiceHealthSnapshot) 
     }
 
     state.engine_version = health.product_version;
+    state.freshclam_version = health.definition_database_version.clone();
     state.realtime_scanned_files = health.counters.scanned;
     state.realtime_blocked_files = health.counters.blocked_replies;
     state.realtime_bypassed_requests = health

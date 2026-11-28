@@ -756,13 +756,15 @@ mod windows_service_host {
                         | Some(ManualTriggerResult::AlreadyRunning) => {
                             last_manual_update = Some(Instant::now());
                         }
-                        Some(ManualTriggerResult::Stopped) | None => {
+                        Some(ManualTriggerResult::Stopped) => {
                             snapshot.definitions = ServiceDefinitionHealth::Failed {
-                                detail: "the authenticated update client is not configured"
-                                    .to_owned(),
+                                detail: "the authenticated update client stopped".to_owned(),
                             };
                             changed = true;
                         }
+                        // A build without a signed update channel has nothing to check; its
+                        // built-in rules are all there is, and that is not a failure.
+                        None => {}
                     }
                 }
             }

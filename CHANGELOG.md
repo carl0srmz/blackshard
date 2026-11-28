@@ -150,6 +150,10 @@ changes are listed here, newest first.
   scripts only, which AMSI still hands it, and CI's clean files include that DLL.
 - A suspicious file that was only observed, not blocked, was recorded as blocked, so it raised a
   "threat blocked" notification and counted as a blocked threat.
+- The status page warned "built-in rules only" in yellow on every install and never showed the
+  ClamAV signatures, though the service had them loaded. It now shows both: the ClamAV daily
+  version, and blackshard's own built-in rules as the normal state they are. "Check now" in a
+  build without a signed update channel no longer reports a failure.
 - The UI fits a 1024 by 768 screen, keeps equal margins at every width instead of touching the
   left edge below about 1,030 pixels, and no longer cuts off the pause buttons on the status page.
 - Document rollback never saved anything: it was handed kernel device paths Win32 cannot open.
