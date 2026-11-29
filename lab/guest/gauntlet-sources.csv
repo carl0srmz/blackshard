@@ -2,7 +2,7 @@ Number,Name,Queries,Mirror,Password
 1,MEMZ,MEMZ,endermanch:trojans/MEMZ.zip,
 2,BonziBuddy,BonziBuddy|Bonzi,,
 3,Bonzify,Bonzify,url:https://archive.org/download/BonzifyMaster/Bonzify-master.zip,
-4,Monoxide,Monoxide,url:https://github.com/malwarepad/malware-repo/raw/master/rogueavs/Monoxide.zip,MalwarePad
+4,Monoxide,,manual:https://viruss-gdimalwaretorjan.itch.io/monoxideexe,
 5,NoEscape,NoEscape,endermanch:NoEscape.zip,
 6,KillMBR,KillMBR,,
 7,Hydra,Hydra|HydraTrojan|GDI.Hydra,endermanch:jokes/Hydra.zip,

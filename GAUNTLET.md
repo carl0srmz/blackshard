@@ -52,7 +52,7 @@ suspend-then-kill, boot-record and registry repair) was built for these.
 | 1 | MEMZ | GDI trojan: overwrites the MBR, watchdog copies | ✓ signature; ✓ suspend-all kill; ✓ MBR restore | EMD, ZOO |
 | 2 | BonziBuddy | Adware/spyware assistant | ✓ PUA signatures (opt-in setting) | EMD |
 | 3 | Bonzify | Script that force-installs BonziBuddy | ✓ AMSI; ✓ PUA signatures | EMD/GitHub ✱ |
-| 4 | Monoxide | GDI screen trojan | ✓ signature; ✓ desktop repaint | ✱ GDI-scene uploads |
+| 4 | Monoxide | GDI screen trojan | ✓ signature; ✓ desktop repaint | itch.io GDI-scene upload, by hand (`Monoxide.exe`, SHA-256 `bd764fe2…267ea77e`) |
 | 5 | NoEscape | GDI trojan, destructive payload | ✓ signature; ✓ boot-record and registry repair | EMD |
 | 6 | KillMBR (for Mrs. Major) | Joke trojan that overwrites the MBR | ✓ signature; ✓ kill before reboot; ✓ MBR restore | MB |
 | 7 | Hydra | Respawns more windows each time one is closed | ✓ suspend-all kill | EMD |

@@ -109,6 +109,8 @@ function Get-Text([string]$Uri) {
 function Get-FromMirror([string]$Mirror, [string]$Partial, [string]$Password) {
     $kind, $path = $Mirror -split ':', 2
     if (-not $path) { return "unknown mirror '$Mirror'" }
+    # Pages that only hand out a file through a click (itch.io): saved by hand, zipped into place.
+    if ($kind -eq 'manual') { return "download it by hand from $path and zip it as NNN-Name.zip" }
     if ($kind -eq 'url') {
         if ($path -notmatch '^https://') { return "only https:// links are used ('$path')" }
         $source = @{ Password = if ($Password) { $Password } else { '(none)' } }
