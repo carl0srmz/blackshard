@@ -136,13 +136,15 @@ function Get-FromMirror([string]$Mirror, [string]$Partial, [string]$Password) {
         # bare hash of the sample inside the zip (VBS.LoveLetter, W32.Beagle), which cannot be
         # checked without unzipping, so only a hash file that names the zip is used.
         foreach ($check in @(
-            @{ Ext = '.sha256'; Algorithm = 'SHA256' },
-            @{ Ext = '.sha'; Algorithm = 'SHA1' },
-            @{ Ext = '.md5'; Algorithm = 'MD5' }
+            @{ Ext = '.sha256'; Algorithm = 'SHA256'; Digits = 64 },
+            @{ Ext = '.sha'; Algorithm = 'SHA1'; Digits = 40 },
+            @{ Ext = '.md5'; Algorithm = 'MD5'; Digits = 32 }
         )) {
             try { $text = Get-Text ($folder + [Uri]::EscapeDataString($path) + $check.Ext) } catch { continue }
             if ($text -notmatch '\.zip') { continue }
-            $expected = ($text -split '\s+' | Where-Object { $_ })[0]
+            # Both "<hash>  Name.zip" and "MD5 (Name.zip) = <hash>" occur.
+            if ($text -notmatch "(?<![0-9A-Fa-f])([0-9A-Fa-f]{$($check.Digits)})(?![0-9A-Fa-f])") { continue }
+            $expected = $Matches[1]
             $actual = (Get-FileHash -LiteralPath $Partial -Algorithm $check.Algorithm).Hash
             if (-not $actual.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) {
                 return "the zip does not match theZoo's $($check.Ext) file"
