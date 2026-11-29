@@ -33,6 +33,14 @@ pub fn verify_file(path: &Path) -> AuthenticodeStatus {
     platform::verify_file(path)
 }
 
+/// Whether one of Windows' security catalogs vouches for the open file: the way Windows signs its
+/// own binaries and the driver packages Microsoft signs. A file's embedded signature does not
+/// count, because anyone can buy a code-signing certificate and most adware carries one. The
+/// open handle is hashed, not the path, so the file judged is the file that was scanned.
+pub fn windows_catalog_vouches_for(file: &std::fs::File) -> bool {
+    platform::catalog_vouches_for(file)
+}
+
 /// How long a trusted result is reused for an unchanged file.
 const TRUSTED_CACHE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const TRUSTED_CACHE_CAPACITY: usize = 64;
@@ -361,6 +369,32 @@ mod platform {
         }
         verify_catalog(&wide_path, &file).unwrap_or(embedded)
     }
+
+    pub(super) fn catalog_vouches_for(file: &File) -> bool {
+        use std::io::{Seek, SeekFrom};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+        let handle = file.as_raw_handle() as isize;
+        let required = unsafe { GetFinalPathNameByHandleW(handle, ptr::null_mut(), 0, 0) };
+        if required == 0 || required > 32_767 {
+            return false;
+        }
+        let mut wide_path = vec![0u16; required as usize + 1];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, wide_path.as_mut_ptr(), wide_path.len() as Dword, 0)
+        };
+        if written == 0 || written as usize >= wide_path.len() {
+            return false;
+        }
+        wide_path.truncate(written as usize);
+        wide_path.push(0);
+        // The scan read this handle to its end, and the catalog hash reads it from where it is.
+        let mut reader = file;
+        if reader.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        verify_catalog(&wide_path, file).is_some_and(|status| status.is_trusted())
+    }
 }
 
 #[cfg(not(windows))]
@@ -372,6 +406,10 @@ mod platform {
         AuthenticodeStatus::Error(
             "Authenticode verification is only available on Windows".to_owned(),
         )
+    }
+
+    pub(super) fn catalog_vouches_for(_file: &std::fs::File) -> bool {
+        false
     }
 }
 

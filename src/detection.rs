@@ -329,8 +329,10 @@ impl DetectionEngine {
         let static_duration = static_start.elapsed();
 
         let native_index_start = Instant::now();
-        let native_index_match =
-            self.evaluate_native_index(&sample, &static_report, declared_size, digests.md5);
+        let native_index_match = spare_windows_own_files(
+            self.evaluate_native_index(&sample, &static_report, declared_size, digests.md5),
+            || crate::trust::windows_catalog_vouches_for(file),
+        );
         let native_index_duration = native_index_start.elapsed();
 
         let yara_start = Instant::now();
@@ -851,6 +853,36 @@ pub(crate) fn opened_file_id(_file: &File) -> io::Result<u64> {
     ))
 }
 
+/// Whether a ClamAV signature name is one of its "potentially unwanted program" signatures, the
+/// ones loaded only when adware detection is on. ClamAV names every one of them `PUA.`.
+fn is_unwanted_program_signature(name: &str) -> bool {
+    name.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PUA."))
+}
+
+/// Drops a "potentially unwanted program" match on a file Windows itself vouches for.
+///
+/// Those signatures are loose by design: `PUA.Win.File.Pemalform` matched Windows' own
+/// mswsock.dll, and every program that opened a network socket was then refused. A file a Windows
+/// security catalog signs is part of Windows or a driver package Microsoft signed, never adware.
+/// Malware signatures are kept whatever signs the file, because vulnerable signed drivers are
+/// real threats. `catalog_vouches` is only asked when a PUA signature matched.
+fn spare_windows_own_files(
+    matched: Option<IndexMatch>,
+    catalog_vouches: impl FnOnce() -> bool,
+) -> Option<IndexMatch> {
+    match matched {
+        Some(found) if is_unwanted_program_signature(&found.threat_name) && catalog_vouches() => {
+            log::info!(
+                "Ignored {} on a file a Windows security catalog signs",
+                found.threat_name
+            );
+            None
+        }
+        other => other,
+    }
+}
+
 pub struct EvidenceCascade {
     pub static_report: ScanReport,
     /// A hit from the natively parsed ClamAV hash databases, if any.
@@ -1305,6 +1337,47 @@ mod tests {
         );
         assert_eq!(report.verdict, DetectionVerdict::Malicious);
         assert!(report.should_block() && report.should_quarantine());
+    }
+
+    fn index_match(name: &str) -> Option<IndexMatch> {
+        Some(IndexMatch {
+            threat_name: name.to_owned(),
+            origin: MatchOrigin::Pattern,
+        })
+    }
+
+    #[test]
+    fn adware_signatures_spare_files_windows_signs_but_malware_signatures_do_not() {
+        let spared =
+            spare_windows_own_files(index_match("PUA.Win.File.Pemalform-9786668-0"), || true);
+        assert!(spared.is_none());
+
+        let unsigned = spare_windows_own_files(index_match("PUA.Win.Adware.DealPly"), || false);
+        assert!(unsigned.is_some());
+
+        let malware = spare_windows_own_files(index_match("Win.Trojan.Agent-1"), || {
+            panic!("the catalog is only asked about adware signatures")
+        });
+        assert!(malware.is_some());
+        assert!(!is_unwanted_program_signature("Win.Trojan.PUAish"));
+        assert!(is_unwanted_program_signature("pua.Win.Tool.Foo"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_own_dlls_are_vouched_for_by_a_catalog_and_new_files_are_not() {
+        let system = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap();
+        let mswsock = File::open(system.join(r"System32\mswsock.dll")).unwrap();
+        assert!(crate::trust::windows_catalog_vouches_for(&mswsock));
+
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("mswsock-copy.dll");
+        fs::write(&copy, b"MZ not a windows file").unwrap();
+        assert!(!crate::trust::windows_catalog_vouches_for(
+            &File::open(&copy).unwrap()
+        ));
     }
 
     #[test]

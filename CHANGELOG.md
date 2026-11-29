@@ -155,6 +155,13 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- With "also catch adware" on, ClamAV's `PUA.Win.File.Pemalform` signature matched Windows' own
+  `mswsock.dll`, and every program that opened a network socket was refused. Adware signatures now
+  never convict a file that a Windows security catalog signs, which is how Windows signs its own
+  programs. Malware signatures still apply to every file, signed or not.
+- Declining blackshard's "go ahead?" confirmation, or the Windows administrator prompt, left the
+  settings page showing the declined change, and the next save sent it again. The page now
+  re-reads the service's settings once the administrator helper is done.
 - blackshard's own UI and service were flagged as `Suspicious.PowerShell.AMSIBypass` the moment
   they opened: they carried the built-in rules' text, and with it every word the rules look for.
   The rules are now stored encoded, the PowerShell download-and-run rule judges scripts only (a
