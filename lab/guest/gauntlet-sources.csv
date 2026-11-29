@@ -1,101 +1,101 @@
-Number,Name,Queries
-1,MEMZ,MEMZ
-2,BonziBuddy,BonziBuddy|Bonzi
-3,Bonzify,Bonzify
-4,Monoxide,Monoxide
-5,NoEscape,NoEscape
-6,Mrs Major,MrsMajor|Mrs.Major
-7,Hydra,Hydra|HydraTrojan|GDI.Hydra
-8,Rensenware,Rensenware
-9,Annabelle,Annabelle
-10,Jigsaw,Jigsaw
-11,ILOVEYOU,ILOVEYOU|LoveLetter|VBS.LoveLetter|LoveBug
-12,Anna Kournikova,AnnaKournikova|VBSWG|VBS.SST|Kournikova
-13,Melissa,Melissa
-14,Krotten,Krotten
-15,Reveton,Reveton
-16,WinLocker,WinLock|WinLocker
-17,WinFixer,WinFixer
-18,Brontok,Brontok
-19,Blaster,Blaster|Lovsan|MSBlast|MSBlaster
-20,Sasser,Sasser
-21,MyDoom,MyDoom
-22,Netsky,Netsky
-23,Bagle,Bagle|Beagle|Bagle.A
-24,Sobig,Sobig
-25,Koobface,Koobface
-26,Petya,Petya
-27,NotPetya,NotPetya
-28,WannaCry,WannaCry|WannaCryptor
-29,Bad Rabbit,BadRabbit
-30,CryptoLocker,CryptoLocker
-31,CryptoWall,CryptoWall
-32,TeslaCrypt,TeslaCrypt
-33,Locky,Locky
-34,Cerber,Cerber
-35,GandCrab,GandCrab
-36,Satana,Satana
-37,STOP Djvu,Stop|Djvu
-38,Phobos,Phobos
-39,Dharma,Dharma|Crysis
-40,Conficker,Conficker|Kido
-41,Virut,Virut
-42,Sality,Sality
-43,Ramnit,Ramnit
-44,Neshta,Neshta
-45,Fireball,Fireball|ELEX
-46,InstallCore,InstallCore
-47,Superfish,Superfish|VisualDiscovery
-48,Wajam,Wajam|SearchAwesome
-49,Adrozek,Adrozek
-50,ChromeLoader,ChromeLoader
-51,RedLine,RedLineStealer|RedLine
-52,Raccoon,RaccoonStealer|Raccoon
-53,Vidar,Vidar
-54,Lumma,LummaStealer|Lumma
-55,Agent Tesla,AgentTesla
-56,FormBook,Formbook|XLoader
-57,Remcos,RemcosRAT|Remcos
-58,njRAT,njrat
-59,AsyncRAT,AsyncRAT
-60,Quasar,QuasarRAT|Quasar
-61,DarkComet,DarkComet
-62,NanoCore,NanoCore
-63,XWorm,XWorm
-64,DarkGate,DarkGate
-65,Zeus,ZeuS|Zbot
-66,Emotet,Heodo|Emotet
-67,TrickBot,TrickBot
-68,QakBot,QakBot|Quakbot|Qbot
-69,IcedID,IcedID
-70,Dridex,Dridex
-71,Ursnif,Gozi|Ursnif|ISFB
-72,SmokeLoader,SmokeLoader
-73,GuLoader,GuLoader
-74,SocGholish,SocGholish|FakeUpdates
-75,Raspberry Robin,RaspberryRobin
-76,LockBit,LockBit
-77,BlackCat,BlackCat|ALPHV
-78,Conti,Conti
-79,Ryuk,Ryuk
-80,REvil,Sodinokibi|REvil
-81,Black Basta,BlackBasta
-82,Akira,Akira
-83,Play,PlayCrypt|Play
-84,Royal,BlackSuit|Royal
-85,Cl0p,Clop|Cl0p
-86,Rhysida,Rhysida
-87,Cobalt Strike,CobaltStrike
-88,Sliver,Sliver
-89,Brute Ratel,BruteRatel
-90,Kovter,Kovter
-91,Poweliks,Poweliks|Powessere
-92,Purple Fox,PurpleFox
-93,ZeroAccess,ZeroAccess|Sirefef
-94,TDL4,TDSS|TDL4|Alureon
-95,Necurs,Necurs|NecursRootkit
-96,FiveSys,
-97,AuKill,AuKill|Terminator|spyboy|Spyboy
-98,BlackLotus,BlackLotus
-99,Mimikatz,Mimikatz
-100,Meterpreter,Meterpreter|Metasploit
+Number,Name,Queries,Mirror
+1,MEMZ,MEMZ,endermanch:trojans/MEMZ.zip
+2,BonziBuddy,BonziBuddy|Bonzi,
+3,Bonzify,Bonzify,
+4,Monoxide,Monoxide,
+5,NoEscape,NoEscape,endermanch:NoEscape.zip
+6,Mrs Major,MrsMajor|Mrs.Major,
+7,Hydra,Hydra|HydraTrojan|GDI.Hydra,endermanch:jokes/Hydra.zip
+8,Rensenware,Rensenware,
+9,Annabelle,Annabelle,
+10,Jigsaw,Jigsaw,thezoo:Ransomware.Jigsaw
+11,ILOVEYOU,ILOVEYOU|LoveLetter|VBS.LoveLetter|LoveBug,thezoo:VBS.LoveLetter
+12,Anna Kournikova,AnnaKournikova|VBSWG|VBS.SST|Kournikova,
+13,Melissa,Melissa,
+14,Krotten,Krotten,endermanch:ransomwares/Krotten.zip
+15,Reveton,Reveton,
+16,WinLocker,WinLock|WinLocker,
+17,WinFixer,WinFixer,
+18,Brontok,Brontok,
+19,Blaster,Blaster|Lovsan|MSBlast|MSBlaster,
+20,Sasser,Sasser,
+21,MyDoom,MyDoom,
+22,Netsky,Netsky,
+23,Bagle,Bagle|Beagle|Bagle.A,thezoo:W32.Beagle
+24,Sobig,Sobig,
+25,Koobface,Koobface,
+26,Petya,Petya,
+27,NotPetya,NotPetya,
+28,WannaCry,WannaCry|WannaCryptor,
+29,Bad Rabbit,BadRabbit,
+30,CryptoLocker,CryptoLocker,
+31,CryptoWall,CryptoWall,
+32,TeslaCrypt,TeslaCrypt,
+33,Locky,Locky,
+34,Cerber,Cerber,
+35,GandCrab,GandCrab,
+36,Satana,Satana,
+37,STOP Djvu,Stop|Djvu,
+38,Phobos,Phobos,
+39,Dharma,Dharma|Crysis,
+40,Conficker,Conficker|Kido,
+41,Virut,Virut,
+42,Sality,Sality,
+43,Ramnit,Ramnit,
+44,Neshta,Neshta,
+45,Fireball,Fireball|ELEX,
+46,InstallCore,InstallCore,
+47,Superfish,Superfish|VisualDiscovery,
+48,Wajam,Wajam|SearchAwesome,
+49,Adrozek,Adrozek,
+50,ChromeLoader,ChromeLoader,
+51,RedLine,RedLineStealer|RedLine,
+52,Raccoon,RaccoonStealer|Raccoon,
+53,Vidar,Vidar,
+54,Lumma,LummaStealer|Lumma,
+55,Agent Tesla,AgentTesla,
+56,FormBook,Formbook|XLoader,
+57,Remcos,RemcosRAT|Remcos,
+58,njRAT,njrat,
+59,AsyncRAT,AsyncRAT,
+60,Quasar,QuasarRAT|Quasar,
+61,DarkComet,DarkComet,
+62,NanoCore,NanoCore,
+63,XWorm,XWorm,
+64,DarkGate,DarkGate,
+65,Zeus,ZeuS|Zbot,
+66,Emotet,Heodo|Emotet,
+67,TrickBot,TrickBot,
+68,QakBot,QakBot|Quakbot|Qbot,
+69,IcedID,IcedID,
+70,Dridex,Dridex,
+71,Ursnif,Gozi|Ursnif|ISFB,
+72,SmokeLoader,SmokeLoader,
+73,GuLoader,GuLoader,
+74,SocGholish,SocGholish|FakeUpdates,
+75,Raspberry Robin,RaspberryRobin,
+76,LockBit,LockBit,
+77,BlackCat,BlackCat|ALPHV,
+78,Conti,Conti,
+79,Ryuk,Ryuk,
+80,REvil,Sodinokibi|REvil,
+81,Black Basta,BlackBasta,
+82,Akira,Akira,
+83,Play,PlayCrypt|Play,
+84,Royal,BlackSuit|Royal,
+85,Cl0p,Clop|Cl0p,
+86,Rhysida,Rhysida,
+87,Cobalt Strike,CobaltStrike,
+88,Sliver,Sliver,
+89,Brute Ratel,BruteRatel,
+90,Kovter,Kovter,
+91,Poweliks,Poweliks|Powessere,thezoo:Poweliks
+92,Purple Fox,PurpleFox,
+93,ZeroAccess,ZeroAccess|Sirefef,thezoo:ZeroAccess
+94,TDL4,TDSS|TDL4|Alureon,
+95,Necurs,Necurs|NecursRootkit,
+96,FiveSys,,
+97,AuKill,AuKill|Terminator|spyboy|Spyboy,
+98,BlackLotus,BlackLotus,
+99,Mimikatz,Mimikatz,
+100,Meterpreter,Meterpreter|Metasploit,

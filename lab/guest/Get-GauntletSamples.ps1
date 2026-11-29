@@ -1,19 +1,25 @@
 <#
   Inside the filming VM only, while it is on the Online network and before the 'ready'
-  checkpoint. Fetches one sample of each family in GAUNTLET.md from MalwareBazaar, as the
-  password-protected zips MalwareBazaar serves (password: infected), into one folder.
+  checkpoint. Fetches one sample of each family in GAUNTLET.md, as password-protected zips, into
+  one folder, with a manifest.csv saying where each came from and its zip password.
 
   Nothing is extracted. blackshard and Defender cannot read inside an encrypted zip, so the
   samples stay inert until you unzip one for its episode.
 
-  MalwareBazaar's API needs a free account's Auth-Key (bazaar.abuse.ch, "API key" on your
-  account page). You are asked for it when the script starts; it is not saved anywhere.
+  Where gauntlet-sources.csv names a Mirror, the sample comes from that curated GitHub collection:
+    thezoo:<folder>      theZoo (github.com/ytisf/theZoo), zip password "infected", checked
+                         against the hash file next to it.
+    endermanch:<path>    Endermanch's MalwareDatabase (github.com/Endermanch/MalwareDatabase),
+                         zip password "mysubsarethebest".
+  Everything else comes from MalwareBazaar: each family is looked up by the names in Queries,
+  first as a signature, then as a tag, and the newest Windows file is taken (zip password
+  "infected"). MalwareBazaar's API needs a free account's Auth-Key (bazaar.abuse.ch, "API key" on
+  your account page); you are asked for it only when a MalwareBazaar lookup is needed, and it is
+  not saved anywhere.
 
-  Each family is looked up by the names in gauntlet-sources.csv, first as a MalwareBazaar
-  signature, then as a tag, and the newest Windows file is taken. Families with nothing found are
-  listed at the end with where else GAUNTLET.md says to look. Run it again to retry those; files
-  already downloaded are kept. MalwareBazaar limits downloads per day; if it starts refusing,
-  run it again the next day and it picks up where it stopped.
+  Families with nothing found are listed at the end. Run it again to retry those; files already
+  downloaded are kept (-Force replaces them). MalwareBazaar limits downloads per day; if it starts
+  refusing, run it again the next day and it picks up where it stopped.
 
   A sample found by tag rather than signature is only what its uploader called it. Check each
   one with --evaluate-corpus (FILMING.md step 3) before planning an episode around it.
@@ -33,6 +39,10 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $api = 'https://mb-api.abuse.ch/api/v1/'
+$mirrors = @{
+    thezoo     = @{ Base = 'https://raw.githubusercontent.com/ytisf/theZoo/master/malware/Binaries/'; Password = 'infected' }
+    endermanch = @{ Base = 'https://raw.githubusercontent.com/Endermanch/MalwareDatabase/master/'; Password = 'mysubsarethebest' }
+}
 # Windows files, in the order a family's sample is preferred. MalwareBazaar also holds Android and
 # Linux samples under some of the same names (Hydra, for one), which are no use here. Archives are
 # left out: a zip tagged with a family's name held a GitHub website for Monoxide and an Android
@@ -40,14 +50,20 @@ $api = 'https://mb-api.abuse.ch/api/v1/'
 $fileTypes = @('exe', 'dll', 'msi', 'sys', 'scr', 'vbs', 'js', 'hta', 'ps1', 'bat', 'cmd',
     'lnk', 'doc', 'docm', 'xls', 'xlsm', 'rtf', 'jar')
 
-$secure = Read-Host 'MalwareBazaar Auth-Key' -AsSecureString
-$key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
-    [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
-if ([string]::IsNullOrWhiteSpace($key)) { throw 'No Auth-Key was entered.' }
-$headers = @{ 'Auth-Key' = $key.Trim() }
+$script:headers = $null
+function Get-BazaarHeaders {
+    if (-not $script:headers) {
+        $secure = Read-Host 'MalwareBazaar Auth-Key' -AsSecureString
+        $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
+            [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+        if ([string]::IsNullOrWhiteSpace($key)) { throw 'No Auth-Key was entered.' }
+        $script:headers = @{ 'Auth-Key' = $key.Trim() }
+    }
+    $script:headers
+}
 
 function Invoke-Bazaar([hashtable]$Body) {
-    $response = Invoke-RestMethod -Uri $api -Method Post -Headers $headers -Body $Body -UseBasicParsing
+    $response = Invoke-RestMethod -Uri $api -Method Post -Headers (Get-BazaarHeaders) -Body $Body -UseBasicParsing
     if ($response.query_status -in 'no_api_key', 'user_blacklisted', 'unknown_auth_key', 'illegal_auth_key') {
         throw "MalwareBazaar refused the Auth-Key ($($response.query_status))."
     }
@@ -75,8 +91,100 @@ function Find-Sample([string]$Name) {
     $null
 }
 
+function Test-IsZip([string]$Path) {
+    $head = New-Object byte[] 2
+    $stream = [IO.File]::OpenRead($Path)
+    try { $read = $stream.Read($head, 0, 2) } finally { $stream.Dispose() }
+    $read -eq 2 -and $head[0] -eq 0x50 -and $head[1] -eq 0x4B
+}
+
+function Get-Text([string]$Uri) {
+    $content = (Invoke-WebRequest -Uri $Uri -UseBasicParsing).Content
+    if ($content -is [byte[]]) { $content = [Text.Encoding]::ASCII.GetString($content) }
+    $content
+}
+
+# Fetches a mirror's zip to $Partial and returns what the manifest records, or a reason string.
+function Get-FromMirror([string]$Mirror, [string]$Partial) {
+    $kind, $path = $Mirror -split ':', 2
+    $source = $mirrors[$kind]
+    if (-not $source -or -not $path) { return "unknown mirror '$Mirror'" }
+    if ($kind -eq 'thezoo') {
+        $folder = $source.Base + [Uri]::EscapeDataString($path) + '/'
+        $zipUri = $folder + [Uri]::EscapeDataString($path) + '.zip'
+    }
+    else {
+        $zipUri = $source.Base + (($path -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+    }
+    Invoke-WebRequest -Uri $zipUri -UseBasicParsing -OutFile $Partial
+    if (-not (Test-IsZip $Partial)) { return "the mirror did not return a zip ($zipUri)" }
+    $sha256 = (Get-FileHash -LiteralPath $Partial -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    if ($kind -eq 'thezoo') {
+        # theZoo keeps the zip's hash beside it, as SHA-256 or SHA-1 depending on the folder.
+        foreach ($check in @(@{ Ext = '.sha256'; Algorithm = 'SHA256' }, @{ Ext = '.sha'; Algorithm = 'SHA1' })) {
+            try { $expected = Get-Text ($folder + [Uri]::EscapeDataString($path) + $check.Ext) } catch { continue }
+            $expected = ($expected -split '\s+' | Where-Object { $_ })[0]
+            $actual = (Get-FileHash -LiteralPath $Partial -Algorithm $check.Algorithm).Hash
+            if (-not $actual.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) {
+                return "the zip does not match theZoo's $($check.Ext) file"
+            }
+            break
+        }
+    }
+    [pscustomobject]@{
+        Source    = "$kind`:$path"
+        Password  = $source.Password
+        Signature = ''
+        FileName  = Split-Path -Leaf $path
+        FileType  = 'zip'
+        Sha256    = $sha256
+        FirstSeen = ''
+    }
+}
+
+# Fetches the newest matching MalwareBazaar sample to $Partial; returns the record or a reason.
+function Get-FromBazaar([string[]]$Queries, [string]$Partial) {
+    $sample = $null
+    foreach ($query in $Queries) {
+        $sample = Find-Sample $query
+        if ($sample) { break }
+    }
+    if (-not $sample) { return "nothing found for $($Queries -join ', ')" }
+    Invoke-WebRequest -Uri $api -Method Post -Headers (Get-BazaarHeaders) -UseBasicParsing -OutFile $Partial `
+        -Body @{ query = 'get_file'; sha256_hash = $sample.sha256_hash }
+    Start-Sleep -Milliseconds 500
+    if (-not (Test-IsZip $Partial)) {
+        # An error comes back as JSON instead of a zip.
+        return "download refused ($(Get-Content -LiteralPath $Partial -Raw -ErrorAction SilentlyContinue))"
+    }
+    [pscustomobject]@{
+        Source    = 'malwarebazaar'
+        Password  = 'infected'
+        Signature = $sample.signature
+        FileName  = $sample.file_name
+        FileType  = $sample.file_type
+        Sha256    = $sample.sha256_hash
+        FirstSeen = $sample.first_seen
+    }
+}
+
 New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-$manifest = Join-Path $Destination 'manifest.csv'
+$manifestPath = Join-Path $Destination 'manifest.csv'
+$columns = 'Number', 'Name', 'Source', 'Password', 'Signature', 'FileName', 'FileType', 'Sha256', 'FirstSeen', 'Zip'
+# Earlier runs wrote no Source or Password columns; those rows all came from MalwareBazaar.
+$manifest = @{}
+if (Test-Path -LiteralPath $manifestPath) {
+    foreach ($entry in Import-Csv -LiteralPath $manifestPath) {
+        $record = [ordered]@{}
+        foreach ($column in $columns) {
+            $record[$column] = if ($entry.PSObject.Properties[$column]) { $entry.$column } else { '' }
+        }
+        if (-not $record.Source) { $record.Source = 'malwarebazaar'; $record.Password = 'infected' }
+        $manifest[[int]$entry.Number] = [pscustomobject]$record
+    }
+}
+
 $rows = Import-Csv -LiteralPath $Sources
 if ($Only) { $rows = @($rows | Where-Object { [int]$_.Number -in $Only }) }
 
@@ -90,58 +198,40 @@ foreach ($row in $rows) {
         $kept++
         continue
     }
+    $mirror = if ($row.PSObject.Properties['Mirror']) { $row.Mirror } else { '' }
     $queries = @($row.Queries -split '\|' | Where-Object { $_ })
-    if (-not $queries) {
-        $missing.Add("#$($row.Number) $($row.Name): not on MalwareBazaar; see GAUNTLET.md")
+    if (-not $mirror -and -not $queries) {
+        $missing.Add("#$($row.Number) $($row.Name): no known source; see GAUNTLET.md")
         continue
     }
 
     # Each family can take several lookups; without this a long run looks frozen.
     Write-Host "[*] $label ..." -ForegroundColor DarkGray
-    $sample = $null
-    foreach ($query in $queries) {
-        $sample = Find-Sample $query
-        if ($sample) { break }
-    }
-    if (-not $sample) {
-        $missing.Add("#$($row.Number) $($row.Name): nothing found for $($queries -join ', ')")
-        continue
-    }
-
     $partial = "$target.part"
-    Invoke-WebRequest -Uri $api -Method Post -Headers $headers -UseBasicParsing -OutFile $partial `
-        -Body @{ query = 'get_file'; sha256_hash = $sample.sha256_hash }
-    Start-Sleep -Milliseconds 500
-    $head = New-Object byte[] 2
-    $stream = [IO.File]::OpenRead($partial)
-    try { $read = $stream.Read($head, 0, 2) } finally { $stream.Dispose() }
-    if ($read -lt 2 -or $head[0] -ne 0x50 -or $head[1] -ne 0x4B) {
-        # An error comes back as JSON instead of a zip.
-        $reason = (Get-Content -LiteralPath $partial -Raw -ErrorAction SilentlyContinue)
-        Remove-Item -LiteralPath $partial -Force
-        $missing.Add("#$($row.Number) $($row.Name): download refused ($reason)")
+    $result = if ($mirror) { Get-FromMirror $mirror $partial } else { Get-FromBazaar $queries $partial }
+    if ($result -is [string]) {
+        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        $missing.Add("#$($row.Number) $($row.Name): $result")
         continue
     }
     Move-Item -LiteralPath $partial -Destination $target -Force
-    [pscustomobject]@{
-        Number    = $row.Number
-        Name      = $row.Name
-        Signature = $sample.signature
-        FileName  = $sample.file_name
-        FileType  = $sample.file_type
-        Sha256    = $sample.sha256_hash
-        FirstSeen = $sample.first_seen
-        Zip       = Split-Path -Leaf $target
-    } | Export-Csv -LiteralPath $manifest -NoTypeInformation -Append
+    $record = [ordered]@{ Number = $row.Number; Name = $row.Name }
+    foreach ($property in $result.PSObject.Properties) { $record[$property.Name] = $property.Value }
+    $record.Zip = Split-Path -Leaf $target
+    $manifest[[int]$row.Number] = [pscustomobject]$record
+    # Written after every sample, so an interrupted run still leaves an accurate manifest.
+    $manifest.GetEnumerator() | Sort-Object Name | ForEach-Object { $_.Value } |
+        Select-Object $columns | Export-Csv -LiteralPath $manifestPath -NoTypeInformation
     $downloaded++
-    Write-Host ("[+] {0}  {1} ({2}, {3})" -f $label, $sample.file_name, $sample.file_type, $sample.signature)
+    Write-Host ("[+] {0}  {1} ({2}, {3})" -f $label, $result.FileName, $result.Source, $result.FileType)
 }
 
 Write-Host ''
 Write-Host "[+] $downloaded downloaded, $kept already there, $($missing.Count) not found. Folder: $Destination" -ForegroundColor Green
-Write-Host '    Zip password: infected. Do not unzip until the VM is isolated.' -ForegroundColor Yellow
+Write-Host '    Zip passwords are in manifest.csv (infected, or mysubsarethebest for Endermanch).' -ForegroundColor Yellow
+Write-Host '    Do not unzip until the VM is isolated.' -ForegroundColor Yellow
 if ($missing.Count) {
     Write-Host ''
-    Write-Host 'Not found on MalwareBazaar; get these by hand (sources are in GAUNTLET.md):' -ForegroundColor Yellow
+    Write-Host 'Not found; get these by hand (sources are in GAUNTLET.md):' -ForegroundColor Yellow
     $missing | ForEach-Object { Write-Host "    $_" }
 }
