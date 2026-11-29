@@ -63,7 +63,12 @@ Inside the VM, `NEXT-STEPS.txt` on the Desktop has the same list:
    Set-VMDvdDrive -VMName blackshard-film -ControllerNumber 1 -ControllerLocation 0 -Path $null
    Checkpoint-VM -Name blackshard-film -SnapshotName base
    ```
-6. Download the sample ZIPs into `C:\samples`. **Don't unzip them yet.**
+6. Download the sample ZIPs. **Don't unzip them yet.** For the whole gauntlet at once, make a free
+   MalwareBazaar account (bazaar.abuse.ch) and, in an admin PowerShell in the VM, run
+   `F:\guest\Get-GauntletSamples.ps1` (the BSLAB drive's letter may differ). It asks for your
+   Auth-Key, saves one encrypted zip per family in `Desktop\gauntlet` with a `manifest.csv` of what
+   it got, and lists the families it could not find. Get those by hand from the sources in
+   GAUNTLET.md. Run it again to retry; finished downloads are kept.
 7. On the host, run `.\Set-LabNetwork.ps1 -Mode Isolated`. In the VM, `Test-Isolation.ps1` should
    now show everything blocked.
 8. Pause protection, unzip the samples, run `--evaluate-corpus` (FILMING.md step 3), put them on the
@@ -112,6 +117,7 @@ unloaded). Then retake `base` and `ready`.
 | `guest\Setup-Guest.ps1` | VM | first-logon configuration |
 | `guest\Test-Isolation.ps1` | VM | reachability check |
 | `guest\Get-BlackshardRelease.ps1` | VM | download + verify + test-sign the testing build |
+| `guest\Get-GauntletSamples.ps1` | VM | one encrypted zip per GAUNTLET.md family from MalwareBazaar (`guest\gauntlet-sources.csv` lists the names it searches for) |
 | `guest\Disable-Defender.ps1` | VM | Defender off, no sample upload |
 
 ## Removing the lab
