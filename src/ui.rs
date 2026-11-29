@@ -3,7 +3,7 @@ use crate::elevation::{self, QuarantineAdminAction};
 use crate::history::{EventKind, SecurityEvent};
 use crate::ipc::{
     DetectionVerdictView, IpcClient, QuarantineRecordView, RpcErrorCode, ScanFindingView,
-    ScanPhaseView, ScanRequestKind, ServiceScanJob, BLOCK_ACCEPTED_TOKEN,
+    ScanPhaseView, ScanProgressView, ScanRequestKind, ServiceScanJob, BLOCK_ACCEPTED_TOKEN,
 };
 use crate::quarantine::IsolationState;
 use chrono::{DateTime, Local, Utc};
@@ -33,6 +33,9 @@ const ALARM: Color32 = Color32::from_rgb(255, 64, 64);
 const OK: Color32 = TEXT;
 const ATTENTION: Color32 = SIGNAL;
 const PENDING: Color32 = MUTED;
+/// A protected machine wears the brand's yellow; a pause is the plain, quiet state.
+const PROTECTED: Color32 = SIGNAL;
+const PAUSED: Color32 = TEXT;
 
 const REGULAR_FONT: &str = "jetbrains-mono";
 const BOLD_FONT: &str = "jetbrains-mono-bold";
@@ -528,7 +531,7 @@ impl BlackshardApp {
         if already_running {
             self.notice = Some(Notice {
                 level: NoticeLevel::Warning,
-                message: "a scan is already running. stop it before starting another.".to_owned(),
+                message: "already hunting. stop it before starting another scan.".to_owned(),
                 created: Instant::now(),
             });
             return;
@@ -549,7 +552,7 @@ impl BlackshardApp {
         self.page = Page::Scan;
         self.notice = Some(Notice {
             level: NoticeLevel::Information,
-            message: "scan started. it keeps going while you look at other pages.".to_owned(),
+            message: "hunting. it keeps going while you look at other pages.".to_owned(),
             created: Instant::now(),
         });
     }
@@ -898,7 +901,7 @@ impl BlackshardApp {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
             ui.spacing_mut().item_spacing.x = 14.0;
-            shard_mark(ui, 22.0, TEXT);
+            shard_mark(ui, 26.0, TEXT);
             if show_name {
                 ui.add_space(2.0);
                 ui.label(display("blackshard", 17.0));
@@ -980,29 +983,25 @@ impl BlackshardApp {
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui, runtime: &UiRuntimeState) {
+        // Every scan is a hunt while it runs; the buttons that start one still say "scan".
         let hunt = self
             .scan_job
             .as_ref()
             .map(ServiceScanJob::snapshot)
-            .filter(|progress| progress.kind == ScanRequestKind::Turbo && !progress.is_finished());
+            .filter(|progress| !progress.is_finished());
         let (health, detail, color) = match &hunt {
-            Some(progress) => (
-                "hunting".to_owned(),
-                format!(
-                    "checked {} of {} files at full speed. {} {} stopped and removed so far.",
-                    group_digits(progress.scanned_files),
-                    group_digits(progress.discovered_files),
-                    group_digits(progress.quarantined_files),
-                    if progress.quarantined_files == 1 {
-                        "threat"
-                    } else {
-                        "threats"
-                    }
-                ),
-                SIGNAL,
-            ),
+            Some(progress) => ("hunting".to_owned(), hunt_detail(progress), SIGNAL),
             None => overall_health(runtime),
         };
+        // Pausing, or resuming with a hunt, waits only on a turbo hunt, as before.
+        let turbo_running = hunt
+            .as_ref()
+            .is_some_and(|progress| progress.kind == ScanRequestKind::Turbo);
+        let time = ui.input(|input| input.time);
+        if hunt.is_some() {
+            // Smooth enough for the sweep, and cheap on a machine drawing in software.
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        }
         // The userland self-test exercises the detection engine rather than kernel enforcement,
         // so it is just as runnable without a driver.
         let test_available = matches!(runtime.protection, ProtectionStatus::Active)
@@ -1020,14 +1019,25 @@ impl BlackshardApp {
         let mut turbo_requested = false;
         ui.horizontal_top(|ui| {
             // The secret turbo trigger: no cursor change, no tooltip.
-            if shard_mark(ui, 64.0, color).triple_clicked() {
+            let mark = if hunt.is_some() {
+                hunting_shard(ui, 64.0, color, time)
+            } else {
+                shard_mark(ui, 64.0, color)
+            };
+            if mark.triple_clicked() {
                 turbo_requested = true;
             }
             ui.add_space(18.0);
             ui.vertical(|ui| {
-                ui.label(display(&health, 30.0).color(color));
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(&detail).color(MUTED)).wrap());
+                if hunt.is_some() {
+                    hunting_label(ui, &health, 30.0, color, time);
+                } else {
+                    ui.label(display(&health, 30.0).color(color));
+                }
+                if !detail.is_empty() {
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new(&detail).color(MUTED)).wrap());
+                }
                 // The attention line often repeats the reason already in the detail.
                 if let Some(attention) = runtime
                     .attention
@@ -1102,17 +1112,6 @@ impl BlackshardApp {
                     open_scan_page = true;
                 }
             });
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "quick checks where malware lands and every running program. full checks \
-                         every local drive. both run at low priority.",
-                    )
-                    .size(12.0)
-                    .color(MUTED),
-                )
-                .wrap(),
-            );
         });
         if let Some(kind) = scan_request {
             self.start_scan(kind);
@@ -1165,9 +1164,9 @@ impl BlackshardApp {
                             seconds / 60,
                             seconds % 60
                         ))
-                        .color(ATTENTION),
+                        .color(PAUSED),
                     );
-                    if action_button(ui, "resume and hunt now", ALARM, hunt.is_none()).clicked() {
+                    if action_button(ui, "resume and hunt now", ALARM, !turbo_running).clicked() {
                         resume_requested = true;
                     }
                 });
@@ -1175,7 +1174,7 @@ impl BlackshardApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("pause for").color(MUTED));
                     for minutes in [1, 5, 15] {
-                        if action_button(ui, &format!("{minutes} min"), TEXT, hunt.is_none())
+                        if action_button(ui, &format!("{minutes} min"), TEXT, !turbo_running)
                             .clicked()
                         {
                             pause_minutes = Some(minutes);
@@ -1218,7 +1217,7 @@ impl BlackshardApp {
                     ProtectionTestStatus::Idle if !test_available => {
                         ("available once protection is active".to_owned(), MUTED)
                     }
-                    ProtectionTestStatus::Idle => ("not run yet".to_owned(), MUTED),
+                    ProtectionTestStatus::Idle => (String::new(), MUTED),
                     ProtectionTestStatus::Requested => ("queued".to_owned(), MUTED),
                     ProtectionTestStatus::Running => {
                         ("testing the protection path".to_owned(), MUTED)
@@ -1243,10 +1242,7 @@ impl BlackshardApp {
         section(ui, |ui| {
             section_title(ui, "recent activity", "");
             if self.activity.is_empty() {
-                empty_state(
-                    ui,
-                    "nothing has happened yet. detections, scans and changes appear here.",
-                );
+                empty_state(ui, "nothing yet.");
             } else {
                 activity_list(ui, self.activity.iter().take(5));
                 if self.activity.len() > 5 {
@@ -1269,51 +1265,18 @@ impl BlackshardApp {
             .is_some_and(|job| !job.snapshot().is_finished());
         let mut requested = None;
         section(ui, |ui| {
-            let choices = [
-                (
-                    "quick scan",
-                    "where malware lands, plus every running program. a few minutes",
-                    ScanRequestKind::Quick,
-                ),
-                (
-                    "full scan",
-                    "every local drive. this can take a long time",
-                    ScanRequestKind::Full,
-                ),
-                (
-                    "emergency scan",
-                    "protection on, then a full-speed hunt that removes what it convicts",
-                    ScanRequestKind::Turbo,
-                ),
-            ];
-            // The buttons share one fixed column so the descriptions line up, and each
-            // description wraps in what is left. (A grid sizes its columns from the previous
-            // frame, and wrapping text squeezed this one to a few letters.)
-            for (label, detail, kind) in choices {
-                let color = if kind == ScanRequestKind::Turbo {
-                    ALARM
-                } else {
-                    TEXT
-                };
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(170.0, 0.0),
-                        Layout::left_to_right(Align::Min),
-                        |ui| {
-                            // The column is as wide as the widest button, whatever this one is.
-                            ui.set_min_width(170.0);
-                            if action_button(ui, label, color, !running).clicked() {
-                                requested = Some(kind);
-                            }
-                        },
-                    );
-                    // Down to the button's text line, then wrapped in whatever width is left.
-                    ui.vertical(|ui| {
-                        ui.add_space(6.0);
-                        ui.add(egui::Label::new(RichText::new(detail).color(MUTED)).wrap());
-                    });
-                });
-            }
+            ui.horizontal_wrapped(|ui| {
+                for (label, kind, color) in [
+                    ("quick scan", ScanRequestKind::Quick, TEXT),
+                    ("full scan", ScanRequestKind::Full, TEXT),
+                    // It removes what it convicts, so it is red and asks first.
+                    ("emergency scan", ScanRequestKind::Turbo, ALARM),
+                ] {
+                    if action_button(ui, label, color, !running).clicked() {
+                        requested = Some(kind);
+                    }
+                }
+            });
             ui.add_space(18.0);
             ui.label("or one file or folder");
             ui.horizontal(|ui| {
@@ -1345,10 +1308,7 @@ impl BlackshardApp {
         section(ui, |ui| {
             let Some(progress) = snapshot.as_ref() else {
                 section_title(ui, "progress", "");
-                empty_state(
-                    ui,
-                    "no scan has run since blackshard opened. start one above.",
-                );
+                empty_state(ui, "no scans yet.");
                 return;
             };
 
@@ -1453,12 +1413,7 @@ impl BlackshardApp {
         });
 
         if self.quarantine_records.is_empty() {
-            section(ui, |ui| {
-                empty_state(
-                    ui,
-                    "nothing is in quarantine. files blackshard isolates will wait here.",
-                )
-            });
+            section(ui, |ui| empty_state(ui, "nothing in quarantine."));
             return;
         }
 
@@ -1523,11 +1478,7 @@ impl BlackshardApp {
     }
 
     fn render_activity(&mut self, ui: &mut egui::Ui) {
-        page_heading(
-            ui,
-            "activity",
-            "everything blackshard did on this machine, newest first.",
-        );
+        page_heading(ui, "activity", "");
         ui.horizontal(|ui| {
             if action_button(ui, "refresh", TEXT, true).clicked() {
                 self.refresh_persistent_views();
@@ -1549,10 +1500,7 @@ impl BlackshardApp {
         });
         section(ui, |ui| {
             if self.activity.is_empty() {
-                empty_state(
-                    ui,
-                    "nothing has happened yet. detections, scans and changes appear here.",
-                );
+                empty_state(ui, "nothing yet.");
             } else {
                 activity_list(ui, &self.activity);
             }
@@ -1595,13 +1543,13 @@ impl BlackshardApp {
                     changed |= ui
                         .checkbox(
                             &mut self.settings.ransomware_block_mode,
-                            "stop them, and quarantine unsigned ones (needs the kernel filter)",
+                            "stop them and quarantine unsigned ones",
                         )
                         .changed();
                     changed |= ui
                         .checkbox(
                             &mut self.settings.rollback_documents,
-                            "keep a copy of a document before an unknown program changes it, to undo ransomware",
+                            "keep copies of documents to undo ransomware",
                         )
                         .changed();
                 });
@@ -1657,11 +1605,7 @@ impl BlackshardApp {
         });
 
         section(ui, |ui| {
-            section_title(
-                ui,
-                "updates",
-                "only signed, unexpired definitions newer than the installed ones are accepted",
-            );
+            section_title(ui, "updates", "");
             ui.horizontal(|ui| {
                 ui.label("check every");
                 changed |= ui
@@ -1688,20 +1632,14 @@ impl BlackshardApp {
         });
 
         section(ui, |ui| {
-            section_title(
-                ui,
-                "exclusions",
-                "blackshard never looks inside these. add only paths you fully trust.",
-            );
+            section_title(ui, "exclusions", "");
             if self.settings.exclusions_withheld {
                 // Malware running as you would love to read this list, so only an administrator
                 // sees it. Paths added here are added to it.
                 ui.label(
-                    RichText::new(
-                        "the list is shown only to administrators. paths you add here are added to it; to see or remove exclusions, open blackshard as administrator.",
-                    )
-                    .size(13.0)
-                    .color(MUTED),
+                    RichText::new("only administrators can see this list.")
+                        .size(13.0)
+                        .color(MUTED),
                 );
                 ui.add_space(6.0);
             }
@@ -1752,14 +1690,6 @@ impl BlackshardApp {
                 ui,
                 "independent testing",
                 certification_label(&runtime.certification),
-            );
-            ui.label(
-                RichText::new(
-                    "blackshard only claims independent certification when a named lab has \
-                     granted it. development builds always say so.",
-                )
-                .size(12.0)
-                .color(MUTED),
             );
         });
 
@@ -2129,32 +2059,97 @@ fn display(text: impl Into<String>, size: f32) -> RichText {
         .color(TEXT)
 }
 
+/// The blackshard mark's bars on a 7 by 9 grid, traced from the site's logo: `(column, top row,
+/// bottom row)`. Every picture of the mark comes from this: the app draws it, and
+/// tools/New-BlackshardIcon.ps1 draws the icons and logo images from a copy a test keeps equal.
+const SHARD_BARS: [(u8, u8, u8); 10] = [
+    (0, 6, 9),
+    (1, 3, 6),
+    (1, 7, 9),
+    (2, 0, 3),
+    (2, 7, 8),
+    (3, 1, 4),
+    (3, 6, 8),
+    (4, 3, 7),
+    (5, 4, 6),
+    (6, 5, 6),
+];
+
 /// The blackshard mark, drawn rather than loaded so it can take the colour of the machine's
-/// state. Bars on a 7 by 9 grid, traced from the site's logo: `(column, top row, bottom row)`.
+/// state.
 fn shard_mark(ui: &mut egui::Ui, height: f32, color: Color32) -> egui::Response {
-    const BARS: [(u8, u8, u8); 10] = [
-        (0, 6, 9),
-        (1, 3, 6),
-        (1, 7, 9),
-        (2, 0, 3),
-        (2, 7, 8),
-        (3, 1, 4),
-        (3, 6, 8),
-        (4, 3, 7),
-        (5, 4, 6),
-        (6, 5, 6),
-    ];
+    draw_shard(ui, height, |_| color)
+}
+
+/// The shard while a hunt runs: a band of light sweeps across its columns, left to right.
+fn hunting_shard(ui: &mut egui::Ui, height: f32, color: Color32, time: f64) -> egui::Response {
+    draw_shard(ui, height, |column| {
+        hunt_glow(color, time, f32::from(column) / 6.0)
+    })
+}
+
+/// How long the hunt's band of light takes to cross the shard or the word, in seconds.
+const HUNT_SWEEP_SECONDS: f64 = 1.4;
+
+/// `color` lit by the hunt's sweep at `position` (0 at the left edge, 1 at the right): full
+/// brightness under the band, dimmed elsewhere, so the mark and the word move as one.
+fn hunt_glow(color: Color32, time: f64, position: f32) -> Color32 {
+    // The band starts and ends off the edges, so every column gets its full rise and fall.
+    let band = (time / HUNT_SWEEP_SECONDS).fract() as f32 * 1.8 - 0.4;
+    let light = (1.0 - (position - band).abs() / 0.4).clamp(0.0, 1.0);
+    let level = 0.3 + 0.7 * light;
+    let scale = |channel: u8| (f32::from(channel) * level).round() as u8;
+    Color32::from_rgb(scale(color.r()), scale(color.g()), scale(color.b()))
+}
+
+/// The word "hunting", each letter lit by the same sweep as the shard beside it.
+fn hunting_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, time: f64) {
+    let mut job = egui::text::LayoutJob::default();
+    let letters = text.chars().count().max(2) - 1;
+    for (index, letter) in text.chars().enumerate() {
+        job.append(
+            letter.encode_utf8(&mut [0; 4]),
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::new(size, bold_family()),
+                extra_letter_spacing: size * TRACKING,
+                color: hunt_glow(color, time, index as f32 / letters as f32),
+                ..Default::default()
+            },
+        );
+    }
+    ui.label(job);
+}
+
+fn draw_shard(
+    ui: &mut egui::Ui,
+    height: f32,
+    color_of_column: impl Fn(u8) -> Color32,
+) -> egui::Response {
+    use egui::emath::GuiRounding;
     let row = height / 9.0;
     let column = row * 1.01;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(column * 7.0, height), egui::Sense::click());
-    let gap = (column * 0.06).max(1.0);
-    for (x, top, bottom) in BARS {
+    // Every edge lands on a whole pixel. Edges between pixels were smoothed into grey, and at
+    // the nav bar's size a whole pixel of gap took a quarter of every column, and the mark read
+    // as a few thin scratches. Columns under six pixels drop the gap and draw solid; wider
+    // ones keep at least a whole pixel of it. tools/New-BlackshardIcon.ps1 uses the same rule.
+    let pixels_per_point = ui.pixels_per_point();
+    let gap = if column * pixels_per_point < 6.0 {
+        0.0
+    } else {
+        (column * 0.06).max(1.0 / pixels_per_point)
+    };
+    for (x, top, bottom) in SHARD_BARS {
         let min = rect.min + egui::vec2(f32::from(x) * column, f32::from(top) * row);
         let max =
             rect.min + egui::vec2((f32::from(x) + 1.0) * column - gap, f32::from(bottom) * row);
-        ui.painter()
-            .rect_filled(egui::Rect::from_min_max(min, max), 0.0, color);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(min, max).round_to_pixels(pixels_per_point),
+            0.0,
+            color_of_column(x),
+        );
     }
     response
 }
@@ -2481,9 +2476,9 @@ fn group_digits(value: u64) -> String {
 fn compact_health(runtime: &UiRuntimeState) -> (String, Color32) {
     match (&runtime.protection, &runtime.driver) {
         (ProtectionStatus::Active, DriverStatus::Connected | DriverStatus::NotRequired) => {
-            ("protected".to_owned(), OK)
+            ("protected".to_owned(), PROTECTED)
         }
-        (ProtectionStatus::Paused, _) => ("paused".to_owned(), ATTENTION),
+        (ProtectionStatus::Paused, _) => ("paused".to_owned(), PAUSED),
         (ProtectionStatus::Unavailable(_), _) => ("not protected".to_owned(), ALARM),
         (_, DriverStatus::Disconnected(_))
         | (_, DriverStatus::NotInstalled)
@@ -2497,25 +2492,18 @@ fn compact_health(runtime: &UiRuntimeState) -> (String, Color32) {
 
 fn overall_health(runtime: &UiRuntimeState) -> (String, String, Color32) {
     match (&runtime.protection, &runtime.driver) {
-        (ProtectionStatus::Active, DriverStatus::Connected) => (
-            "you're protected".to_owned(),
-            "blackshard checks every file as it is opened or run, from inside the kernel."
-                .to_owned(),
-            OK,
-        ),
+        (ProtectionStatus::Active, DriverStatus::Connected) => {
+            ("you're protected".to_owned(), String::new(), PROTECTED)
+        }
         // Real protection, narrower than the kernel tier. The scope is stated rather than rounded
         // up, so nobody believes they have file system coverage they do not have.
         (ProtectionStatus::Active, DriverStatus::NotRequired) => (
             "you're protected".to_owned(),
             "scripts and macros are checked through AMSI as they run, and scans and quarantine work. installing the signed driver adds checks on every file."
                 .to_owned(),
-            OK,
+            PROTECTED,
         ),
-        (ProtectionStatus::Paused, _) => (
-            "protection is paused".to_owned(),
-            "files are not checked as they open. you can still scan by hand.".to_owned(),
-            ATTENTION,
-        ),
+        (ProtectionStatus::Paused, _) => ("protection is paused".to_owned(), String::new(), PAUSED),
         (ProtectionStatus::Unavailable(reason), _) => (
             "not protected".to_owned(),
             reason.clone(),
@@ -2549,7 +2537,7 @@ fn protection_label(status: &ProtectionStatus) -> (String, Color32) {
     match status {
         ProtectionStatus::Starting => ("starting".to_owned(), ATTENTION),
         ProtectionStatus::Active => ("running".to_owned(), OK),
-        ProtectionStatus::Paused => ("paused".to_owned(), ATTENTION),
+        ProtectionStatus::Paused => ("paused".to_owned(), PAUSED),
         ProtectionStatus::Degraded(reason) => (format!("degraded: {reason}"), ATTENTION),
         ProtectionStatus::Unavailable(reason) => (format!("stopped: {reason}"), ALARM),
     }
@@ -2686,10 +2674,41 @@ fn definition_label(status: &DefinitionStatus) -> (String, Color32) {
     }
 }
 
+/// The line under "hunting" on the status page: what is being hunted and how far it has got.
+fn hunt_detail(progress: &ScanProgressView) -> String {
+    let plural = |count: u64, one: &'static str, many: &'static str| {
+        format!(
+            "{} {}",
+            group_digits(count),
+            if count == 1 { one } else { many }
+        )
+    };
+    let checked = format!(
+        "checked {} of {} files",
+        group_digits(progress.scanned_files),
+        group_digits(progress.discovered_files)
+    );
+    match &progress.kind {
+        ScanRequestKind::Turbo => format!(
+            "{checked} at full speed. {} stopped and removed so far.",
+            plural(progress.quarantined_files, "threat", "threats")
+        ),
+        kind => format!(
+            "{}: {checked}. {} found so far.",
+            match kind {
+                ScanRequestKind::Quick => "quick scan",
+                ScanRequestKind::Full => "full scan",
+                _ => "one file or folder",
+            },
+            plural(progress.malicious_files, "threat", "threats")
+        ),
+    }
+}
+
 fn scan_phase_label(phase: ScanPhaseView) -> (&'static str, Color32) {
     match phase {
         ScanPhaseView::Enumerating => ("finding files", PENDING),
-        ScanPhaseView::Scanning => ("scanning", SIGNAL),
+        ScanPhaseView::Scanning => ("hunting", SIGNAL),
         ScanPhaseView::Cancelling => ("stopping", ATTENTION),
         ScanPhaseView::Completed => ("done", OK),
         ScanPhaseView::Cancelled => ("stopped", ATTENTION),
@@ -2903,6 +2922,94 @@ mod tests {
     }
 
     #[test]
+    fn the_icon_script_draws_the_same_shard_as_the_app() {
+        let script = include_str!("../tools/New-BlackshardIcon.ps1");
+        let table = script
+            .split("# shard-bars-begin")
+            .nth(1)
+            .and_then(|rest| rest.split("# shard-bars-end").next())
+            .expect("the icon script marks its bar table");
+        let bars: Vec<(u8, u8, u8)> = table
+            .lines()
+            .filter_map(|line| {
+                let inner = line.trim().strip_prefix("@(")?;
+                let numbers: Vec<u8> = inner
+                    .trim_end_matches(',')
+                    .trim_end_matches(')')
+                    .split(',')
+                    .map(|number| number.trim().parse().ok())
+                    .collect::<Option<_>>()?;
+                match numbers[..] {
+                    [column, top, bottom] => Some((column, top, bottom)),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(bars, SHARD_BARS);
+    }
+
+    #[test]
+    fn protected_wears_the_yellow_and_a_pause_is_plain_white() {
+        let mut state = UiRuntimeState {
+            protection: ProtectionStatus::Active,
+            driver: DriverStatus::Connected,
+            ..UiRuntimeState::default()
+        };
+        assert_eq!(overall_health(&state).2, SIGNAL);
+        assert_eq!(compact_health(&state).1, SIGNAL);
+
+        state.protection = ProtectionStatus::Paused;
+        assert_eq!(overall_health(&state).2, TEXT);
+        assert_eq!(compact_health(&state).1, TEXT);
+    }
+
+    #[test]
+    fn the_hunt_sweep_lights_one_part_of_the_mark_and_never_blacks_out_the_rest() {
+        // Partway through a sweep the band sits left of centre.
+        let time = HUNT_SWEEP_SECONDS * 0.4;
+        let lit = hunt_glow(SIGNAL, time, 0.3);
+        let unlit = hunt_glow(SIGNAL, time, 1.0);
+        assert!(lit.r() > 240, "{lit:?}");
+        assert!(unlit.r() < lit.r() && unlit.r() >= 76);
+        // A moment later the band has moved right.
+        assert!(hunt_glow(SIGNAL, time + 0.5, 1.0).r() > unlit.r());
+    }
+
+    #[test]
+    fn every_running_scan_is_described_as_a_hunt() {
+        let mut progress = ScanProgressView {
+            id: Uuid::nil(),
+            kind: ScanRequestKind::Quick,
+            phase: ScanPhaseView::Scanning,
+            started_at: Utc::now(),
+            finished_at: None,
+            current_path: None,
+            discovered_files: 2_000,
+            scanned_files: 1_500,
+            scanned_bytes: 0,
+            clean_files: 1_499,
+            suspicious_files: 0,
+            malicious_files: 1,
+            quarantined_files: 1,
+            errors: 0,
+            findings: Vec::new(),
+            elapsed_millis: 0,
+            failure: None,
+            repairs: Vec::new(),
+        };
+        assert_eq!(
+            hunt_detail(&progress),
+            "quick scan: checked 1,500 of 2,000 files. 1 threat found so far."
+        );
+        progress.kind = ScanRequestKind::Turbo;
+        assert_eq!(
+            hunt_detail(&progress),
+            "checked 1,500 of 2,000 files at full speed. 1 threat stopped and removed so far."
+        );
+        assert_eq!(scan_phase_label(ScanPhaseView::Scanning).0, "hunting");
+    }
+
+    #[test]
     fn known_driver_failure_overrides_starting_state() {
         let state = UiRuntimeState {
             driver: DriverStatus::NotInstalled,
@@ -2924,7 +3031,7 @@ mod tests {
         assert_eq!(compact_health(&state).0, "protected");
         let (headline, detail, colour) = overall_health(&state);
         assert_eq!(headline, "you're protected");
-        assert_eq!(colour, OK);
+        assert_eq!(colour, PROTECTED);
 
         // The scope has to be stated, not rounded up to full file system coverage.
         assert!(detail.contains("AMSI"), "{detail}");

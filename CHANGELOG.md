@@ -217,6 +217,15 @@ changes are listed here, newest first.
 - The UI opens without a console window.
 
 ### Changed
+- "you're protected" is yellow, and a pause is plain white.
+- Every running scan reads "hunting", on the status page and the scan page, while the shard and
+  the word light up in a sweep. The buttons still say "scan".
+- Lines that only explained what the page already shows are gone: under the status headline,
+  under the scan buttons, beside each kind of scan, and under the settings sections.
+- The shortcut, window, installer and release-page logos are all drawn from the same 7 by 9 grid
+  as the shard in the app, by `tools/New-BlackshardIcon.ps1`. They were traced by hand and each
+  looked slightly different. Every icon size is drawn natively, and the shard's edges land on
+  whole pixels, so the small mark in the nav bar no longer looks thin.
 - A quieter UI: one column per page, plain outlined buttons, activity grouped by day with
   process ids and command lines on hover, and no build details on the status page (they are in
   settings).

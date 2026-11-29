@@ -143,7 +143,7 @@ if ($compiler.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $uiExecutable -Pat
 }
 
 $iconPath = Join-Path $buildRoot "blackshard.ico"
-& (Join-Path $PSScriptRoot "..\tools\New-BlackshardIcon.ps1") -LogoPath $logoSource -OutputPath $iconPath
+& (Join-Path $PSScriptRoot "..\tools\New-BlackshardIcon.ps1") -OutputPath $iconPath
 
 $versionFile = Join-Path $buildRoot "version.txt"
 [IO.File]::WriteAllText($versionFile, $Version, [Text.UTF8Encoding]::new($false))

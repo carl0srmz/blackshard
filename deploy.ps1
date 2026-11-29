@@ -110,7 +110,6 @@ try {
     # install.ps1 gives its Start menu and desktop shortcuts this icon, the same one the setup
     # installer uses: blackshard-ui.exe carries no icon of its own.
     & (Join-Path $PSScriptRoot "tools\New-BlackshardIcon.ps1") `
-        -LogoPath (Join-Path $PSScriptRoot "logo.png") `
         -OutputPath (Join-Path $distributionDirectory "blackshard.ico")
     $requiredArtifacts = @(
         "blackshard-service.exe",
