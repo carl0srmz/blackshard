@@ -61,7 +61,7 @@ suspend-then-kill, boot-record and registry repair) was built for these.
 | 14 | Krotten | Registry vandal, lock-outs | ✓ policy and association tree repair | VXU ✱ |
 | 15 | Reveton | Police-themed screen locker | ✓ kill; ✓ Winlogon repair; ✓ global hotkey | MB, VXU |
 | 16 | WinLocker family | Ransom screen lockers | ✓ kill; ✓ Winlogon shell repair; ✓ global hotkey | MB, VXU |
-| 17 | WinFixer | Rogue "antivirus" scareware | ✓ PUA; ✓ autostart cleanup | VXU ✱ |
+| 17 | WinFixer (filmed with Antivirus 360, another rogue AV of the same era) | Rogue "antivirus" scareware | ✓ PUA; ✓ autostart cleanup | VXU ✱; Antivirus 360 from malwarepad/malware-repo |
 | 18 | Brontok | Mass-mailer, disables regedit and folder options | ✓ policy repair | MB, VXU |
 | 19 | Blaster | RPC worm | ✓ signature (the exploit is patched on modern Windows) | VXU, ZOO |
 | 20 | Sasser | LSASS worm | ✓ signature | VXU, ZOO |
