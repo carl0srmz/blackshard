@@ -331,7 +331,7 @@ impl DetectionEngine {
         let native_index_start = Instant::now();
         let native_index_match = spare_windows_own_files(
             self.evaluate_native_index(&sample, &static_report, declared_size, digests.md5),
-            || crate::trust::windows_catalog_vouches_for(file),
+            || crate::trust::microsoft_signed(file),
         );
         let native_index_duration = native_index_start.elapsed();
 
@@ -860,23 +860,20 @@ fn is_unwanted_program_signature(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PUA."))
 }
 
-/// Drops a "potentially unwanted program" match on a file Windows itself vouches for.
+/// Drops a "potentially unwanted program" match on a file Microsoft itself signed.
 ///
 /// Those signatures are loose by design: `PUA.Win.File.Pemalform` matched Windows' own
-/// mswsock.dll, and every program that opened a network socket was then refused. A file a Windows
-/// security catalog signs is part of Windows or a driver package Microsoft signed, never adware.
+/// mswsock.dll, and every program that opened a network socket was then refused, and
+/// `PUA.Win.Packer.Lzexe` matched Defender's engine. Microsoft's own code is never adware.
 /// Malware signatures are kept whatever signs the file, because vulnerable signed drivers are
-/// real threats. `catalog_vouches` is only asked when a PUA signature matched.
+/// real threats. `microsoft_signed` is only asked when a PUA signature matched.
 fn spare_windows_own_files(
     matched: Option<IndexMatch>,
-    catalog_vouches: impl FnOnce() -> bool,
+    microsoft_signed: impl FnOnce() -> bool,
 ) -> Option<IndexMatch> {
     match matched {
-        Some(found) if is_unwanted_program_signature(&found.threat_name) && catalog_vouches() => {
-            log::info!(
-                "Ignored {} on a file a Windows security catalog signs",
-                found.threat_name
-            );
+        Some(found) if is_unwanted_program_signature(&found.threat_name) && microsoft_signed() => {
+            log::info!("Ignored {} on a file Microsoft signed", found.threat_name);
             None
         }
         other => other,
@@ -1365,19 +1362,33 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_own_dlls_are_vouched_for_by_a_catalog_and_new_files_are_not() {
+    fn microsofts_own_files_are_recognised_and_new_files_are_not() {
         let system = std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
             .unwrap();
+        // Catalog-signed, like most of System32.
         let mswsock = File::open(system.join(r"System32\mswsock.dll")).unwrap();
-        assert!(crate::trust::windows_catalog_vouches_for(&mswsock));
+        assert!(crate::trust::microsoft_signed(&mswsock));
+        // Signed directly: Defender's own service, wherever Defender is installed.
+        let platform = std::path::Path::new(r"C:\ProgramData\Microsoft\Windows Defender\Platform");
+        if let Some(engine) = fs::read_dir(platform)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("MsMpEng.exe"))
+            .find(|engine| engine.is_file())
+        {
+            assert!(
+                crate::trust::microsoft_signed(&File::open(&engine).unwrap()),
+                "{}",
+                engine.display()
+            );
+        }
 
         let directory = tempfile::tempdir().unwrap();
         let copy = directory.path().join("mswsock-copy.dll");
         fs::write(&copy, b"MZ not a windows file").unwrap();
-        assert!(!crate::trust::windows_catalog_vouches_for(
-            &File::open(&copy).unwrap()
-        ));
+        assert!(!crate::trust::microsoft_signed(&File::open(&copy).unwrap()));
     }
 
     #[test]

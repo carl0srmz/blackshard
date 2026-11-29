@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 // blackshard.dev's palette: black, white and one yellow, set in JetBrains Mono.
@@ -257,6 +257,11 @@ pub struct BlackshardApp {
     settings_save_at: Option<Instant>,
     /// Set when an elevated settings helper exits, so the page re-reads the service's settings.
     elevated_save_finished: Arc<AtomicBool>,
+    /// When the last frame ran, by this process's clock and by the wall clock, to notice that
+    /// the machine was frozen in between.
+    last_frame: Option<(Instant, SystemTime)>,
+    /// The window's size before a one-pixel nudge, put back on the next frame.
+    surface_restore_size: Option<egui::Vec2>,
     /// A turbo hunt waiting for the scan it cancelled to stop.
     turbo_pending: bool,
     /// When to repaint the desktop again: the service freezes what started during the pause on
@@ -339,6 +344,8 @@ impl BlackshardApp {
             settings_dirty: false,
             settings_save_at: None,
             elevated_save_finished: Arc::new(AtomicBool::new(false)),
+            last_frame: None,
+            surface_restore_size: None,
             turbo_pending: false,
             turbo_repaint_at: None,
             last_agent_start: None,
@@ -782,6 +789,42 @@ impl BlackshardApp {
             }
             self.settings = settings;
             self.settings_loaded = true;
+        }
+    }
+
+    /// Rebuilds the window's drawing surface after the machine it runs on was frozen.
+    ///
+    /// When a Hyper-V checkpoint of a running VM saved or restored it, Windows sometimes put the
+    /// window's picture back about one title bar higher than its real place: the nav bar slid
+    /// under the title bar, and clicks landed on the wrong rows, until the window was resized or
+    /// reopened. So after a freeze the window grows by a pixel for one frame and shrinks back,
+    /// which gives it a fresh surface. A freeze shows as frames that stopped for far longer than
+    /// the second this window always asks for, or a wall clock that jumped against its own.
+    fn repair_surface_after_a_freeze(&mut self, ctx: &egui::Context) {
+        if let Some(size) = self.surface_restore_size.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        let now = (Instant::now(), SystemTime::now());
+        let Some((then, then_wall)) = self.last_frame.replace(now) else {
+            return;
+        };
+        let wall_gap = match now.1.duration_since(then_wall) {
+            Ok(gap) => gap.as_secs_f64(),
+            Err(backwards) => -backwards.duration().as_secs_f64(),
+        };
+        if !machine_was_frozen((now.0 - then).as_secs_f64(), wall_gap) {
+            return;
+        }
+        let viewport = ctx.input(|input| input.viewport().clone());
+        if viewport.maximized == Some(true) || viewport.fullscreen == Some(true) {
+            return;
+        }
+        if let Some(rect) = viewport.inner_rect {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                rect.size() + egui::vec2(1.0, 0.0),
+            ));
+            self.surface_restore_size = Some(rect.size());
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -1839,6 +1882,7 @@ impl Drop for BlackshardApp {
 impl eframe::App for BlackshardApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        self.repair_surface_after_a_freeze(ctx);
         self.poll_background_work();
         let runtime = self.runtime_snapshot();
 
@@ -1982,6 +2026,15 @@ impl eframe::App for BlackshardApp {
             Duration::from_secs(1)
         });
     }
+}
+
+/// Whether the time between two frames says the machine was frozen: frames that stopped for well
+/// over the one-second repaint this window always requests, or a wall clock that moved a quarter
+/// of a second more or less than the process's own clock. A Hyper-V checkpoint of a running VM
+/// freezes it too briefly to stop frames, but Windows then corrects the clock by the time lost
+/// (0.38 s in the lab); between two frames the two clocks otherwise agree to microseconds.
+fn machine_was_frozen(frame_gap_seconds: f64, wall_gap_seconds: f64) -> bool {
+    frame_gap_seconds > 4.0 || (wall_gap_seconds - frame_gap_seconds).abs() > 0.25
 }
 
 fn should_show_loading_screen(runtime: &UiRuntimeState) -> bool {
@@ -2919,6 +2972,19 @@ mod tests {
 
         state.driver = DriverStatus::Connected;
         assert_eq!(compact_health(&state).0, "protected");
+    }
+
+    #[test]
+    fn a_frozen_or_restored_machine_is_noticed_and_a_normal_second_is_not() {
+        assert!(!machine_was_frozen(1.0, 1.0));
+        assert!(!machine_was_frozen(0.15, 0.2));
+        // Frames stopped while the VM was saved for a checkpoint.
+        assert!(machine_was_frozen(9.0, 9.0));
+        // A live checkpoint: frames kept coming, then the clock was put forward 0.38 s.
+        assert!(machine_was_frozen(0.5, 0.88));
+        // Put back from a checkpoint: the wall clock is corrected past the process's clock.
+        assert!(machine_was_frozen(0.5, 3_600.0));
+        assert!(machine_was_frozen(0.5, -60.0));
     }
 
     #[test]

@@ -155,6 +155,15 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Adware signatures also spare files Microsoft signs directly, not only through Windows'
+  catalogs: `PUA.Win.Packer.Lzexe` matched Defender's own engine, `mpengine.dll`, which then
+  showed as a threat that could not be removed. The signer is read from the chain Windows
+  verified and must be one of Microsoft's own names under a Microsoft root, so third-party
+  drivers that Microsoft countersigns are still judged like any other file.
+- After a Hyper-V checkpoint saved or restored the VM, the window could be drawn about a title
+  bar too high, with the nav bar hidden and clicks landing on the wrong rows, until it was
+  resized or reopened. The window now notices that the machine was frozen and rebuilds its
+  surface by growing a pixel for one frame.
 - When a pause ran out, the window could report "the scan could not start: … local control read
   timed out" even though the hunt went on to run. The service listed every running program and
   every DLL loaded into them before answering, which took longer than the window's three-second

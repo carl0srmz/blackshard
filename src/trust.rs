@@ -33,12 +33,46 @@ pub fn verify_file(path: &Path) -> AuthenticodeStatus {
     platform::verify_file(path)
 }
 
-/// Whether one of Windows' security catalogs vouches for the open file: the way Windows signs its
-/// own binaries and the driver packages Microsoft signs. A file's embedded signature does not
-/// count, because anyone can buy a code-signing certificate and most adware carries one. The
-/// open handle is hashed, not the path, so the file judged is the file that was scanned.
-pub fn windows_catalog_vouches_for(file: &std::fs::File) -> bool {
-    platform::catalog_vouches_for(file)
+/// Whether Microsoft itself signed the open file, directly (Defender's engine) or through one of
+/// Windows' security catalogs (most of System32). Any other publisher's signature does not count,
+/// because anyone can buy a code-signing certificate and most adware carries one; nor do drivers
+/// Microsoft only countersigned for their makers. The open handle is hashed, not the path, so the
+/// file judged is the file that was scanned.
+pub fn microsoft_signed(file: &std::fs::File) -> bool {
+    platform::microsoft_signed(file)
+}
+
+/// Who signed a file, as the chain WinVerifyTrust verified says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Signer {
+    /// The signing certificate's common name.
+    pub name: String,
+    /// SHA-1 thumbprint of the root certificate the chain ends at.
+    pub root_sha1: [u8; 20],
+}
+
+/// Microsoft's code-signing roots: Root Certificate Authority 2010, 2011, and the 2001 one.
+const MICROSOFT_ROOTS: [&str; 3] = [
+    "3b1efd3a66ea28b16697394703a72ca340a05bd5",
+    "8f43288ad272f3103b6fb1428485ea3014c0bcfe",
+    "cdd4eeae6000ac7f40c3802c171e30148030c072",
+];
+
+/// The names Microsoft signs its own code under. Drivers that third parties put through
+/// Microsoft's signing programme chain to the same roots as "Microsoft Windows Hardware
+/// Compatibility Publisher" or "Microsoft Windows Third Party Component CA", and are not
+/// Microsoft's own, so they are not on this list.
+const MICROSOFT_SIGNERS: [&str; 3] = [
+    "Microsoft Windows",
+    "Microsoft Corporation",
+    "Microsoft Windows Publisher",
+];
+
+impl Signer {
+    pub(crate) fn is_microsofts_own(&self) -> bool {
+        MICROSOFT_ROOTS.contains(&hex::encode(self.root_sha1).as_str())
+            && MICROSOFT_SIGNERS.contains(&self.name.as_str())
+    }
 }
 
 /// How long a trusted result is reused for an unchanged file.
@@ -104,6 +138,8 @@ mod platform {
     const WTD_CHOICE_FILE: Dword = 1;
     const WTD_CHOICE_CATALOG: Dword = 2;
     const WTD_STATEACTION_IGNORE: Dword = 0;
+    const WTD_STATEACTION_VERIFY: Dword = 1;
+    const WTD_STATEACTION_CLOSE: Dword = 2;
 
     const WTD_CACHE_ONLY_URL_RETRIEVAL: Dword = 0x0000_1000;
 
@@ -253,17 +289,30 @@ mod platform {
     /// security catalog. Without this they all read as unsigned, and PowerShell or the shell would
     /// be judged like a dropped program. Tries the SHA-256 catalogs, then the older SHA-1 ones.
     fn verify_catalog(wide_path: &[u16], file: &File) -> Option<AuthenticodeStatus> {
+        with_catalog_member(wide_path, file, &mut |subject| {
+            map_winverifytrust_status(call_winverifytrust(WTD_CHOICE_CATALOG, subject))
+        })
+    }
+
+    /// Finds the security catalog that lists `file` and runs `check` on it as a WinVerifyTrust
+    /// catalog subject. The SHA-256 catalogs are tried first, then the older SHA-1 ones.
+    fn with_catalog_member<R>(
+        wide_path: &[u16],
+        file: &File,
+        check: &mut dyn FnMut(*mut c_void) -> R,
+    ) -> Option<R> {
         let sha256: Vec<u16> = "SHA256\0".encode_utf16().collect();
         [sha256.as_ptr(), ptr::null()]
             .into_iter()
-            .find_map(|algorithm| verify_catalog_with(wide_path, file, algorithm))
+            .find_map(|algorithm| with_catalog_member_using(wide_path, file, algorithm, check))
     }
 
-    fn verify_catalog_with(
+    fn with_catalog_member_using<R>(
         wide_path: &[u16],
         file: &File,
         algorithm: *const u16,
-    ) -> Option<AuthenticodeStatus> {
+        check: &mut dyn FnMut(*mut c_void) -> R,
+    ) -> Option<R> {
         let handle: Handle = file.as_raw_handle().cast();
         let mut admin: Handle = ptr::null_mut();
         let acquired = unsafe {
@@ -321,10 +370,9 @@ mod platform {
                     catalog_context: ptr::null_mut(),
                     admin_context: admin,
                 };
-                Some(map_winverifytrust_status(call_winverifytrust(
-                    WTD_CHOICE_CATALOG,
+                Some(check(
                     (&mut catalog_info as *mut WintrustCatalogInfo).cast(),
-                )))
+                ))
             } else {
                 None
             };
@@ -370,7 +418,127 @@ mod platform {
         verify_catalog(&wide_path, &file).unwrap_or(embedded)
     }
 
-    pub(super) fn catalog_vouches_for(file: &File) -> bool {
+    /// WinVerifyTrust on `subject`, keeping its state long enough to read who signed it: the
+    /// signer's name and its root's SHA-1 thumbprint, from the chain WinVerifyTrust itself built
+    /// and checked. `None` unless the signature verifies.
+    fn verified_signer(union_choice: Dword, subject: *mut c_void) -> Option<super::Signer> {
+        let run = |revocation_checks: Dword| {
+            let mut trust_data = WintrustData {
+                cb_struct: std::mem::size_of::<WintrustData>() as Dword,
+                policy_callback_data: ptr::null_mut(),
+                sip_client_data: ptr::null_mut(),
+                ui_choice: WTD_UI_NONE,
+                revocation_checks,
+                union_choice,
+                subject,
+                state_action: WTD_STATEACTION_VERIFY,
+                state_data: ptr::null_mut(),
+                url_reference: ptr::null_mut(),
+                provider_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+                ui_context: 0,
+                signature_settings: ptr::null_mut(),
+            };
+            let status = unsafe {
+                WinVerifyTrust(
+                    ptr::null_mut(),
+                    &GENERIC_AUTHENTICODE_POLICY,
+                    &mut trust_data,
+                )
+            };
+            let signer = if status == super::ERROR_SUCCESS {
+                unsafe { read_signer(trust_data.state_data) }
+            } else {
+                None
+            };
+            // The state holds the chain open until it is closed.
+            trust_data.state_action = WTD_STATEACTION_CLOSE;
+            unsafe {
+                WinVerifyTrust(
+                    ptr::null_mut(),
+                    &GENERIC_AUTHENTICODE_POLICY,
+                    &mut trust_data,
+                )
+            };
+            (status, signer)
+        };
+        match run(WTD_REVOKE_WHOLECHAIN) {
+            (super::CERT_E_REVOCATION_FAILURE | super::CRYPT_E_REVOCATION_OFFLINE, _) => {
+                run(WTD_REVOKE_NONE).1
+            }
+            (_, signer) => signer,
+        }
+    }
+
+    /// The first signer's name and root thumbprint out of a verified WinVerifyTrust state.
+    unsafe fn read_signer(state: Handle) -> Option<super::Signer> {
+        use windows_sys::Win32::Security::Cryptography::{
+            CertGetCertificateContextProperty, CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            CERT_SHA1_HASH_PROP_ID,
+        };
+        use windows_sys::Win32::Security::WinTrust::{
+            WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
+        };
+
+        let data = WTHelperProvDataFromStateData(state as isize);
+        if data.is_null() {
+            return None;
+        }
+        let signer = WTHelperGetProvSignerFromChain(data, 0, 0, 0);
+        if signer.is_null() || (*signer).pChainContext.is_null() {
+            return None;
+        }
+        let chain = &*(*signer).pChainContext;
+        if chain.cChain == 0 || chain.rgpChain.is_null() || (*chain.rgpChain).is_null() {
+            return None;
+        }
+        let simple = &**chain.rgpChain;
+        if simple.cElement == 0 || simple.rgpElement.is_null() {
+            return None;
+        }
+        let elements = std::slice::from_raw_parts(simple.rgpElement, simple.cElement as usize);
+        let (Some(first), Some(last)) = (elements.first(), elements.last()) else {
+            return None;
+        };
+        if first.is_null() || last.is_null() {
+            return None;
+        }
+        let leaf = (**first).pCertContext;
+        let root = (**last).pCertContext;
+        if leaf.is_null() || root.is_null() {
+            return None;
+        }
+
+        let mut name = [0u16; 256];
+        let length = CertGetNameStringW(
+            leaf,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            ptr::null(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        ) as usize;
+        if length <= 1 || length > name.len() {
+            return None;
+        }
+        let mut root_sha1 = [0u8; 20];
+        let mut size = root_sha1.len() as u32;
+        if CertGetCertificateContextProperty(
+            root,
+            CERT_SHA1_HASH_PROP_ID,
+            root_sha1.as_mut_ptr().cast(),
+            &mut size,
+        ) == 0
+            || size != 20
+        {
+            return None;
+        }
+        Some(super::Signer {
+            name: String::from_utf16_lossy(&name[..length - 1]),
+            root_sha1,
+        })
+    }
+
+    pub(super) fn microsoft_signed(file: &File) -> bool {
         use std::io::{Seek, SeekFrom};
         use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 
@@ -388,12 +556,40 @@ mod platform {
         }
         wide_path.truncate(written as usize);
         wide_path.push(0);
-        // The scan read this handle to its end, and the catalog hash reads it from where it is.
-        let mut reader = file;
-        if reader.seek(SeekFrom::Start(0)).is_err() {
+        // The scan read this handle to its end, and the hashes read it from where it is.
+        let rewind = || {
+            let mut reader = file;
+            reader.seek(SeekFrom::Start(0)).is_ok()
+        };
+        if !rewind() {
             return false;
         }
-        verify_catalog(&wide_path, file).is_some_and(|status| status.is_trusted())
+        // Signed directly, like Defender's engine, or through one of Windows' catalogs, like
+        // most of System32.
+        let mut file_info = WintrustFileInfo {
+            cb_struct: std::mem::size_of::<WintrustFileInfo>() as Dword,
+            file_path: wide_path.as_ptr(),
+            file: file.as_raw_handle().cast(),
+            known_subject: ptr::null_mut(),
+        };
+        let embedded = verified_signer(
+            WTD_CHOICE_FILE,
+            (&mut file_info as *mut WintrustFileInfo).cast(),
+        );
+        if embedded
+            .as_ref()
+            .is_some_and(super::Signer::is_microsofts_own)
+        {
+            return true;
+        }
+        if !rewind() {
+            return false;
+        }
+        with_catalog_member(&wide_path, file, &mut |subject| {
+            verified_signer(WTD_CHOICE_CATALOG, subject)
+        })
+        .flatten()
+        .is_some_and(|signer| signer.is_microsofts_own())
     }
 }
 
@@ -408,7 +604,7 @@ mod platform {
         )
     }
 
-    pub(super) fn catalog_vouches_for(_file: &std::fs::File) -> bool {
+    pub(super) fn microsoft_signed(_file: &std::fs::File) -> bool {
         false
     }
 }
@@ -477,6 +673,25 @@ fn map_winverifytrust_status(status: i32) -> AuthenticodeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_microsofts_own_signers_under_its_roots_count_as_microsoft() {
+        let root_2010: [u8; 20] = hex::decode(MICROSOFT_ROOTS[0]).unwrap().try_into().unwrap();
+        let signer = |name: &str, root_sha1| Signer {
+            name: name.to_owned(),
+            root_sha1,
+        };
+        assert!(signer("Microsoft Windows", root_2010).is_microsofts_own());
+        assert!(signer("Microsoft Corporation", root_2010).is_microsofts_own());
+        // Third-party drivers Microsoft signs for their makers chain to the same root.
+        assert!(!signer(
+            "Microsoft Windows Hardware Compatibility Publisher",
+            root_2010
+        )
+        .is_microsofts_own());
+        // The right name under someone else's root is not Microsoft.
+        assert!(!signer("Microsoft Windows", [7; 20]).is_microsofts_own());
+    }
 
     #[test]
     fn success_is_trusted_without_inventing_a_subject_name() {
