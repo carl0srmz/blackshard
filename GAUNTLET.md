@@ -50,26 +50,26 @@ suspend-then-kill, boot-record and registry repair) was built for these.
 | 3 | Bonzify | Script that force-installs BonziBuddy | ✓ AMSI; ✓ PUA signatures | EMD/GitHub ✱ |
 | 4 | Monoxide | GDI screen trojan | ✓ signature; ✓ desktop repaint | ✱ GDI-scene uploads |
 | 5 | NoEscape | GDI trojan, destructive payload | ✓ signature; ✓ boot-record and registry repair | EMD |
-| 6 | Mrs. Major | Creepy screen trojan, lock-out policies | ✓ policy-tree repair | EMD |
+| 6 | Mrs. Major (filmed with KillMBR, an MBR-wiping joke trojan, as Mrs Major is; from MalwareBazaar) | Creepy screen trojan, lock-out policies | ✓ policy-tree repair | EMD |
 | 7 | Hydra | Respawns more windows each time one is closed | ✓ suspend-all kill | EMD |
-| 8 | Rensenware | Joke ransomware (unlock by game score) | ✓ rollback; ✓ decoy documents | EMD, MB |
-| 9 | Annabelle | Showy ransomware: MBR, Task Manager lock, IFEO | ✓ MBR, IFEO and policy repair | MB |
+| 8 | Rensenware (filmed with WannaPeace, a joke ransomware, as Rensenware is; from theZoo Win32.WannaPeace) | Joke ransomware (unlock by game score) | ✓ rollback; ✓ decoy documents | EMD, MB |
+| 9 | Annabelle (filmed with RedBoot, a showy ransomware that overwrites the MBR, as Annabelle does; from theZoo Ransomware.RedBoot) | Showy ransomware: MBR, Task Manager lock, IFEO | ✓ MBR, IFEO and policy repair | MB |
 | 10 | Jigsaw | Ransomware that deletes files every hour | ✓ decoys; ✓ rollback of deletions | MB, ZOO |
 | 11 | ILOVEYOU | VBS mass-mailer, overwrites media files | ✓ AMSI for WSH; ✓ media files in rollback | ZOO, VXU |
-| 12 | Anna Kournikova | VBS mass-mailer | ✓ AMSI | VXU ✱ |
+| 12 | Anna Kournikova (filmed with NewLove, a VBS worm of the same family as ILOVEYOU and Anna Kournikova; from theZoo VBS.NewLove.A) | VBS mass-mailer | ✓ AMSI | VXU ✱ |
 | 13 | Melissa | Word macro worm | ✓ VBA analysis; ✓ Office-child rule | VXU |
 | 14 | Krotten | Registry vandal, lock-outs | ✓ policy and association tree repair | VXU ✱ |
 | 15 | Reveton | Police-themed screen locker | ✓ kill; ✓ Winlogon repair; ✓ global hotkey | MB, VXU |
 | 16 | WinLocker family | Ransom screen lockers | ✓ kill; ✓ Winlogon shell repair; ✓ global hotkey | MB, VXU |
 | 17 | WinFixer (filmed with Antivirus 360, another rogue AV of the same era) | Rogue "antivirus" scareware | ✓ PUA; ✓ autostart cleanup | VXU ✱; Antivirus 360 from malwarepad/malware-repo |
 | 18 | Brontok | Mass-mailer, disables regedit and folder options | ✓ policy repair | MB, VXU |
-| 19 | Blaster | RPC worm | ✓ signature (the exploit is patched on modern Windows) | VXU, ZOO |
+| 19 | Blaster (filmed with Nimda, a 2001 network worm, as Blaster is; from theZoo W32.Nimda.A) | RPC worm | ✓ signature (the exploit is patched on modern Windows) | VXU, ZOO |
 | 20 | Sasser | LSASS worm | ✓ signature | VXU, ZOO |
 | 21 | MyDoom | Mass-mailer and DDoS bot | ✓ signature; ✓ Run cleanup | VXU, ZOO |
 | 22 | Netsky | Mass-mailer | ✓ signature | VXU, ZOO |
 | 23 | Bagle | Mass-mailer and backdoor | ✓ signature; ✓ services and hosts-file repair | VXU, ZOO |
-| 24 | Sobig | Mass-mailer | ✓ signature | VXU, ZOO |
-| 25 | Koobface | Social-network worm | ✓ signature; ✓ Run cleanup | VXU |
+| 24 | Sobig (filmed with Klez, a mass-mailer of the same era as Sobig; from theZoo W32.Klez.H) | Mass-mailer | ✓ signature | VXU, ZOO |
+| 25 | Koobface (filmed with Mytob, a mass-mailing worm with a backdoor and Run persistence, as Koobface has; from theZoo W32.Mytob_EJ) | Social-network worm | ✓ signature; ✓ Run cleanup | VXU |
 
 ## Tier 2 (26–50): outbreaks, classic ransomware, infectors, adware
 
@@ -98,11 +98,11 @@ outside the watched list.
 | 42 | Sality | File infector, kills AVs | ✓ SFC; ✓ self-protection; **disinfection** | MB, VXU |
 | 43 | Ramnit | File infector and banking trojan | ✓ SFC; **disinfection** | MB, VXU |
 | 44 | Neshta | File infector | ✓ SFC; **disinfection** | MB, VXU |
-| 45 | Fireball | Browser hijacker | ✓ browser policy repair; **browser settings outside policy** | MB ✱ |
+| 45 | Fireball (filmed with Loadmoney, adware that installs browser add-ons, as Fireball does; from theZoo Trojan.Loadmoney) | Browser hijacker | ✓ browser policy repair; **browser settings outside policy** | MB ✱ |
 | 46 | InstallCore | Bundler | ✓ PUA | MB |
-| 47 | Superfish | Adware with a root certificate | ✓ root certificate repair | ✱ |
-| 48 | Wajam | Evasive adware | ✓ PUA; ✓ browser policy repair; **browser settings outside policy** | MB ✱ |
-| 49 | Adrozek | Browser modifier | ✓ browser policy repair; **browser files it patches** | MB ✱ |
+| 47 | Superfish (filmed with Somoto, bundled adware, as Superfish is; from theZoo Somoto) | Adware with a root certificate | ✓ root certificate repair | ✱ |
+| 48 | Wajam (filmed with DealPly, ad-injecting browser adware, as Wajam is; from MalwareBazaar) | Evasive adware | ✓ PUA; ✓ browser policy repair; **browser settings outside policy** | MB ✱ |
+| 49 | Adrozek (filmed with Shopper, a browser-modifying adware, as Adrozek is; from MalwareBazaar) | Browser modifier | ✓ browser policy repair; **browser files it patches** | MB ✱ |
 | 50 | ChromeLoader | Malicious extension plus PowerShell scheduled task | ✓ task cleanup by rule; ✓ forced-extension policy repair; ✓ `--load-extension` rule | MB |
 
 ## Tier 3 (51–75): modern crimeware
@@ -164,9 +164,9 @@ These kill or blind security products, run below the OS, or never touch disk. No
 | 92 | Purple Fox | Rootkit and worm, MSI-delivered | ✓ msiexec rule; ✓ hidden-process and loaded-driver scan | MB |
 | 93 | ZeroAccess | Rootkit, click-fraud | ✓ hidden-process and loaded-driver scan; **removal needs an offline scan** | ZOO, VXU |
 | 94 | TDL4/TDSS | MBR bootkit | ✓ MBR restore; ✓ boot-record scan | ZOO, VXU |
-| 95 | Necurs | Rootkit driver | ✓ vulnerable driver blocklist; ✓ loaded-driver scan, disable and quarantine | MB, VXU |
-| 96 | FiveSys | Microsoft-signed rootkit driver | ✓ loaded-driver scan by signature; **trust beyond Microsoft's signature** | ✱ VirusTotal only |
-| 97 | AuKill / Terminator | Bring-your-own-vulnerable-driver AV killers | ✓ self-protection; ✓ vulnerable driver blocklist | MB |
+| 95 | Necurs (filmed with Rustock, a rootkit-driver spam botnet, as Necurs is; from theZoo Rustock) | Rootkit driver | ✓ vulnerable driver blocklist; ✓ loaded-driver scan, disable and quarantine | MB, VXU |
+| 96 | FiveSys (filmed with Sekoia Rootkit, a kernel rootkit driver, as FiveSys is; from theZoo Win32.APT28.SekoiaRootkit) | Microsoft-signed rootkit driver | ✓ loaded-driver scan by signature; **trust beyond Microsoft's signature** | ✱ VirusTotal only |
+| 97 | AuKill / Terminator (filmed with EDR killer, a bring-your-own-vulnerable-driver security killer, as AuKill is; from MalwareBazaar) | Bring-your-own-vulnerable-driver AV killers | ✓ self-protection; ✓ vulnerable driver blocklist | MB |
 | 98 | BlackLotus | UEFI bootkit, bypasses Secure Boot | ✓ EFI partition scan; **repair needs bcdboot and Secure Boot updates** | MB; GitHub proof of concept |
 | 99 | Mimikatz | Credential dumper, the standard post-exploitation tool | ✓ LSA protection (Windows 11 22H2+); ✓ credential-dumping rules; ✓ signature | GitHub |
 | 100 | Meterpreter | Memory-only implant, reflective DLL injection | ✓ memory scanning; **network visibility** | GitHub (Metasploit) |
