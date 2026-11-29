@@ -71,6 +71,8 @@ Inside the VM, `NEXT-STEPS.txt` on the Desktop has the same list:
    your Auth-Key only then). `manifest.csv` says where each came from and its zip password, and
    the families it could not find are listed at the end; get those by hand from the sources in
    GAUNTLET.md. Run it again to retry; finished downloads are kept, and `-Force` replaces them.
+   Before moving on, `F:\guest\Test-GauntletSamples.ps1` checks that every family has one whole
+   zip and a manifest row; it should end with `GAUNTLET COMPLETE`.
 7. On the host, run `.\Set-LabNetwork.ps1 -Mode Isolated`. In the VM, `Test-Isolation.ps1` should
    now show everything blocked.
 8. Pause protection, unzip the samples, run `--evaluate-corpus` (FILMING.md step 3), put them on the
@@ -120,6 +122,7 @@ unloaded). Then retake `base` and `ready`.
 | `guest\Test-Isolation.ps1` | VM | reachability check |
 | `guest\Get-BlackshardRelease.ps1` | VM | download + verify + test-sign the testing build |
 | `guest\Get-GauntletSamples.ps1` | VM | one encrypted zip per GAUNTLET.md family from MalwareBazaar (`guest\gauntlet-sources.csv` lists the names it searches for) |
+| `guest\Test-GauntletSamples.ps1` | VM | checks the gauntlet folder is complete before `ready`, without extracting anything |
 | `guest\Disable-Defender.ps1` | VM | Defender off, no sample upload |
 
 ## Removing the lab
