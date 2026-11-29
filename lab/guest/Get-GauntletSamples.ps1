@@ -14,6 +14,9 @@
   listed at the end with where else GAUNTLET.md says to look. Run it again to retry those; files
   already downloaded are kept. MalwareBazaar limits downloads per day; if it starts refusing,
   run it again the next day and it picks up where it stopped.
+
+  A sample found by tag rather than signature is only what its uploader called it. Check each
+  one with --evaluate-corpus (FILMING.md step 3) before planning an episode around it.
 #>
 [CmdletBinding()]
 param(
@@ -31,9 +34,11 @@ $ProgressPreference = 'SilentlyContinue'
 
 $api = 'https://mb-api.abuse.ch/api/v1/'
 # Windows files, in the order a family's sample is preferred. MalwareBazaar also holds Android and
-# Linux samples under some of the same names (Hydra, for one), which are no use here.
+# Linux samples under some of the same names (Hydra, for one), which are no use here. Archives are
+# left out: a zip tagged with a family's name held a GitHub website for Monoxide and an Android
+# config for Hydra.
 $fileTypes = @('exe', 'dll', 'msi', 'sys', 'scr', 'vbs', 'js', 'hta', 'ps1', 'bat', 'cmd',
-    'lnk', 'doc', 'docm', 'xls', 'xlsm', 'rtf', 'jar', 'zip', '7z', 'rar', 'iso')
+    'lnk', 'doc', 'docm', 'xls', 'xlsm', 'rtf', 'jar')
 
 $secure = Read-Host 'MalwareBazaar Auth-Key' -AsSecureString
 $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
@@ -50,10 +55,15 @@ function Invoke-Bazaar([hashtable]$Body) {
 }
 
 function Find-Sample([string]$Name) {
-    foreach ($lookup in @(
+    $lookups = @(
         @{ query = 'get_siginfo'; signature = $Name; limit = 100 },
         @{ query = 'get_taginfo'; tag = $Name; limit = 100 }
-    )) {
+    )
+    # Uploaders mostly tag in lower case.
+    if ($Name -cne $Name.ToLowerInvariant()) {
+        $lookups += @{ query = 'get_taginfo'; tag = $Name.ToLowerInvariant(); limit = 100 }
+    }
+    foreach ($lookup in $lookups) {
         $response = Invoke-Bazaar $lookup
         Start-Sleep -Milliseconds 500
         if ($response.query_status -ne 'ok' -or -not $response.data) { continue }
