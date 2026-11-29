@@ -5,23 +5,23 @@ Number,Name,Queries
 4,Monoxide,Monoxide
 5,NoEscape,NoEscape
 6,Mrs Major,MrsMajor|Mrs.Major
-7,Hydra,Hydra
+7,Hydra,Hydra|HydraTrojan|GDI.Hydra
 8,Rensenware,Rensenware
 9,Annabelle,Annabelle
 10,Jigsaw,Jigsaw
-11,ILOVEYOU,ILOVEYOU|LoveLetter
-12,Anna Kournikova,AnnaKournikova|VBSWG
+11,ILOVEYOU,ILOVEYOU|LoveLetter|VBS.LoveLetter|LoveBug
+12,Anna Kournikova,AnnaKournikova|VBSWG|VBS.SST|Kournikova
 13,Melissa,Melissa
 14,Krotten,Krotten
 15,Reveton,Reveton
 16,WinLocker,WinLock|WinLocker
 17,WinFixer,WinFixer
 18,Brontok,Brontok
-19,Blaster,Blaster|Lovsan
+19,Blaster,Blaster|Lovsan|MSBlast|MSBlaster
 20,Sasser,Sasser
 21,MyDoom,MyDoom
 22,Netsky,Netsky
-23,Bagle,Bagle
+23,Bagle,Bagle|Beagle|Bagle.A
 24,Sobig,Sobig
 25,Koobface,Koobface
 26,Petya,Petya
@@ -43,10 +43,10 @@ Number,Name,Queries
 42,Sality,Sality
 43,Ramnit,Ramnit
 44,Neshta,Neshta
-45,Fireball,Fireball
+45,Fireball,Fireball|ELEX
 46,InstallCore,InstallCore
-47,Superfish,Superfish
-48,Wajam,Wajam
+47,Superfish,Superfish|VisualDiscovery
+48,Wajam,Wajam|SearchAwesome
 49,Adrozek,Adrozek
 50,ChromeLoader,ChromeLoader
 51,RedLine,RedLineStealer|RedLine
@@ -89,13 +89,13 @@ Number,Name,Queries
 88,Sliver,Sliver
 89,Brute Ratel,BruteRatel
 90,Kovter,Kovter
-91,Poweliks,Poweliks
+91,Poweliks,Poweliks|Powessere
 92,Purple Fox,PurpleFox
 93,ZeroAccess,ZeroAccess|Sirefef
 94,TDL4,TDSS|TDL4|Alureon
-95,Necurs,Necurs
+95,Necurs,Necurs|NecursRootkit
 96,FiveSys,
-97,AuKill,AuKill|Terminator
+97,AuKill,AuKill|Terminator|spyboy|Spyboy
 98,BlackLotus,BlackLotus
 99,Mimikatz,Mimikatz
 100,Meterpreter,Meterpreter|Metasploit
