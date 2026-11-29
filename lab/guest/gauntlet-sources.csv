@@ -15,7 +15,7 @@ Number,Name,Queries,Mirror,Password
 14,Krotten,Krotten,endermanch:ransomwares/Krotten.zip,
 15,Reveton,Reveton,,
 16,WinLocker,WinLock|WinLocker,,
-17,WinFixer,WinFixer,,
+17,Antivirus 360,WinFixer,url:https://github.com/malwarepad/malware-repo/raw/master/rogueavs/Antivirus%20360.zip,MalwarePad
 18,Brontok,Brontok,,
 19,Blaster,Blaster|Lovsan|MSBlast|MSBlaster,,
 20,Sasser,Sasser,,
