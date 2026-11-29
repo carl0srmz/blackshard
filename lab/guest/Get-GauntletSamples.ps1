@@ -96,6 +96,8 @@ foreach ($row in $rows) {
         continue
     }
 
+    # Each family can take several lookups; without this a long run looks frozen.
+    Write-Host "[*] $label ..." -ForegroundColor DarkGray
     $sample = $null
     foreach ($query in $queries) {
         $sample = Find-Sample $query
