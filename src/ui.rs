@@ -10,6 +10,7 @@ use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Layout, RichText, Stroke};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -251,6 +252,8 @@ pub struct BlackshardApp {
     settings: Settings,
     settings_dirty: bool,
     settings_save_at: Option<Instant>,
+    /// Set when an elevated settings helper exits, so the page re-reads the service's settings.
+    elevated_save_finished: Arc<AtomicBool>,
     /// A turbo hunt waiting for the scan it cancelled to stop.
     turbo_pending: bool,
     /// When to repaint the desktop again: the service freezes what started during the pause on
@@ -332,6 +335,7 @@ impl BlackshardApp {
             settings,
             settings_dirty: false,
             settings_save_at: None,
+            elevated_save_finished: Arc::new(AtomicBool::new(false)),
             turbo_pending: false,
             turbo_repaint_at: None,
             last_agent_start: None,
@@ -505,6 +509,7 @@ impl BlackshardApp {
         {
             self.save_settings();
         }
+        self.reload_settings_after_elevation();
 
         if self
             .notice
@@ -569,7 +574,8 @@ impl BlackshardApp {
             }
             Err(error) if error.code == RpcErrorCode::AccessDenied => {
                 match elevation::request_save_settings(&requested) {
-                    Ok(()) => {
+                    Ok(helper) => {
+                        self.watch_elevated_save(helper);
                         self.pause_watch_until = Some(Instant::now() + Duration::from_secs(120));
                         Notice {
                             level: NoticeLevel::Information,
@@ -581,7 +587,7 @@ impl BlackshardApp {
                     }
                     Err(error) => Notice {
                         level: NoticeLevel::Error,
-                        message: format!("administrator approval could not be requested: {error}"),
+                        message: error,
                         created: Instant::now(),
                     },
                 }
@@ -716,18 +722,26 @@ impl BlackshardApp {
             Err(error) if error.code == RpcErrorCode::AccessDenied => {
                 self.settings_dirty = false;
                 self.notice = Some(match elevation::request_save_settings(&self.settings) {
-                    Ok(()) => Notice {
-                        level: NoticeLevel::Information,
-                        message:
-                            "approve the windows administrator prompt to apply these settings."
-                                .to_owned(),
-                        created: Instant::now(),
-                    },
-                    Err(error) => Notice {
-                        level: NoticeLevel::Error,
-                        message: format!("administrator approval could not be requested: {error}"),
-                        created: Instant::now(),
-                    },
+                    Ok(helper) => {
+                        self.watch_elevated_save(helper);
+                        Notice {
+                            level: NoticeLevel::Information,
+                            message:
+                                "approve the windows administrator prompt to apply these settings."
+                                    .to_owned(),
+                            created: Instant::now(),
+                        }
+                    }
+                    Err(error) => {
+                        // Nothing was applied: show what the service has, not the declined change,
+                        // or the next save would send that change again.
+                        self.reload_settings_from_service();
+                        Notice {
+                            level: NoticeLevel::Error,
+                            message: error,
+                            created: Instant::now(),
+                        }
+                    }
                 });
             }
             Err(error) => {
@@ -737,6 +751,34 @@ impl BlackshardApp {
                     created: Instant::now(),
                 });
             }
+        }
+    }
+
+    /// Re-reads the settings once the elevated helper is done. Whether it applied them or the
+    /// person said no at blackshard's confirmation, the page then shows what the service has.
+    fn watch_elevated_save(&self, helper: elevation::ElevatedHelper) {
+        let finished = Arc::clone(&self.elevated_save_finished);
+        thread::spawn(move || {
+            helper.wait();
+            finished.store(true, Ordering::Release);
+        });
+    }
+
+    fn reload_settings_after_elevation(&mut self) {
+        // A change made since is still waiting to be saved; that save reports for itself.
+        if self.settings_dirty || !self.elevated_save_finished.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.reload_settings_from_service();
+    }
+
+    fn reload_settings_from_service(&mut self) {
+        if let Ok(settings) = self.client.get_settings() {
+            if let Ok(mut runtime) = self.runtime.lock() {
+                runtime.desired_real_time_protection = settings.real_time_protection;
+            }
+            self.settings = settings;
+            self.settings_loaded = true;
         }
     }
 
