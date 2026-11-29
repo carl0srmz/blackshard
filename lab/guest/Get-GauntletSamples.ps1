@@ -120,16 +120,28 @@ function Get-FromMirror([string]$Mirror, [string]$Partial) {
     if (-not (Test-IsZip $Partial)) { return "the mirror did not return a zip ($zipUri)" }
     $sha256 = (Get-FileHash -LiteralPath $Partial -Algorithm SHA256).Hash.ToLowerInvariant()
 
+    $verified = ''
     if ($kind -eq 'thezoo') {
-        # theZoo keeps the zip's hash beside it, as SHA-256 or SHA-1 depending on the folder.
-        foreach ($check in @(@{ Ext = '.sha256'; Algorithm = 'SHA256' }, @{ Ext = '.sha'; Algorithm = 'SHA1' })) {
-            try { $expected = Get-Text ($folder + [Uri]::EscapeDataString($path) + $check.Ext) } catch { continue }
-            $expected = ($expected -split '\s+' | Where-Object { $_ })[0]
+        # theZoo's newer folders hash the zip and say so ("<hash>  Name.zip"). Older ones hold a
+        # bare hash of the sample inside the zip (VBS.LoveLetter, W32.Beagle), which cannot be
+        # checked without unzipping, so only a hash file that names the zip is used.
+        foreach ($check in @(
+            @{ Ext = '.sha256'; Algorithm = 'SHA256' },
+            @{ Ext = '.sha'; Algorithm = 'SHA1' },
+            @{ Ext = '.md5'; Algorithm = 'MD5' }
+        )) {
+            try { $text = Get-Text ($folder + [Uri]::EscapeDataString($path) + $check.Ext) } catch { continue }
+            if ($text -notmatch '\.zip') { continue }
+            $expected = ($text -split '\s+' | Where-Object { $_ })[0]
             $actual = (Get-FileHash -LiteralPath $Partial -Algorithm $check.Algorithm).Hash
             if (-not $actual.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) {
                 return "the zip does not match theZoo's $($check.Ext) file"
             }
+            $verified = $check.Ext
             break
+        }
+        if (-not $verified) {
+            Write-Host "    theZoo has no hash of this zip, only of the sample inside it; downloaded over HTTPS unchecked" -ForegroundColor DarkYellow
         }
     }
     [pscustomobject]@{
