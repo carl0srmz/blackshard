@@ -11,6 +11,7 @@
                          against the hash file next to it.
     endermanch:<path>    Endermanch's MalwareDatabase (github.com/Endermanch/MalwareDatabase),
                          zip password "mysubsarethebest".
+    url:<https URL>      a zip anywhere else; its password, if any, is in the Password column.
   Everything else comes from MalwareBazaar: each family is looked up by the names in Queries,
   first as a signature, then as a tag, and the newest Windows file is taken (zip password
   "infected"). MalwareBazaar's API needs a free account's Auth-Key (bazaar.abuse.ch, "API key" on
@@ -105,16 +106,25 @@ function Get-Text([string]$Uri) {
 }
 
 # Fetches a mirror's zip to $Partial and returns what the manifest records, or a reason string.
-function Get-FromMirror([string]$Mirror, [string]$Partial) {
+function Get-FromMirror([string]$Mirror, [string]$Partial, [string]$Password) {
     $kind, $path = $Mirror -split ':', 2
-    $source = $mirrors[$kind]
-    if (-not $source -or -not $path) { return "unknown mirror '$Mirror'" }
-    if ($kind -eq 'thezoo') {
+    if (-not $path) { return "unknown mirror '$Mirror'" }
+    if ($kind -eq 'url') {
+        if ($path -notmatch '^https://') { return "only https:// links are used ('$path')" }
+        $source = @{ Password = if ($Password) { $Password } else { '(none)' } }
+        $zipUri = $path
+    }
+    elseif ($kind -eq 'thezoo') {
+        $source = $mirrors.thezoo
         $folder = $source.Base + [Uri]::EscapeDataString($path) + '/'
         $zipUri = $folder + [Uri]::EscapeDataString($path) + '.zip'
     }
-    else {
+    elseif ($kind -eq 'endermanch') {
+        $source = $mirrors.endermanch
         $zipUri = $source.Base + (($path -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+    }
+    else {
+        return "unknown mirror '$Mirror'"
     }
     Invoke-WebRequest -Uri $zipUri -UseBasicParsing -OutFile $Partial
     if (-not (Test-IsZip $Partial)) { return "the mirror did not return a zip ($zipUri)" }
@@ -145,7 +155,7 @@ function Get-FromMirror([string]$Mirror, [string]$Partial) {
         }
     }
     [pscustomobject]@{
-        Source    = "$kind`:$path"
+        Source    = if ($kind -eq 'url') { $path } else { "$kind`:$path" }
         Password  = $source.Password
         Signature = ''
         FileName  = Split-Path -Leaf $path
@@ -220,7 +230,8 @@ foreach ($row in $rows) {
     # Each family can take several lookups; without this a long run looks frozen.
     Write-Host "[*] $label ..." -ForegroundColor DarkGray
     $partial = "$target.part"
-    $result = if ($mirror) { Get-FromMirror $mirror $partial } else { Get-FromBazaar $queries $partial }
+    $password = if ($row.PSObject.Properties['Password']) { $row.Password } else { '' }
+    $result = if ($mirror) { Get-FromMirror $mirror $partial $password } else { Get-FromBazaar $queries $partial }
     if ($result -is [string]) {
         Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
         $missing.Add("#$($row.Number) $($row.Name): $result")
@@ -240,7 +251,7 @@ foreach ($row in $rows) {
 
 Write-Host ''
 Write-Host "[+] $downloaded downloaded, $kept already there, $($missing.Count) not found. Folder: $Destination" -ForegroundColor Green
-Write-Host '    Zip passwords are in manifest.csv (infected, or mysubsarethebest for Endermanch).' -ForegroundColor Yellow
+Write-Host '    Zip passwords are in manifest.csv (mostly infected; mysubsarethebest for Endermanch).' -ForegroundColor Yellow
 Write-Host '    Do not unzip until the VM is isolated.' -ForegroundColor Yellow
 if ($missing.Count) {
     Write-Host ''
