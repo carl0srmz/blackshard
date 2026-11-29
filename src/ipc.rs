@@ -363,6 +363,9 @@ impl From<&ScanProgress> for ScanProgressView {
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
             },
+            // Only quick scans and hunts defer their roots, and their views name the kind the
+            // caller asked for instead.
+            ScanKind::Deferred(_) => ScanRequestKind::Custom { roots: Vec::new() },
         };
         let phase = match progress.phase {
             ScanPhase::Enumerating => ScanPhaseView::Enumerating,
@@ -509,7 +512,7 @@ mod windows_transport {
     use crate::history::{EventHistory, EventKind, SecurityEvent};
     use crate::quarantine::QuarantineStore;
     use crate::realtime::SharedDetectionEngine;
-    use crate::scan_manager::ScanJob;
+    use crate::scan_manager::{DeferredRoots, ScanJob};
     use std::ffi::{c_void, OsStr, OsString};
     use std::fs;
     use std::io;
@@ -1864,25 +1867,14 @@ mod windows_transport {
     ) -> Result<ScanKind, RpcFailure> {
         match kind {
             ScanRequestKind::Quick | ScanRequestKind::Turbo => {
-                // The client names the folders in its own profile; the service adds the image of
-                // every running process, which only it can see across sessions. Malware that is
-                // already running is the first thing a quick scan should find.
-                let mut paths = validate_scan_roots(roots, "quick")?;
-                paths.extend(crate::realtime::running_process_images());
-                if *kind == ScanRequestKind::Turbo {
-                    // The hunt also looks where programs drop themselves for every user, and at
-                    // the DLLs loaded into running programs: a DLL run by rundll32 or side-loaded
-                    // beside a real program is never a process image.
-                    if let Some(program_data) = std::env::var_os("ProgramData") {
-                        paths.push(PathBuf::from(program_data));
-                    }
-                    if let Some(root) = std::env::var_os("SystemRoot") {
-                        paths.push(PathBuf::from(root).join("Temp"));
-                    }
-                    paths.extend(crate::realtime::running_process_modules());
-                    paths.retain(|path| path.exists());
-                }
-                Ok(ScanKind::Custom(paths))
+                // The client's own folders are checked here, so a bad request still fails at
+                // once. Everything the service adds is found on the scan's thread: listing every
+                // program and DLL could outlast the caller's wait for this answer.
+                let client_roots = validate_scan_roots(roots, "quick")?;
+                let hunt = *kind == ScanRequestKind::Turbo;
+                Ok(ScanKind::Deferred(DeferredRoots::new(move || {
+                    sweep_roots(&client_roots, hunt)
+                })))
             }
             ScanRequestKind::Full if roots.is_empty() => Ok(ScanKind::Full),
             ScanRequestKind::Full => Err(invalid("a full scan does not accept client roots")),
@@ -1895,6 +1887,29 @@ mod windows_transport {
                 Ok(ScanKind::Custom(validate_scan_roots(roots, "custom")?))
             }
         }
+    }
+
+    /// A quick scan's roots: the client's folders, then the image of every running process,
+    /// which only the service can see across sessions. Malware that is already running is the
+    /// first thing a quick scan should find.
+    ///
+    /// The hunt also looks where programs drop themselves for every user, and at the DLLs loaded
+    /// into running programs: a DLL run by rundll32 or side-loaded beside a real program is never
+    /// a process image.
+    fn sweep_roots(client_roots: &[PathBuf], hunt: bool) -> Vec<PathBuf> {
+        let mut paths = client_roots.to_vec();
+        paths.extend(crate::realtime::running_process_images());
+        if hunt {
+            if let Some(program_data) = std::env::var_os("ProgramData") {
+                paths.push(PathBuf::from(program_data));
+            }
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                paths.push(PathBuf::from(root).join("Temp"));
+            }
+            paths.extend(crate::realtime::running_process_modules());
+            paths.retain(|path| path.exists());
+        }
+        paths
     }
 
     fn validate_scan_roots(roots: &[String], label: &str) -> Result<Vec<PathBuf>, RpcFailure> {
@@ -2734,6 +2749,25 @@ mod windows_transport {
         use crate::detection::DetectionEngine;
         use crate::realtime::new_shared_detection_engine;
         use std::sync::Barrier;
+
+        #[test]
+        fn quick_scans_and_hunts_leave_the_slow_root_search_to_the_scan_thread() {
+            let folder = tempfile::tempdir().unwrap();
+            let expected = std::fs::canonicalize(folder.path()).unwrap();
+            let root = folder.path().to_string_lossy().into_owned();
+            for kind in [ScanRequestKind::Quick, ScanRequestKind::Turbo] {
+                match validate_scan_kind(&kind, std::slice::from_ref(&root)).unwrap() {
+                    ScanKind::Deferred(roots) => assert!(roots
+                        .find()
+                        .iter()
+                        .any(|path| std::fs::canonicalize(path).ok().as_ref() == Some(&expected))),
+                    other => panic!("{kind:?} searched for its roots before answering: {other:?}"),
+                }
+            }
+            // The client's own folders are still checked before the answer, so a bad request
+            // fails at once instead of in a scan that never shows up.
+            assert!(validate_scan_kind(&ScanRequestKind::Quick, &[]).is_err());
+        }
 
         #[test]
         fn a_standard_user_sees_file_names_and_whether_a_launch_was_blocked() {

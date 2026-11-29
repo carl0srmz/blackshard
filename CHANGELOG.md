@@ -155,6 +155,11 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- When a pause ran out, the window could report "the scan could not start: … local control read
+  timed out" even though the hunt went on to run. The service listed every running program and
+  every DLL loaded into them before answering, which took longer than the window's three-second
+  wait on a busy machine. Quick scans and hunts now find those on the scan's own thread, and the
+  service answers at once.
 - With "also catch adware" on, ClamAV's `PUA.Win.File.Pemalform` signature matched Windows' own
   `mswsock.dll`, and every program that opened a network socket was refused. Adware signatures now
   never convict a file that a Windows security catalog signs, which is how Windows signs its own

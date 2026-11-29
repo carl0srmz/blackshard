@@ -27,6 +27,8 @@ pub enum ScanKind {
     Quick,
     Full,
     Custom(Vec<PathBuf>),
+    /// Roots that take a while to find, worked out on the scan's own thread.
+    Deferred(DeferredRoots),
 }
 
 impl ScanKind {
@@ -34,8 +36,32 @@ impl ScanKind {
         match self {
             Self::Quick => "Quick scan",
             Self::Full => "Full scan",
-            Self::Custom(_) => "Custom scan",
+            Self::Custom(_) | Self::Deferred(_) => "Custom scan",
         }
+    }
+}
+
+/// Finds a scan's roots when the scan starts rather than when it is asked for.
+///
+/// Listing every running program and every DLL loaded into them took longer than the control
+/// pipe's three-second answer on a busy machine, so the hunt that ends a pause was reported as
+/// failing to start while it went on to run anyway.
+#[derive(Clone)]
+pub struct DeferredRoots(Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>);
+
+impl DeferredRoots {
+    pub fn new(find: impl Fn() -> Vec<PathBuf> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(find))
+    }
+
+    pub fn find(&self) -> Vec<PathBuf> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for DeferredRoots {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DeferredRoots")
     }
 }
 
@@ -547,6 +573,7 @@ fn scan_roots(kind: &ScanKind, settings: &Settings) -> Result<Vec<PathBuf>, Stri
         ScanKind::Quick => quick_scan_roots(),
         ScanKind::Full => full_scan_roots(settings.scan_network_drives),
         ScanKind::Custom(paths) => paths.clone(),
+        ScanKind::Deferred(roots) => roots.find(),
     };
     // Canonical roots give every path found under them its final form, which is what
     // `Settings::is_excluded` compares against.
