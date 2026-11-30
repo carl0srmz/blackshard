@@ -72,21 +72,21 @@ impl Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Offset {
     base: Base,
-    shift: usize,
+    shift: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Base {
     Anywhere,
-    Absolute(usize),
+    Absolute(u32),
     /// This many bytes before the end of the file.
-    FromEnd(usize),
+    FromEnd(u32),
     /// Relative to the entry point's position in the file.
-    EntryPoint(isize),
+    EntryPoint(i32),
     /// This many bytes into section `index` (the last one when `None`).
     Section {
-        index: Option<usize>,
-        delta: usize,
+        index: Option<u16>,
+        delta: u32,
     },
 }
 
@@ -144,34 +144,36 @@ impl PeLayout {
     fn resolve(&self, base: Base, file_len: usize) -> Option<usize> {
         match base {
             Base::Anywhere => Some(0),
-            Base::Absolute(position) => Some(position),
-            Base::FromEnd(distance) => file_len.checked_sub(distance),
-            Base::EntryPoint(delta) => self.entry_point?.checked_add_signed(delta),
+            Base::Absolute(position) => Some(position as usize),
+            Base::FromEnd(distance) => file_len.checked_sub(distance as usize),
+            Base::EntryPoint(delta) => self.entry_point?.checked_add_signed(delta as isize),
             Base::Section { index, delta } => {
                 let start = match index {
-                    Some(index) => *self.sections.get(index)?,
+                    Some(index) => *self.sections.get(usize::from(index))?,
                     None => *self.sections.last()?,
                 };
-                start.checked_add(delta)
+                start.checked_add(delta as usize)
             }
         }
     }
 }
 
+/// A part of a signature as it is parsed, before it is stored in a [`Pool`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Part {
-    /// Bytes to match; `None` is a wildcard byte. Exact-size: there are millions.
+enum DraftPart {
+    /// Bytes to match; `None` is a wildcard byte.
     Bytes(Box<[Option<u8>]>),
     /// A run of `min` to `max` (or unbounded) arbitrary bytes.
     Gap { min: usize, max: Option<usize> },
 }
 
+/// A signature as it is parsed. Each is stored as a [`Signature`] at once, and the draft dropped.
 #[derive(Debug, Clone)]
-struct Signature {
+struct Draft {
     name: Box<str>,
     target: Target,
     offset: Offset,
-    parts: Box<[Part]>,
+    parts: Box<[DraftPart]>,
     /// Which part holds the anchor, and where in that part it begins.
     anchor_part: usize,
     anchor_start: usize,
@@ -185,24 +187,337 @@ struct Signature {
     fullword: bool,
 }
 
+/// A stored part of a signature: its bytes are in the set's [`Pool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// `len` bytes at `start` in the pool. With `wild`, as many more follow them: a mask that is
+    /// 0 where any byte will do.
+    Bytes { start: u32, len: u16, wild: bool },
+    /// A run of `min` to `max` arbitrary bytes; a `max` of `u32::MAX` is unbounded.
+    Gap { min: u32, max: u32 },
+}
+
+/// A body signature, or a piece of logical ones, as it is kept: 44 bytes, its parts, bytes and
+/// name in the set's [`Pool`]. Kept whole, with a `Box` for its parts and another for each run of
+/// bytes, a million of them cost 96 bytes and two or three allocations each, and two bytes for
+/// every byte to match.
+#[derive(Debug, Clone, Copy)]
+struct Signature {
+    /// `(start, length)` in the pool's names; empty for a piece.
+    name: (u32, u16),
+    /// `(first, count)` in the pool's parts.
+    parts: (u32, u16),
+    offset: Offset,
+    /// Which part holds the anchor, and where in that part it begins.
+    anchor_part: u16,
+    anchor_start: u16,
+    anchor_len: u8,
+    target: Target,
+    /// A piece of logical signatures rather than a signature of its own: its matches are only
+    /// counted, and the logical signatures that use it are judged once the scan is over.
+    piece: bool,
+    /// ASCII letters match in either case (`::i`).
+    fold: bool,
+    /// The match must not touch a letter or digit on either side (`::f`).
+    fullword: bool,
+}
+
+/// Where every signature of a set keeps its parts, bytes and name, end to end, so a million
+/// signatures cost a few allocations rather than millions.
+#[derive(Debug, Clone, Default)]
+struct Pool {
+    bytes: Vec<u8>,
+    parts: Vec<Part>,
+    names: String,
+}
+
+fn pool_index(length: usize) -> u32 {
+    u32::try_from(length).expect("a signature pool stays under 4 GiB")
+}
+
+impl Pool {
+    fn parts(&self, (first, count): (u32, u16)) -> &[Part] {
+        &self.parts[first as usize..first as usize + usize::from(count)]
+    }
+
+    fn name(&self, (start, length): (u32, u16)) -> &str {
+        &self.names[start as usize..start as usize + usize::from(length)]
+    }
+
+    /// The bytes of a [`Part::Bytes`], and its mask when it has wildcards.
+    fn bytes_of(&self, start: u32, len: u16, wild: bool) -> (&[u8], Option<&[u8]>) {
+        let (start, len) = (start as usize, usize::from(len));
+        let values = &self.bytes[start..start + len];
+        (
+            values,
+            wild.then(|| &self.bytes[start + len..start + 2 * len]),
+        )
+    }
+
+    /// Everything a [`Part::Bytes`] holds, mask included, for comparing and hashing.
+    fn raw(&self, start: u32, len: u16, wild: bool) -> &[u8] {
+        let width = usize::from(len) * (1 + usize::from(wild));
+        &self.bytes[start as usize..start as usize + width]
+    }
+
+    fn store_name(&mut self, name: &str) -> (u32, u16) {
+        // A name longer than 64 KiB is cut at a character boundary; ClamAV's are under 100 bytes.
+        let mut length = name.len().min(usize::from(u16::MAX));
+        while !name.is_char_boundary(length) {
+            length -= 1;
+        }
+        let start = pool_index(self.names.len());
+        self.names.push_str(&name[..length]);
+        (start, length as u16)
+    }
+
+    fn store(&mut self, draft: &Draft) -> Signature {
+        let first = pool_index(self.parts.len());
+        for part in draft.parts.iter() {
+            let stored = match part {
+                DraftPart::Bytes(bytes) => {
+                    let start = pool_index(self.bytes.len());
+                    self.bytes
+                        .extend(bytes.iter().map(|byte| byte.unwrap_or(0)));
+                    let wild = bytes.iter().any(Option::is_none);
+                    if wild {
+                        self.bytes
+                            .extend(bytes.iter().map(|byte| u8::from(byte.is_some())));
+                    }
+                    Part::Bytes {
+                        start,
+                        len: u16::try_from(bytes.len()).expect("parts are under 64 KiB"),
+                        wild,
+                    }
+                }
+                // Gaps are only ever searched up to MAX_UNBOUNDED_GAP, so clamping changes nothing.
+                DraftPart::Gap { min, max } => Part::Gap {
+                    min: u32::try_from(*min).unwrap_or(u32::MAX),
+                    max: max.map_or(u32::MAX, |max| {
+                        u32::try_from(max).unwrap_or(u32::MAX - 1).min(u32::MAX - 1)
+                    }),
+                },
+            };
+            self.parts.push(stored);
+        }
+        Signature {
+            name: self.store_name(&draft.name),
+            parts: (
+                first,
+                u16::try_from(draft.parts.len()).expect("signatures have under 64 Ki parts"),
+            ),
+            offset: draft.offset,
+            anchor_part: draft.anchor_part as u16,
+            anchor_start: draft.anchor_start as u16,
+            anchor_len: draft.anchor_len as u8,
+            target: draft.target,
+            piece: draft.piece,
+            fold: draft.fold,
+            fullword: draft.fullword,
+        }
+    }
+
+    /// Copies `signature`, whose parts are in `from`, into this pool.
+    fn adopt(&mut self, from: &Pool, signature: &Signature) -> Signature {
+        let first = pool_index(self.parts.len());
+        for part in from.parts(signature.parts) {
+            let copied = match *part {
+                Part::Bytes { start, len, wild } => {
+                    let moved = pool_index(self.bytes.len());
+                    self.bytes.extend_from_slice(from.raw(start, len, wild));
+                    Part::Bytes {
+                        start: moved,
+                        len,
+                        wild,
+                    }
+                }
+                gap => gap,
+            };
+            self.parts.push(copied);
+        }
+        Signature {
+            name: self.store_name(from.name(signature.name)),
+            parts: (first, signature.parts.1),
+            ..*signature
+        }
+    }
+
+    /// The bytes a signature's anchor is found by.
+    fn anchor(&self, signature: &Signature) -> &[u8] {
+        let Part::Bytes { start, len, wild } =
+            self.parts(signature.parts)[usize::from(signature.anchor_part)]
+        else {
+            unreachable!("the anchor is always inside a byte part");
+        };
+        let (values, mask) = self.bytes_of(start, len, wild);
+        let from = usize::from(signature.anchor_start);
+        let to = from + usize::from(signature.anchor_len);
+        let fixed = mask.map_or(to - from, |mask| {
+            mask[from..to]
+                .iter()
+                .take_while(|fixed| **fixed != 0)
+                .count()
+        });
+        &values[from..from + fixed]
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.parts.shrink_to_fit();
+        self.names.shrink_to_fit();
+    }
+}
+
 /// A `.ldb` signature: sub-signatures and the expression over how often each matched.
 #[derive(Debug, Clone)]
 struct Logical {
-    name: String,
+    /// In the set's pool.
+    name: (u32, u16),
     /// Inclusive bounds on the size of the whole file.
     file_size: Option<(u64, u64)>,
     expression: Expr,
     /// Number of sub-signatures, which the expression numbers.
-    slots: usize,
-    /// The pieces that stand for the sub-signatures, and for each the sub-signature it is. A
-    /// sub-signature written for both ascii and wide text has two pieces.
-    pieces: Vec<u32>,
-    slot_of: Vec<u8>,
+    slots: u8,
+    /// `(first, count)` in the set's `piece_refs` and `piece_slots`: the pieces that stand for
+    /// the sub-signatures, and for each the sub-signature it is. A sub-signature written for
+    /// both ascii and wide text has two pieces.
+    pieces: (u32, u16),
 }
 
-/// What identifies a piece, so a piece shared by many logical signatures is kept, found and
-/// counted once.
-type PieceKey = (Target, Offset, Box<[Part]>, bool, bool);
+/// A `.ldb` line parsed, its pieces still drafts.
+struct LogicalDraft<'a> {
+    name: &'a str,
+    file_size: Option<(u64, u64)>,
+    expression: Expr,
+    slots: usize,
+    pieces: Vec<(u8, Draft)>,
+}
+
+/// A hash of what identifies a piece, so a piece shared by many logical signatures is kept, found
+/// and counted once. Computed while lines are parsed, in parallel; two pieces whose hashes collide
+/// are compared before they are shared, and kept apart if they differ.
+fn piece_key(pool: &Pool, signature: &Signature) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (
+        signature.target,
+        signature.offset,
+        signature.fold,
+        signature.fullword,
+    )
+        .hash(&mut hasher);
+    for part in pool.parts(signature.parts) {
+        match *part {
+            Part::Bytes { start, len, wild } => {
+                (0u8, len, wild).hash(&mut hasher);
+                pool.raw(start, len, wild).hash(&mut hasher);
+            }
+            Part::Gap { min, max } => (1u8, min, max).hash(&mut hasher),
+        }
+    }
+    hasher.finish()
+}
+
+fn same_piece(left_pool: &Pool, left: &Signature, right_pool: &Pool, right: &Signature) -> bool {
+    left.target == right.target
+        && left.offset == right.offset
+        && left.fold == right.fold
+        && left.fullword == right.fullword
+        && left.parts.1 == right.parts.1
+        && left_pool
+            .parts(left.parts)
+            .iter()
+            .zip(right_pool.parts(right.parts))
+            .all(|pair| match *pair.0 {
+                Part::Bytes { start, len, wild } => match *pair.1 {
+                    Part::Bytes {
+                        start: other,
+                        len: other_len,
+                        wild: other_wild,
+                    } => {
+                        len == other_len
+                            && wild == other_wild
+                            && left_pool.raw(start, len, wild)
+                                == right_pool.raw(other, other_len, other_wild)
+                    }
+                    Part::Gap { .. } => false,
+                },
+                gap => gap == *pair.1,
+            })
+}
+
+/// A `.ldb` line that has been parsed but not yet added to a set, which shares its pieces.
+struct PendingLogical {
+    /// In the pool of the [`ParsedLines`] that holds it.
+    name: (u32, u16),
+    file_size: Option<(u64, u64)>,
+    expression: Expr,
+    slots: u8,
+    /// Each piece, the sub-signature it stands for, and its [`piece_key`].
+    pieces: Vec<(u8, Signature, u64)>,
+}
+
+/// Signature lines parsed apart from any set, so the lines of a database file can be parsed on
+/// several threads at once and then added in order with [`PatternSet::add`].
+#[derive(Default)]
+pub struct ParsedLines {
+    pool: Pool,
+    signatures: Vec<Signature>,
+    logicals: Vec<PendingLogical>,
+    pub stats: PatternStats,
+}
+
+impl ParsedLines {
+    /// Reads one `.ndb` line. Returns whether it was kept, and counts why not.
+    pub fn read_body(&mut self, line: &str) -> bool {
+        match parse_line(line) {
+            Parsed::Kept(draft) => {
+                let signature = self.pool.store(&draft);
+                self.signatures.push(signature);
+                self.stats.loaded += 1;
+                true
+            }
+            other => {
+                self.stats.reject(other);
+                false
+            }
+        }
+    }
+
+    /// Reads one `.ldb` line: `Name;TargetBlock;Expression;Sub0;Sub1;...`. A signature with any
+    /// piece this matcher cannot model is dropped whole, because the expression cannot be judged
+    /// without all of them.
+    pub fn read_logical(&mut self, line: &str) -> bool {
+        match parse_logical(line) {
+            Ok(draft) => {
+                let pieces = draft
+                    .pieces
+                    .iter()
+                    .map(|(slot, piece)| {
+                        let mut signature = self.pool.store(piece);
+                        signature.piece = true;
+                        let key = piece_key(&self.pool, &signature);
+                        (*slot, signature, key)
+                    })
+                    .collect();
+                let name = self.pool.store_name(draft.name);
+                self.logicals.push(PendingLogical {
+                    name,
+                    file_size: draft.file_size,
+                    expression: draft.expression,
+                    slots: draft.slots as u8,
+                    pieces,
+                });
+                self.stats.loaded += 1;
+                true
+            }
+            Err(reason) => {
+                self.stats.reject(reason);
+                false
+            }
+        }
+    }
+}
 
 /// Which logical signatures use each piece, as one flat array: the users of piece `p` are
 /// `users[starts[p]..starts[p + 1]]`.
@@ -231,16 +546,44 @@ pub struct PatternStats {
     pub reasons: std::collections::BTreeMap<&'static str, usize>,
 }
 
+impl PatternStats {
+    fn reject(&mut self, why: Parsed) {
+        match why {
+            Parsed::Unsupported(reason) => {
+                self.unsupported += 1;
+                *self.reasons.entry(reason).or_default() += 1;
+            }
+            Parsed::TooWeak => self.too_weak += 1,
+            Parsed::Kept(_) => {}
+        }
+    }
+
+    /// Adds the counts of `other`, from another part of the same load.
+    pub fn merge(&mut self, other: PatternStats) {
+        self.loaded += other.loaded;
+        self.unsupported += other.unsupported;
+        self.too_weak += other.too_weak;
+        for (reason, count) in other.reasons {
+            *self.reasons.entry(reason).or_default() += count;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PatternSet {
     signatures: Vec<Signature>,
     logicals: Vec<Logical>,
+    /// The parts, bytes and names of `signatures` and the names of `logicals`.
+    pool: Pool,
+    /// Every logical signature's pieces, and the sub-signature each stands for, end to end.
+    piece_refs: Vec<u32>,
+    piece_slots: Vec<u8>,
     /// Finds every signature's anchor, in lowercase, in a lowercased copy of the text: one pass
     /// serves case-sensitive and case-insensitive signatures alike. A case-sensitive signature's
     /// whole match is then checked against the original text, which settles its case.
     anchors: Option<Anchors>,
-    /// The pieces already stored, so identical ones are shared.
-    piece_index: HashMap<PieceKey, u32>,
+    /// The pieces already stored, by [`piece_key`], so identical ones are shared.
+    piece_index: HashMap<u64, u32>,
     users: PieceUsers,
     /// Anchor occurrences found, and how many were then checked against their whole signature,
     /// over every scan since the set was built. They show where scan time goes.
@@ -293,18 +636,22 @@ fn key_hash(key: u32) -> u32 {
 }
 
 impl Anchors {
-    /// `None` when there are no anchors.
-    fn build(anchors: Vec<(Vec<u8>, usize)>) -> Option<Self> {
-        let mut seen: HashMap<Vec<u8>, u32> = HashMap::new();
+    /// `None` when there are no anchors. Signature `n`'s anchor, lowercased, is
+    /// `text[spans[n].0..][..spans[n].1]`.
+    fn build(text: &[u8], spans_by_signature: &[(u32, u32)]) -> Option<Self> {
+        let slice = |(start, length): (u32, u32)| &text[start as usize..(start + length) as usize];
+        // Several signatures may share one anchor; it is searched for once. Anchors are numbered
+        // in the order their first signature comes.
+        let mut seen: HashMap<&[u8], u32> = HashMap::with_capacity(spans_by_signature.len());
         let mut bytes = Vec::new();
         let mut spans: Vec<(u32, u32)> = Vec::new();
-        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(anchors.len());
-        for (anchor, signature) in anchors {
-            if anchor.len() < MIN_ANCHOR {
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(spans_by_signature.len());
+        for (signature, &span) in spans_by_signature.iter().enumerate() {
+            if (span.1 as usize) < MIN_ANCHOR {
                 continue;
             }
-            // Several signatures may share one anchor; it is searched for once.
-            let group = *seen.entry(anchor).or_insert_with_key(|anchor| {
+            let anchor = slice(span);
+            let group = *seen.entry(anchor).or_insert_with(|| {
                 spans.push((bytes.len() as u32, anchor.len() as u32));
                 bytes.extend_from_slice(anchor);
                 spans.len() as u32 - 1
@@ -315,7 +662,8 @@ impl Anchors {
         if spans.is_empty() {
             return None;
         }
-        pairs.sort_unstable();
+        // Signatures are visited in order, so each group's members are already ascending.
+        pairs.sort_by_key(|&(group, _)| group);
         let mut member_starts = vec![0u32; spans.len() + 1];
         for &(group, _) in &pairs {
             member_starts[group as usize + 1] += 1;
@@ -327,22 +675,41 @@ impl Anchors {
 
         // Each anchor is filed under its least predictable four bytes, not its first four:
         // thousands of anchors begin alike (the start of a UTF-16 word), and every position
-        // showing that beginning would have compared all of them.
-        let mut keyed: Vec<(u32, u32, u32)> = spans
-            .iter()
-            .enumerate()
-            .map(|(group, &(start, length))| {
-                let anchor = &bytes[start as usize..(start + length) as usize];
-                let offset = (0..=anchor.len() - MIN_ANCHOR)
-                    .max_by(|&left, &right| {
-                        window_score(&anchor[left..left + MIN_ANCHOR])
-                            .total_cmp(&window_score(&anchor[right..right + MIN_ANCHOR]))
-                            .then(right.cmp(&left))
-                    })
-                    .unwrap_or(0);
-                (lowered_prefix(anchor, offset), group as u32, offset as u32)
-            })
-            .collect();
+        // showing that beginning would have compared all of them. Scoring every window of a
+        // million anchors is the slowest part of a build, so it is spread over the cores.
+        let key_of = |group: usize| {
+            let (start, length) = spans[group];
+            let anchor = &bytes[start as usize..(start + length) as usize];
+            let mut best = (f32::NEG_INFINITY, 0);
+            for offset in 0..=anchor.len() - MIN_ANCHOR {
+                let score = window_score(&anchor[offset..offset + MIN_ANCHOR]);
+                // The first of equally unpredictable windows.
+                if score > best.0 {
+                    best = (score, offset);
+                }
+            }
+            (lowered_prefix(anchor, best.1), group as u32, best.1 as u32)
+        };
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let per_thread = spans.len().div_ceil(cores).max(1 << 14);
+        let mut keyed: Vec<(u32, u32, u32)> = std::thread::scope(|scope| {
+            let key_of = &key_of;
+            let running: Vec<_> = (0..spans.len())
+                .step_by(per_thread)
+                .map(|first| {
+                    let last = (first + per_thread).min(spans.len());
+                    scope.spawn(move || (first..last).map(key_of).collect::<Vec<_>>())
+                })
+                .collect();
+            running
+                .into_iter()
+                .flat_map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
         keyed.sort_unstable();
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         for (index, &(key, ..)) in keyed.iter().enumerate() {
@@ -455,6 +822,9 @@ impl Clone for PatternSet {
         let mut clone = Self {
             signatures: self.signatures.clone(),
             logicals: self.logicals.clone(),
+            pool: self.pool.clone(),
+            piece_refs: self.piece_refs.clone(),
+            piece_slots: self.piece_slots.clone(),
             anchors: None,
             piece_index: self.piece_index.clone(),
             users: PieceUsers::default(),
@@ -463,18 +833,6 @@ impl Clone for PatternSet {
         };
         clone.build();
         clone
-    }
-}
-
-impl Signature {
-    fn anchor(&self) -> Vec<u8> {
-        let Part::Bytes(bytes) = &self.parts[self.anchor_part] else {
-            unreachable!("the anchor is always inside a byte part");
-        };
-        bytes[self.anchor_start..self.anchor_start + self.anchor_len]
-            .iter()
-            .map_while(|byte| *byte)
-            .collect()
     }
 }
 
@@ -494,121 +852,85 @@ impl PatternSet {
 
     /// Reads one `.ndb` line. Returns whether it was kept, and counts why not in `stats`.
     pub fn ingest(&mut self, line: &str, stats: &mut PatternStats) -> bool {
-        match parse_line(line) {
-            Parsed::Kept(signature) => {
-                self.signatures.push(signature);
-                stats.loaded += 1;
-                true
-            }
-            Parsed::Unsupported(reason) => {
-                stats.unsupported += 1;
-                *stats.reasons.entry(reason).or_default() += 1;
-                false
-            }
-            Parsed::TooWeak => {
-                stats.too_weak += 1;
-                false
-            }
-        }
+        let mut parsed = ParsedLines::default();
+        let kept = parsed.read_body(line);
+        stats.merge(self.add(parsed));
+        kept
     }
 
-    /// Reads one `.ldb` line: `Name;TargetBlock;Expression;Sub0;Sub1;...`. Returns whether it
-    /// was kept. A signature with any piece this matcher cannot model is dropped whole, because
-    /// the expression cannot be judged without all of them.
+    /// Reads one `.ldb` line; see [`ParsedLines::read_logical`].
     pub fn ingest_logical(&mut self, line: &str, stats: &mut PatternStats) -> bool {
-        match self.parse_logical(line) {
-            Ok(()) => {
-                stats.loaded += 1;
-                true
-            }
-            Err(Parsed::TooWeak) => {
-                stats.too_weak += 1;
-                false
-            }
-            Err(Parsed::Unsupported(reason)) => {
-                stats.unsupported += 1;
-                *stats.reasons.entry(reason).or_default() += 1;
-                false
-            }
-            Err(Parsed::Kept(_)) => false,
-        }
+        let mut parsed = ParsedLines::default();
+        let kept = parsed.read_logical(line);
+        stats.merge(self.add(parsed));
+        kept
     }
 
-    /// `Err` carries why the line was not kept.
-    fn parse_logical(&mut self, line: &str) -> Result<(), Parsed> {
-        let fields: Vec<&str> = line.trim().split(';').collect();
-        if fields.len() < 4 || fields.len() - 3 > MAX_LOGICAL_SUBSIGNATURES {
-            return Err(Parsed::Unsupported("ldb: malformed or too many pieces"));
+    /// Adds lines parsed apart, in the order they were read, sharing each logical signature's
+    /// pieces with identical ones already held. Returns their counts.
+    pub fn add(&mut self, parsed: ParsedLines) -> PatternStats {
+        use std::collections::hash_map::Entry;
+        let ParsedLines {
+            pool,
+            signatures,
+            logicals,
+            stats,
+        } = parsed;
+        self.signatures.reserve(signatures.len());
+        for signature in &signatures {
+            let adopted = self.pool.adopt(&pool, signature);
+            self.signatures.push(adopted);
         }
-        let name = fields[0].trim();
-        if name.is_empty() {
-            return Err(Parsed::Unsupported("ldb: malformed or too many pieces"));
-        }
-        let Some((target, file_size)) = parse_target_block(fields[1].trim()) else {
-            return Err(Parsed::Unsupported("ldb: target block condition"));
-        };
-        let Some(expression) = Expr::parse(fields[2].trim()) else {
-            return Err(Parsed::Unsupported("ldb: expression form"));
-        };
-        let subsignatures = fields.len() - 3;
-        // Every sub-signature must be used, or the line was split wrongly (a `;` inside one).
-        let mut used = Vec::new();
-        expression.subsignatures(&mut used);
-        used.sort_unstable();
-        used.dedup();
-        if used != (0..subsignatures).collect::<Vec<_>>() {
-            return Err(Parsed::Unsupported("ldb: pieces and expression disagree"));
-        }
-
-        // A piece can stand for several signatures (ascii and wide); they share one slot.
-        let mut built: Vec<Vec<Signature>> = Vec::with_capacity(subsignatures);
-        let mut fixed = Vec::with_capacity(subsignatures);
-        for field in &fields[3..] {
-            let variants = parse_piece(name, target, field.trim())?;
-            fixed.push(variants.first().map_or(0, fixed_bytes_narrow));
-            built.push(variants);
-        }
-        let needed = expression.required_bytes(&fixed);
-        let floor = if matches!(expression, Expr::Seen(_)) {
-            MIN_FIXED_BYTES
-        } else {
-            MIN_LOGICAL_FIXED_BYTES
-        };
-        if needed < floor {
-            return Err(Parsed::TooWeak);
-        }
-
-        let mut pieces = Vec::new();
-        let mut slot_of = Vec::new();
-        for (slot, variants) in built.into_iter().enumerate() {
-            for mut signature in variants {
-                signature.piece = true;
-                signature.name = Box::default();
-                let key = (
-                    signature.target,
-                    signature.offset,
-                    signature.parts.clone(),
-                    signature.fold,
-                    signature.fullword,
-                );
+        for logical in logicals {
+            let first = pool_index(self.piece_refs.len());
+            for (slot, signature, key) in &logical.pieces {
                 let next = self.signatures.len() as u32;
-                let id = *self.piece_index.entry(key).or_insert(next);
-                if id == next {
-                    self.signatures.push(signature);
-                }
-                pieces.push(id);
-                slot_of.push(slot as u8);
+                let id = match self.piece_index.entry(*key) {
+                    Entry::Occupied(entry)
+                        if same_piece(
+                            &self.pool,
+                            &self.signatures[*entry.get() as usize],
+                            &pool,
+                            signature,
+                        ) =>
+                    {
+                        *entry.get()
+                    }
+                    // Two different pieces with one hash: rare, and harmless kept apart.
+                    Entry::Occupied(_) => {
+                        let adopted = self.pool.adopt(&pool, signature);
+                        self.signatures.push(adopted);
+                        next
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(next);
+                        let adopted = self.pool.adopt(&pool, signature);
+                        self.signatures.push(adopted);
+                        next
+                    }
+                };
+                self.piece_refs.push(id);
+                self.piece_slots.push(*slot);
             }
+            let name = self.pool.store_name(pool.name(logical.name));
+            self.logicals.push(Logical {
+                name,
+                file_size: logical.file_size,
+                expression: logical.expression,
+                slots: logical.slots,
+                pieces: (first, logical.pieces.len() as u16),
+            });
         }
-        self.logicals.push(Logical {
-            name: name.to_owned(),
-            file_size,
-            expression,
-            slots: subsignatures,
-            pieces,
-            slot_of,
-        });
-        Ok(())
+        stats
+    }
+
+    /// The pieces of `logical`, and the sub-signature each stands for.
+    fn pieces_of(&self, logical: &Logical) -> (&[u32], &[u8]) {
+        let (first, count) = (logical.pieces.0 as usize, usize::from(logical.pieces.1));
+        (
+            &self.piece_refs[first..first + count],
+            &self.piece_slots[first..first + count],
+        )
     }
 
     /// Builds the anchor index once everything is loaded. Idempotent.
@@ -618,20 +940,30 @@ impl PatternSet {
         self.piece_index = HashMap::new();
         self.signatures.shrink_to_fit();
         self.logicals.shrink_to_fit();
-        let anchors = self
+        self.pool.shrink_to_fit();
+        self.piece_refs.shrink_to_fit();
+        self.piece_slots.shrink_to_fit();
+        let mut text = Vec::new();
+        let spans: Vec<(u32, u32)> = self
             .signatures
             .iter()
-            .enumerate()
-            .map(|(index, signature)| (signature.anchor().to_ascii_lowercase(), index))
+            .map(|signature| {
+                let start = text.len();
+                text.extend(
+                    self.pool
+                        .anchor(signature)
+                        .iter()
+                        .map(u8::to_ascii_lowercase),
+                );
+                (start as u32, (text.len() - start) as u32)
+            })
             .collect();
-        self.anchors = Anchors::build(anchors);
+        self.anchors = Anchors::build(&text, &spans);
 
         // Which logical signatures use each piece.
         let mut starts = vec![0u32; self.signatures.len() + 1];
-        for logical in &self.logicals {
-            for piece in &logical.pieces {
-                starts[*piece as usize + 1] += 1;
-            }
+        for piece in &self.piece_refs {
+            starts[*piece as usize + 1] += 1;
         }
         for index in 1..starts.len() {
             starts[index] += starts[index - 1];
@@ -639,7 +971,7 @@ impl PatternSet {
         let mut next = starts.clone();
         let mut users = vec![0u32; starts[starts.len() - 1] as usize];
         for (index, logical) in self.logicals.iter().enumerate() {
-            for piece in &logical.pieces {
+            for piece in self.pieces_of(logical).0 {
                 let at = &mut next[*piece as usize];
                 users[*at as usize] = index as u32;
                 *at += 1;
@@ -692,13 +1024,16 @@ impl PatternSet {
                 let name = if signature.piece {
                     self.logicals
                         .iter()
-                        .find(|logical| logical.pieces.contains(&first))
-                        .map_or_else(|| "(piece)".to_owned(), |logical| logical.name.clone())
+                        .find(|logical| self.pieces_of(logical).0.contains(&first))
+                        .map_or_else(
+                            || "(piece)".to_owned(),
+                            |logical| self.pool.name(logical.name).to_owned(),
+                        )
                 } else {
-                    signature.name.to_string()
+                    self.pool.name(signature.name).to_owned()
                 };
                 (
-                    hex::encode(signature.anchor()),
+                    hex::encode(self.pool.anchor(signature)),
                     counts[group],
                     anchors.signatures_of(group).len(),
                     name,
@@ -751,9 +1086,9 @@ impl PatternSet {
                         layout,
                     };
                     *verified += 1;
-                    if verify(signature, &context, start, &mut steps) {
+                    if verify(signature, &self.pool, &context, start, &mut steps) {
                         if !signature.piece {
-                            verdict = Some(Some(&*signature.name));
+                            verdict = Some(Some(self.pool.name(signature.name)));
                             return false;
                         }
                         let counter = &mut scratch.counts[index];
@@ -798,8 +1133,9 @@ impl PatternSet {
                     continue;
                 }
                 scratch.gathered.clear();
-                scratch.gathered.resize(logical.slots, 0);
-                for (piece, slot) in logical.pieces.iter().zip(&logical.slot_of) {
+                scratch.gathered.resize(usize::from(logical.slots), 0);
+                let (pieces, slots) = self.pieces_of(logical);
+                for (piece, slot) in pieces.iter().zip(slots) {
                     let seen = scratch.counts[*piece as usize];
                     let total = &mut scratch.gathered[*slot as usize];
                     *total = total.saturating_add(seen);
@@ -809,7 +1145,7 @@ impl PatternSet {
                 }
             }
             scratch.clear();
-            found.map(|logical| self.logicals[logical as usize].name.as_str())
+            found.map(|logical| self.pool.name(self.logicals[logical as usize].name))
         })
     }
 }
@@ -862,10 +1198,70 @@ thread_local! {
 }
 
 enum Parsed {
-    Kept(Signature),
+    Kept(Draft),
     /// Uses something this matcher does not model; the reason names it.
     Unsupported(&'static str),
     TooWeak,
+}
+
+/// Parses one `.ldb` line; `Err` carries why it was not kept.
+fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
+    let fields: Vec<&str> = line.trim().split(';').collect();
+    if fields.len() < 4 || fields.len() - 3 > MAX_LOGICAL_SUBSIGNATURES {
+        return Err(Parsed::Unsupported("ldb: malformed or too many pieces"));
+    }
+    let name = fields[0].trim();
+    if name.is_empty() {
+        return Err(Parsed::Unsupported("ldb: malformed or too many pieces"));
+    }
+    let Some((target, file_size)) = parse_target_block(fields[1].trim()) else {
+        return Err(Parsed::Unsupported("ldb: target block condition"));
+    };
+    let Some(expression) = Expr::parse(fields[2].trim()) else {
+        return Err(Parsed::Unsupported("ldb: expression form"));
+    };
+    let subsignatures = fields.len() - 3;
+    // Every sub-signature must be used, or the line was split wrongly (a `;` inside one).
+    let mut used = Vec::new();
+    expression.subsignatures(&mut used);
+    used.sort_unstable();
+    used.dedup();
+    if used != (0..subsignatures).collect::<Vec<_>>() {
+        return Err(Parsed::Unsupported("ldb: pieces and expression disagree"));
+    }
+
+    // A piece can stand for several signatures (ascii and wide); they share one slot.
+    let mut built: Vec<Vec<Draft>> = Vec::with_capacity(subsignatures);
+    let mut fixed = Vec::with_capacity(subsignatures);
+    for field in &fields[3..] {
+        // A piece goes by its logical signature's name, so it is not given a copy of it.
+        let variants = parse_piece("", target, field.trim())?;
+        fixed.push(variants.first().map_or(0, fixed_bytes_narrow));
+        built.push(variants);
+    }
+    let needed = expression.required_bytes(&fixed);
+    let floor = if matches!(expression, Expr::Seen(_)) {
+        MIN_FIXED_BYTES
+    } else {
+        MIN_LOGICAL_FIXED_BYTES
+    };
+    if needed < floor {
+        return Err(Parsed::TooWeak);
+    }
+
+    let mut pieces = Vec::new();
+    for (slot, variants) in built.into_iter().enumerate() {
+        for piece in variants {
+            pieces.push((slot as u8, piece));
+        }
+    }
+    Ok(LogicalDraft {
+        name,
+        file_size,
+        expression,
+        slots: subsignatures,
+        pieces,
+    })
 }
 
 fn parse_line(line: &str) -> Parsed {
@@ -911,8 +1307,8 @@ fn build_signature(
     let fixed: usize = parts
         .iter()
         .map(|part| match part {
-            Part::Bytes(bytes) => bytes.iter().flatten().count(),
-            Part::Gap { .. } => 0,
+            DraftPart::Bytes(bytes) => bytes.iter().flatten().count(),
+            DraftPart::Gap { .. } => 0,
         })
         .sum();
     if fixed < min_fixed {
@@ -921,7 +1317,7 @@ fn build_signature(
     let Some((anchor_part, anchor_start, anchor_len)) = best_anchor(&parts) else {
         return Parsed::TooWeak;
     };
-    Parsed::Kept(Signature {
+    Parsed::Kept(Draft {
         name: name.into(),
         target,
         offset,
@@ -985,32 +1381,49 @@ fn window_score(window: &[u8]) -> f32 {
 /// any one run of them, as `(part, start in part, length)`. `None` if there is no window of at
 /// least [`MIN_ANCHOR`] bytes with [`MIN_DISTINCT_BYTES`] different ones. A rare window means few
 /// false candidates, which is what a scan's speed is made of.
-fn best_anchor(parts: &[Part]) -> Option<(usize, usize, usize)> {
+fn best_anchor(parts: &[DraftPart]) -> Option<(usize, usize, usize)> {
     let mut best: Option<(f32, usize, usize, usize)> = None;
+    let mut run: Vec<u8> = Vec::new();
+    // How often each byte value is in the current window, kept as the window slides: a run of
+    // 4,000 bytes has as many windows, and counting each afresh was most of a database load.
+    let mut counts = [0u16; 256];
     for (index, part) in parts.iter().enumerate() {
-        let Part::Bytes(bytes) = part else { continue };
+        let DraftPart::Bytes(bytes) = part else {
+            continue;
+        };
         let mut start = 0;
         while start < bytes.len() {
             if bytes[start].is_none() {
                 start += 1;
                 continue;
             }
-            let run: Vec<u8> = bytes[start..].iter().map_while(|byte| *byte).collect();
+            run.clear();
+            run.extend(bytes[start..].iter().map_while(|byte| *byte));
             if run.len() >= MIN_ANCHOR {
                 let width = run.len().min(MAX_ANCHOR);
+                let mut distinct = 0;
+                for &byte in &run[..width] {
+                    counts[byte as usize] += 1;
+                    distinct += usize::from(counts[byte as usize] == 1);
+                }
                 for offset in 0..=run.len() - width {
-                    let window = &run[offset..offset + width];
-                    let mut distinct = [false; 256];
-                    for &byte in window {
-                        distinct[byte as usize] = true;
+                    if offset > 0 {
+                        let (gone, new) = (run[offset - 1], run[offset + width - 1]);
+                        counts[gone as usize] -= 1;
+                        distinct -= usize::from(counts[gone as usize] == 0);
+                        counts[new as usize] += 1;
+                        distinct += usize::from(counts[new as usize] == 1);
                     }
-                    if distinct.iter().filter(|seen| **seen).count() < MIN_DISTINCT_BYTES {
+                    if distinct < MIN_DISTINCT_BYTES {
                         continue;
                     }
-                    let score = window_score(window);
+                    let score = window_score(&run[offset..offset + width]);
                     if best.is_none_or(|(top, ..)| score > top) {
                         best = Some((score, index, start + offset, width));
                     }
+                }
+                for &byte in &run[run.len() - width..] {
+                    counts[byte as usize] = 0;
                 }
             }
             start += run.len();
@@ -1019,14 +1432,25 @@ fn best_anchor(parts: &[Part]) -> Option<(usize, usize, usize)> {
     best.map(|(_, index, start, width)| (index, start, width))
 }
 
+/// The byte two hex digits spell, either case.
+fn hex_byte(high: u8, low: u8) -> Option<u8> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    Some(digit(high)? << 4 | digit(low)?)
+}
+
 /// How many pieces a logical signature may have.
 const MAX_LOGICAL_SUBSIGNATURES: usize = 64;
 
 /// Fixed bytes of a piece that may be wide: the zeros between characters say nothing.
-fn fixed_bytes_narrow(signature: &Signature) -> usize {
+fn fixed_bytes_narrow(signature: &Draft) -> usize {
     let bytes = fixed_bytes(signature);
     match signature.parts.first() {
-        Some(Part::Bytes(run))
+        Some(DraftPart::Bytes(run))
             if run.len() >= 2 && run.iter().skip(1).step_by(2).all(|b| *b == Some(0)) =>
         {
             bytes / 2
@@ -1035,13 +1459,13 @@ fn fixed_bytes_narrow(signature: &Signature) -> usize {
     }
 }
 
-fn fixed_bytes(signature: &Signature) -> usize {
+fn fixed_bytes(signature: &Draft) -> usize {
     signature
         .parts
         .iter()
         .map(|part| match part {
-            Part::Bytes(bytes) => bytes.iter().flatten().count(),
-            Part::Gap { .. } => 0,
+            DraftPart::Bytes(bytes) => bytes.iter().flatten().count(),
+            DraftPart::Gap { .. } => 0,
         })
         .sum()
 }
@@ -1080,7 +1504,7 @@ fn parse_target_block(text: &str) -> Option<(Target, Option<(u64, u64)>)> {
 /// Regular expressions and macros are not modelled. The modifiers `i` (either case), `w` (wide,
 /// each byte followed by a zero), `a` (ascii, the default; with `w`, both) and `f` (fullword) are,
 /// but only on a piece that is a plain run of bytes. A wide and ascii piece is two signatures.
-fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Signature>, Parsed> {
+fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Parsed> {
     if text.is_empty() {
         return Err(Parsed::Unsupported("ldb: empty piece"));
     }
@@ -1166,11 +1590,11 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Signature>,
     }
     let mut signatures = Vec::with_capacity(forms.len());
     for bytes in forms {
-        let parts = vec![Part::Bytes(bytes.into_iter().map(Some).collect())];
+        let parts = vec![DraftPart::Bytes(bytes.into_iter().map(Some).collect())];
         let Some((anchor_part, anchor_start, anchor_len)) = best_anchor(&parts) else {
             return Err(Parsed::TooWeak);
         };
-        signatures.push(Signature {
+        signatures.push(Draft {
             name: name.into(),
             target,
             offset,
@@ -1193,7 +1617,7 @@ fn parse_literal(hex: &str) -> Option<Vec<u8>> {
     }
     hex.as_bytes()
         .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .map(|pair| hex_byte(pair[0], pair[1]))
         .collect()
 }
 
@@ -1218,7 +1642,7 @@ fn hex_reason(text: &str) -> &'static str {
 
 fn parse_offset(text: &str) -> Option<Offset> {
     let (position, shift) = match text.split_once(',') {
-        Some((position, shift)) => (position, shift.parse().ok()?),
+        Some((position, shift)) => (position, shift.parse::<usize>().ok()?),
         None => (text, 0),
     };
     let base = if position == "*" {
@@ -1228,7 +1652,7 @@ fn parse_offset(text: &str) -> Option<Offset> {
     } else if let Some(delta) = position.strip_prefix("EP+") {
         Base::EntryPoint(delta.parse().ok()?)
     } else if let Some(delta) = position.strip_prefix("EP-") {
-        Base::EntryPoint(-delta.parse::<isize>().ok()?)
+        Base::EntryPoint(-delta.parse::<i32>().ok()?)
     } else if let Some(delta) = position.strip_prefix("SL+") {
         Base::Section {
             index: None,
@@ -1247,35 +1671,52 @@ fn parse_offset(text: &str) -> Option<Offset> {
     if (base == Base::Anywhere && shift != 0) || shift > 1 << 16 {
         return None;
     }
-    Some(Offset { base, shift })
+    Some(Offset {
+        base,
+        shift: shift as u32,
+    })
 }
 
 /// Hex digits, `??`, `*` and `{…}` into parts. `None` for anything this matcher does not model.
-fn parse_hex(text: &str) -> Option<Vec<Part>> {
+///
+/// A database load parses over a million of these, so each run of bytes is allocated once, at its
+/// exact size, and adjacent gaps are merged as they are read.
+fn parse_hex(text: &str) -> Option<Vec<DraftPart>> {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_SIGNATURE_BYTES * 2 + 64 {
         return None;
     }
-    let mut parts: Vec<Part> = Vec::new();
-    let mut run: Vec<Option<u8>> = Vec::new();
-    let mut index = 0;
-    let flush = |run: &mut Vec<Option<u8>>, parts: &mut Vec<Part>| {
+    let mut parts: Vec<DraftPart> = Vec::new();
+    let mut run: Vec<Option<u8>> = Vec::with_capacity(bytes.len() / 2);
+    let flush = |run: &mut Vec<Option<u8>>, parts: &mut Vec<DraftPart>| {
         if !run.is_empty() {
-            parts.push(Part::Bytes(std::mem::take(run).into_boxed_slice()));
+            parts.push(DraftPart::Bytes(Box::from(run.as_slice())));
+            run.clear();
         }
     };
+    let gap = |parts: &mut Vec<DraftPart>, min: usize, max: Option<usize>| match parts.last_mut() {
+        Some(DraftPart::Gap {
+            min: before,
+            max: before_max,
+        }) => {
+            *before += min;
+            *before_max = before_max.zip(max).map(|(left, right)| left + right);
+        }
+        _ => parts.push(DraftPart::Gap { min, max }),
+    };
+    let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
             b'*' => {
                 flush(&mut run, &mut parts);
-                parts.push(Part::Gap { min: 0, max: None });
+                gap(&mut parts, 0, None);
                 index += 1;
             }
             b'{' => {
                 let close = text[index..].find('}')? + index;
                 let (min, max) = parse_range(&text[index + 1..close])?;
                 flush(&mut run, &mut parts);
-                parts.push(Part::Gap { min, max });
+                gap(&mut parts, min, max);
                 index = close + 1;
             }
             b'?' if bytes.get(index + 1) == Some(&b'?') => {
@@ -1283,45 +1724,27 @@ fn parse_hex(text: &str) -> Option<Vec<Part>> {
                 index += 2;
             }
             high => {
-                let low = *bytes.get(index + 1)?;
-                let value = u8::from_str_radix(std::str::from_utf8(&[high, low]).ok()?, 16).ok()?;
-                run.push(Some(value));
+                run.push(Some(hex_byte(high, *bytes.get(index + 1)?)?));
                 index += 2;
             }
         }
     }
     flush(&mut run, &mut parts);
 
-    // Merge adjacent gaps; a gap at either end is meaningful only as `*`, which says nothing.
-    let mut merged: Vec<Part> = Vec::new();
-    for part in parts {
-        match (merged.last_mut(), part) {
-            (
-                Some(Part::Gap { min, max }),
-                Part::Gap {
-                    min: more,
-                    max: more_max,
-                },
-            ) => {
-                *min += more;
-                *max = max.zip(more_max).map(|(left, right)| left + right);
-            }
-            (_, part) => merged.push(part),
-        }
+    // A gap at either end is meaningful only as `*`, which says nothing.
+    if matches!(parts.first(), Some(DraftPart::Gap { min: 0, max: None })) {
+        parts.remove(0);
     }
-    if matches!(merged.first(), Some(Part::Gap { min: 0, max: None })) {
-        merged.remove(0);
+    if matches!(parts.last(), Some(DraftPart::Gap { min: 0, max: None })) {
+        parts.pop();
     }
-    if matches!(merged.last(), Some(Part::Gap { min: 0, max: None })) {
-        merged.pop();
-    }
-    if matches!(merged.first(), Some(Part::Gap { .. }))
-        || matches!(merged.last(), Some(Part::Gap { .. }))
-        || merged.is_empty()
+    if matches!(parts.first(), Some(DraftPart::Gap { .. }))
+        || matches!(parts.last(), Some(DraftPart::Gap { .. }))
+        || parts.is_empty()
     {
         return None;
     }
-    Some(merged)
+    Some(parts)
 }
 
 fn parse_range(text: &str) -> Option<(usize, Option<usize>)> {
@@ -1340,13 +1763,23 @@ fn parse_range(text: &str) -> Option<(usize, Option<usize>)> {
     Some((min, max))
 }
 
-fn bytes_match(pattern: &[Option<u8>], text: &[u8], fold: bool) -> bool {
-    pattern.len() == text.len()
-        && pattern.iter().zip(text).all(|(wanted, actual)| {
-            wanted.is_none_or(|wanted| {
-                wanted == *actual || (fold && wanted.eq_ignore_ascii_case(actual))
-            })
-        })
+/// Whether `text` is the bytes `values`, where `mask`, if any, is not 0.
+#[inline]
+fn bytes_match(values: &[u8], mask: Option<&[u8]>, text: &[u8], fold: bool) -> bool {
+    if values.len() != text.len() {
+        return false;
+    }
+    match mask {
+        None if fold => values.eq_ignore_ascii_case(text),
+        None => values == text,
+        Some(mask) => values
+            .iter()
+            .zip(mask)
+            .zip(text)
+            .all(|((wanted, fixed), actual)| {
+                *fixed == 0 || wanted == actual || (fold && wanted.eq_ignore_ascii_case(actual))
+            }),
+    }
 }
 
 /// Whether the bytes just outside `start..end` are not letters or digits.
@@ -1366,6 +1799,7 @@ struct Context<'a> {
 /// Whether the whole signature matches with its anchor found at `anchor_at`.
 fn verify(
     signature: &Signature,
+    pool: &Pool,
     context: &Context<'_>,
     anchor_at: usize,
     steps: &mut usize,
@@ -1376,25 +1810,28 @@ fn verify(
         truncated,
         layout,
     } = context;
-    let Part::Bytes(anchor_bytes) = &signature.parts[signature.anchor_part] else {
+    let parts = pool.parts(signature.parts);
+    let anchor_part = usize::from(signature.anchor_part);
+    let Part::Bytes { start, len, wild } = parts[anchor_part] else {
         return false;
     };
-    let Some(part_start) = anchor_at.checked_sub(signature.anchor_start) else {
+    let Some(part_start) = anchor_at.checked_sub(usize::from(signature.anchor_start)) else {
         return false;
     };
-    let part_end = part_start + anchor_bytes.len();
+    let part_end = part_start + usize::from(len);
     if part_end > text.len() {
         return false;
     }
-    if !bytes_match(anchor_bytes, &text[part_start..part_end], signature.fold) {
+    let (values, mask) = pool.bytes_of(start, len, wild);
+    if !bytes_match(values, mask, &text[part_start..part_end], signature.fold) {
         return false;
     }
-    let before = &signature.parts[..signature.anchor_part];
-    let after = &signature.parts[signature.anchor_part + 1..];
-    let Some(start) = match_left(before, text, part_start, steps, signature.fold) else {
+    let before = &parts[..anchor_part];
+    let after = &parts[anchor_part + 1..];
+    let Some(start) = match_left(pool, before, text, part_start, steps, signature.fold) else {
         return false;
     };
-    let Some(end) = match_right(after, text, part_end, steps, signature.fold) else {
+    let Some(end) = match_right(pool, after, text, part_end, steps, signature.fold) else {
         return false;
     };
     if signature.fullword && !on_word_boundaries(text, start, end) {
@@ -1411,11 +1848,22 @@ fn verify(
     let Some(first) = layout.resolve(offset.base, text.len()) else {
         return false;
     };
-    end <= text.len() && (first..=first.saturating_add(offset.shift)).contains(&start)
+    end <= text.len() && (first..=first.saturating_add(offset.shift as usize)).contains(&start)
+}
+
+/// How many bytes a gap may skip, at most and at least.
+fn gap_limits(min: u32, max: u32) -> (usize, usize) {
+    let max = if max == u32::MAX {
+        MAX_UNBOUNDED_GAP
+    } else {
+        (max as usize).min(MAX_UNBOUNDED_GAP)
+    };
+    (min as usize, max)
 }
 
 /// Matches `parts` forward from `position`; returns where the match ends.
 fn match_right(
+    pool: &Pool,
     parts: &[Part],
     text: &[u8],
     position: usize,
@@ -1425,26 +1873,27 @@ fn match_right(
     let Some((first, rest)) = parts.split_first() else {
         return Some(position);
     };
-    match first {
-        Part::Bytes(bytes) => {
-            *steps += bytes.len();
-            let end = position.checked_add(bytes.len())?;
+    match *first {
+        Part::Bytes { start, len, wild } => {
+            let (values, mask) = pool.bytes_of(start, len, wild);
+            *steps += values.len();
+            let end = position.checked_add(values.len())?;
             if *steps > MAX_VERIFY_STEPS
                 || end > text.len()
-                || !bytes_match(bytes, &text[position..end], fold)
+                || !bytes_match(values, mask, &text[position..end], fold)
             {
                 return None;
             }
-            match_right(rest, text, end, steps, fold)
+            match_right(pool, rest, text, end, steps, fold)
         }
         Part::Gap { min, max } => {
-            let limit = max.unwrap_or(MAX_UNBOUNDED_GAP).min(MAX_UNBOUNDED_GAP);
-            for skip in *min..=limit {
+            let (min, limit) = gap_limits(min, max);
+            for skip in min..=limit {
                 *steps += 1;
                 if *steps > MAX_VERIFY_STEPS || position + skip > text.len() {
                     return None;
                 }
-                if let Some(end) = match_right(rest, text, position + skip, steps, fold) {
+                if let Some(end) = match_right(pool, rest, text, position + skip, steps, fold) {
                     return Some(end);
                 }
             }
@@ -1455,6 +1904,7 @@ fn match_right(
 
 /// Matches `parts` backward from `end`; returns where the match starts.
 fn match_left(
+    pool: &Pool,
     parts: &[Part],
     text: &[u8],
     end: usize,
@@ -1464,24 +1914,25 @@ fn match_left(
     let Some((last, rest)) = parts.split_last() else {
         return Some(end);
     };
-    match last {
-        Part::Bytes(bytes) => {
-            *steps += bytes.len();
-            let start = end.checked_sub(bytes.len())?;
-            if *steps > MAX_VERIFY_STEPS || !bytes_match(bytes, &text[start..end], fold) {
+    match *last {
+        Part::Bytes { start, len, wild } => {
+            let (values, mask) = pool.bytes_of(start, len, wild);
+            *steps += values.len();
+            let start = end.checked_sub(values.len())?;
+            if *steps > MAX_VERIFY_STEPS || !bytes_match(values, mask, &text[start..end], fold) {
                 return None;
             }
-            match_left(rest, text, start, steps, fold)
+            match_left(pool, rest, text, start, steps, fold)
         }
         Part::Gap { min, max } => {
-            let limit = max.unwrap_or(MAX_UNBOUNDED_GAP).min(MAX_UNBOUNDED_GAP);
-            for skip in *min..=limit {
+            let (min, limit) = gap_limits(min, max);
+            for skip in min..=limit {
                 *steps += 1;
                 if *steps > MAX_VERIFY_STEPS {
                     return None;
                 }
                 let start = end.checked_sub(skip)?;
-                if let Some(found) = match_left(rest, text, start, steps, fold) {
+                if let Some(found) = match_left(pool, rest, text, start, steps, fold) {
                     return Some(found);
                 }
             }
@@ -1927,7 +2378,7 @@ mod tests {
         let line = "Win.Test.Padded:0:*:00000000000000000000000000000000deadbeef0102";
         let (set, stats) = set(&[line]);
         assert_eq!(stats.loaded, 1);
-        let anchor = set.signatures[0].anchor();
+        let anchor = set.pool.anchor(&set.signatures[0]).to_vec();
         assert!(
             anchor.ends_with(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]),
             "{anchor:02x?}"
@@ -2035,7 +2486,7 @@ mod tests {
         // "Windows" in UTF-16, as in every program's version information, then code bytes.
         let line = "Win.Test.Wide:0:*:570069006e0064006f0077007300c745fc4a8b5d0c";
         let (mixed, _) = set(&[line]);
-        let anchor = mixed.signatures[0].anchor();
+        let anchor = mixed.pool.anchor(&mixed.signatures[0]).to_vec();
         assert!(
             anchor
                 .windows(4)
@@ -2048,7 +2499,7 @@ mod tests {
             |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x}00")).collect() };
         let line = format!("Win.Test.Words:0:*:{}{}", wide("Windows"), wide("Qzvykt"));
         let (words, _) = set(&[line.as_str()]);
-        let anchor = words.signatures[0].anchor();
+        let anchor = words.pool.anchor(&words.signatures[0]).to_vec();
         assert!(
             anchor.windows(4).any(|window| window == [b'z', 0, b'v', 0]),
             "{anchor:02x?}"

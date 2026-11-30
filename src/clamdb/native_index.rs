@@ -24,34 +24,81 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, Read};
 use std::path::Path;
 
 /// Longest line accepted from a database file, guarding against a corrupt or hostile feed.
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
-/// The size an entry with the `*` wildcard records: it matches a subject of any size.
-const ANY_SIZE: u64 = u64::MAX;
+/// A database file is read this much at a time, and each batch parsed on every core at once, so a
+/// load holds at most this much of a file's text while the lines are turned into signatures.
+const BATCH_BYTES: usize = 32 << 20;
 
-/// One hash signature, kept small: there are millions. Its name lives in the table's `names`.
+/// A batch is not split into parts smaller than this, which would cost more to hand to a thread
+/// than to parse.
+const MIN_PART_BYTES: usize = 1 << 20;
+
+/// The size an entry with the `*` wildcard records: it matches a subject of any size.
+const ANY_SIZE: u32 = u32::MAX;
+
+/// How many distinct name stems a table can hold: the low 24 bits of [`HashEntry::stem`].
+const MAX_STEMS: u32 = 1 << 24;
+
+/// One hash signature, kept small: there are millions. 28 bytes for an MD5, 44 for a SHA-256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HashEntry<const N: usize> {
     hash: [u8; N],
-    /// [`ANY_SIZE`] for the `*` wildcard.
-    size: u64,
-    name_start: u32,
-    name_len: u16,
+    /// [`ANY_SIZE`] for the `*` wildcard. No ClamAV hash signature names a size of 4 GiB or more,
+    /// and one that did would not be loaded.
+    size: u32,
+    /// The name, which is nearly always `Family-Number` or `Family-Number-Revision`: the family,
+    /// shared by every signature that names it, as an index into the table's stems in the low 24
+    /// bits; above them how the name goes on, as [`split_name`] tells.
+    stem: u32,
+    number: u32,
+}
+
+/// A threat name as `(stem, form, number)`: `form` 0 is the whole name in the stem, 1 is
+/// `stem-number`, and 2 to 255 are `stem-number-revision` with the revision `form - 2`. Only a
+/// name written exactly so, without leading zeros, is split, so every name reads back as it was.
+fn split_name(name: &str) -> (&str, u8, u32) {
+    let number = |digits: &str| -> Option<u32> {
+        let plain = !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && (digits.len() == 1 || !digits.starts_with('0'));
+        plain.then(|| digits.parse().ok()).flatten()
+    };
+    if let Some((head, last)) = name.rsplit_once('-') {
+        if let Some(last) = number(last) {
+            if let Some((stem, middle)) = head.rsplit_once('-') {
+                if let (Some(middle), true) = (number(middle), last <= 253) {
+                    if !stem.is_empty() {
+                        return (stem, 2 + last as u8, middle);
+                    }
+                }
+            }
+            if !head.is_empty() {
+                return (head, 1, last);
+            }
+        }
+    }
+    (name, 0, 0)
 }
 
 /// A sorted, binary searchable table of fixed width digests.
 ///
 /// Each entry used to carry its own `String` and an `Option<u64>`: about 104 bytes, with an
-/// allocation, for each of the 3.2 million hashes in the ClamAV database. Names are now stored
-/// end to end in one string, and entries are 32 or 48 bytes.
+/// allocation, for each of the 3.2 million hashes in the ClamAV database. Names were then kept end
+/// to end in one string, 23 bytes each on average; now only the 265 thousand distinct families
+/// are, and an entry holds the number that tells its name from the others of its family.
 #[derive(Debug, Clone)]
 pub struct HashTable<const N: usize> {
     entries: Vec<HashEntry<N>>,
-    names: String,
+    /// Stem `n` is `stems[stem_starts[n]..stem_starts[n + 1]]`.
+    stems: String,
+    stem_starts: Vec<u32>,
+    /// Finds a stem already held while a load is under way; emptied once it is over.
+    interned: std::collections::HashMap<Box<str>, u32>,
 }
 
 impl<const N: usize> Default for HashTable<N> {
@@ -64,7 +111,9 @@ impl<const N: usize> HashTable<N> {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
-            names: String::new(),
+            stems: String::new(),
+            stem_starts: vec![0],
+            interned: std::collections::HashMap::new(),
         }
     }
 
@@ -76,30 +125,80 @@ impl<const N: usize> HashTable<N> {
         self.entries.is_empty()
     }
 
-    fn push(&mut self, hash: [u8; N], size: Option<u64>, name: String) {
-        // A name longer than 64 KiB is cut at a character boundary; ClamAV's are under 100 bytes.
-        let mut length = name.len().min(u16::MAX as usize);
-        while !name.is_char_boundary(length) {
-            length -= 1;
+    fn stem(&self, index: u32) -> &str {
+        let index = index as usize;
+        &self.stems[self.stem_starts[index] as usize..self.stem_starts[index + 1] as usize]
+    }
+
+    /// The index of `stem`, added if new; `None` once the table holds [`MAX_STEMS`].
+    fn intern(&mut self, stem: &str) -> Option<u32> {
+        if let Some(index) = self.interned.get(stem) {
+            return Some(*index);
         }
-        let name_start = self.names.len() as u32;
-        self.names.push_str(&name[..length]);
+        let index = (self.stem_starts.len() - 1) as u32;
+        if index >= MAX_STEMS || self.stems.len() + stem.len() > u32::MAX as usize {
+            return None;
+        }
+        self.stems.push_str(stem);
+        self.stem_starts.push(self.stems.len() as u32);
+        self.interned.insert(stem.into(), index);
+        Some(index)
+    }
+
+    /// Adds a signature; `false` if it cannot be held.
+    fn push(&mut self, hash: [u8; N], size: Option<u64>, name: &str) -> bool {
+        let size = match size {
+            None => ANY_SIZE,
+            Some(size) => match u32::try_from(size) {
+                Ok(size) if size != ANY_SIZE => size,
+                _ => return false,
+            },
+        };
+        let (stem, form, number) = split_name(name);
+        let Some(index) = self.intern(stem) else {
+            return false;
+        };
         self.entries.push(HashEntry {
             hash,
-            size: size.unwrap_or(ANY_SIZE),
-            name_start,
-            name_len: length as u16,
+            size,
+            stem: index | u32::from(form) << 24,
+            number,
         });
+        true
+    }
+
+    /// Moves `other`'s entries, read from a later part of the same load, to the end of this one.
+    fn append(&mut self, other: Self) {
+        let moved: Vec<Option<u32>> = (0..other.stem_starts.len() as u32 - 1)
+            .map(|index| self.intern(other.stem(index)))
+            .collect();
+        self.entries
+            .extend(other.entries.into_iter().filter_map(|mut entry| {
+                let index = moved[(entry.stem % MAX_STEMS) as usize]?;
+                entry.stem = (entry.stem & !(MAX_STEMS - 1)) | index;
+                Some(entry)
+            }));
     }
 
     fn sort(&mut self) {
         self.entries.sort_by_key(|entry| entry.hash);
         self.entries.shrink_to_fit();
-        self.names.shrink_to_fit();
+        self.stems.shrink_to_fit();
+        self.stem_starts.shrink_to_fit();
+        self.interned = std::collections::HashMap::new();
+    }
+
+    fn name(&self, entry: &HashEntry<N>) -> String {
+        let stem = self.stem(entry.stem % MAX_STEMS);
+        match entry.stem >> 24 {
+            0 => stem.to_owned(),
+            1 => format!("{stem}-{}", entry.number),
+            form => format!("{stem}-{}-{}", entry.number, form - 2),
+        }
     }
 
     /// Returns the threat name recorded for `hash`, provided the declared size also matches.
-    pub fn lookup(&self, hash: &[u8; N], size: Option<u64>) -> Option<&str> {
+    pub fn lookup(&self, hash: &[u8; N], size: Option<u64>) -> Option<String> {
         let found = self
             .entries
             .binary_search_by(|entry| entry.hash.cmp(hash))
@@ -114,12 +213,142 @@ impl<const N: usize> HashTable<N> {
         self.entries[low..]
             .iter()
             .take_while(|entry| entry.hash == *hash)
-            .find(|entry| size_matches((entry.size != ANY_SIZE).then_some(entry.size), size))
-            .map(|entry| {
-                let start = entry.name_start as usize;
-                &self.names[start..start + usize::from(entry.name_len)]
+            .find(|entry| {
+                size_matches(
+                    (entry.size != ANY_SIZE).then_some(u64::from(entry.size)),
+                    size,
+                )
             })
+            .map(|entry| self.name(entry))
     }
+}
+
+fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    hex::decode_to_slice(text, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Calls `each` with the text of `path`, a batch of whole lines at a time.
+fn for_each_batch(path: &Path, mut each: impl FnMut(&str)) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let want = BATCH_BYTES.saturating_sub(pending.len()).max(64 * 1024);
+        let read = (&mut file).take(want as u64).read_to_end(&mut pending)?;
+        let cut = if read == 0 {
+            pending.len()
+        } else {
+            match pending.iter().rposition(|byte| *byte == b'\n') {
+                Some(newline) => newline + 1,
+                // One line longer than a batch: keep reading until it ends.
+                None => continue,
+            }
+        };
+        let rest = pending.split_off(cut);
+        let text = std::str::from_utf8(&pending)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        each(text);
+        if read == 0 {
+            return Ok(());
+        }
+        pending = rest;
+    }
+}
+
+/// The signature lines in `text`, skipping blank lines and comments. A line too long to be a
+/// signature is `None`, so it can be counted.
+fn signature_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
+    text.split('\n').filter_map(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.len() > MAX_LINE_BYTES {
+            return Some(None);
+        }
+        let line = line.trim();
+        (!line.is_empty() && !line.starts_with('#')).then_some(Some(line))
+    })
+}
+
+/// Splits `text` at line ends into parts and runs `parse` on them on every core at once, returning
+/// the results in the order of the text. There are several parts per core, taken in turn, so a
+/// core that drew slow lines does not hold the others up.
+fn parse_parts<T: Send>(text: &str, parse: impl Fn(&str) -> T + Sync) -> Vec<T> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let count = (text.len() / MIN_PART_BYTES).clamp(1, cores * 4);
+    if count == 1 || cores == 1 {
+        return vec![parse(text)];
+    }
+    let mut parts = Vec::with_capacity(count);
+    let mut rest = text;
+    for remaining in (1..=count).rev() {
+        let target = rest.len() / remaining;
+        let cut = if remaining == 1 {
+            rest.len()
+        } else {
+            rest.as_bytes()[target..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(rest.len(), |newline| target + newline + 1)
+        };
+        let (part, after) = rest.split_at(cut);
+        parts.push(part);
+        rest = after;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let (parse, parts, next) = (&parse, &parts, &next);
+        let running: Vec<_> = (0..cores.min(count))
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(part) = parts.get(index) else {
+                            return done;
+                        };
+                        done.push((index, parse(part)));
+                    }
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Reads `path` a batch at a time, parses each batch on every core with `parse`, and hands the
+/// results to `merge` in order on a thread of its own, so one batch is merged while the next is
+/// read and parsed.
+fn load_lines<T: Send>(
+    path: &Path,
+    parse: impl Fn(&str) -> T + Sync,
+    mut merge: impl FnMut(T) + Send,
+) -> io::Result<()> {
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<T>>(1);
+        let merger = scope.spawn(move || {
+            for batch in receiver {
+                batch.into_iter().for_each(&mut merge);
+            }
+        });
+        let read = for_each_batch(path, |text| {
+            // The merger only stops early by panicking, which the join below passes on.
+            let _ = sender.send(parse_parts(text, &parse));
+        });
+        drop(sender);
+        merger
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        read
+    })
 }
 
 fn size_matches(signature_size: Option<u64>, subject_size: Option<u64>) -> bool {
@@ -258,7 +487,7 @@ impl NativeIndex {
             if !options.include_pua && extension.ends_with('u') {
                 continue;
             }
-            let added = self.load_file(entry.path(), false)?;
+            let added = self.load_file(entry.path())?;
             stats.file_hashes += added.file_hashes;
             stats.section_hashes += added.section_hashes;
             stats.allowlist_entries += added.allowlist_entries;
@@ -268,19 +497,20 @@ impl NativeIndex {
                 *stats.pattern_skip_reasons.entry(reason).or_default() += count;
             }
         }
-        self.sort();
-        self.patterns.build();
+        self.finish();
         Ok(stats)
     }
 
     /// Loads one database file, dispatching on its extension.
     pub fn load_from_file<P: AsRef<Path>>(&mut self, path: P) -> io::Result<LoadStats> {
-        self.load_file(path.as_ref(), true)
+        let stats = self.load_file(path.as_ref())?;
+        self.finish();
+        Ok(stats)
     }
 
-    /// `finish` says whether this is the last file of a load, so the pattern automaton is built
-    /// now rather than by the directory walk that called it.
-    fn load_file(&mut self, path: &Path, finish: bool) -> io::Result<LoadStats> {
+    /// Reads one database file, dispatching on its extension. The caller sorts and builds the
+    /// indexes with [`NativeIndex::finish`] once every file is in.
+    fn load_file(&mut self, path: &Path) -> io::Result<LoadStats> {
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
@@ -288,11 +518,7 @@ impl NativeIndex {
             .to_ascii_lowercase();
 
         if matches!(extension.as_str(), "ndb" | "ldb" | "ldu" | "ndu") {
-            let stats = self.load_patterns(path, extension.starts_with('l'))?;
-            if finish {
-                self.patterns.build();
-            }
-            return Ok(stats);
+            return self.load_patterns(path, extension.starts_with('l'));
         }
 
         let (family, hash_first) = match extension.as_str() {
@@ -303,45 +529,63 @@ impl NativeIndex {
         };
 
         let mut stats = LoadStats::default();
-        let reader = BufReader::new(File::open(path)?);
-        for line in reader.lines() {
-            let line = line?;
-            if line.len() > MAX_LINE_BYTES {
-                continue;
-            }
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if self.ingest(line, family, hash_first) {
-                match family {
-                    Family::FileHash => stats.file_hashes += 1,
-                    Family::SectionHash => stats.section_hashes += 1,
-                    Family::Allowlist => stats.allowlist_entries += 1,
+        load_lines(
+            path,
+            |part| {
+                let mut index = NativeIndex::default();
+                let mut added = 0;
+                for line in signature_lines(part).flatten() {
+                    added += usize::from(index.ingest(line, family, hash_first));
                 }
-            }
-        }
+                (index, added)
+            },
+            |(part, added)| {
+                self.absorb(part);
+                match family {
+                    Family::FileHash => stats.file_hashes += added,
+                    Family::SectionHash => stats.section_hashes += added,
+                    Family::Allowlist => stats.allowlist_entries += added,
+                }
+            },
+        )?;
         Ok(stats)
+    }
+
+    /// Adds the hashes of `other`, read from a later part of the same load.
+    fn absorb(&mut self, other: NativeIndex) {
+        self.file_sha256.append(other.file_sha256);
+        self.file_md5.append(other.file_md5);
+        self.section_sha256.append(other.section_sha256);
+        self.section_md5.append(other.section_md5);
+        self.allow_sha256.extend(other.allow_sha256);
+        self.allow_md5.extend(other.allow_md5);
+        self.md5_sizes.extend(other.md5_sizes);
+        self.md5_any_size |= other.md5_any_size;
+        self.section_sizes.extend(other.section_sizes);
+        self.section_any_size |= other.section_any_size;
     }
 
     fn load_patterns(&mut self, path: &Path, logical: bool) -> io::Result<LoadStats> {
         let mut pattern_stats = super::pattern::PatternStats::default();
-        for line in BufReader::new(File::open(path)?).lines() {
-            let line = line?;
-            if line.len() > MAX_LINE_BYTES {
-                pattern_stats.unsupported += 1;
-                continue;
-            }
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if logical {
-                self.patterns.ingest_logical(line, &mut pattern_stats);
-            } else {
-                self.patterns.ingest(line, &mut pattern_stats);
-            }
-        }
+        load_lines(
+            path,
+            |part| {
+                let mut parsed = super::pattern::ParsedLines::default();
+                for line in signature_lines(part) {
+                    match line {
+                        Some(line) if logical => {
+                            parsed.read_logical(line);
+                        }
+                        Some(line) => {
+                            parsed.read_body(line);
+                        }
+                        None => parsed.stats.unsupported += 1,
+                    }
+                }
+                parsed
+            },
+            |parsed| pattern_stats.merge(self.patterns.add(parsed)),
+        )?;
         Ok(LoadStats {
             patterns: pattern_stats.loaded,
             patterns_skipped: pattern_stats.unsupported + pattern_stats.too_weak,
@@ -399,72 +643,94 @@ impl NativeIndex {
     /// `hash_first` distinguishes the whole file families (`hash:size:name`) from the PE section
     /// families, which invert the first two fields (`size:hash:name`).
     fn ingest(&mut self, line: &str, family: Family, hash_first: bool) -> bool {
-        let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() < 3 {
+        let mut parts = line.splitn(3, ':');
+        let (Some(first), Some(second), Some(name)) = (parts.next(), parts.next(), parts.next())
+        else {
             return false;
-        }
-        let (hash_text, size_text) = if hash_first {
-            (parts[0], parts[1])
-        } else {
-            (parts[1], parts[0])
         };
-        let name = parts[2].trim();
+        let (hash_text, size_text) = if hash_first {
+            (first.trim(), second.trim())
+        } else {
+            (second.trim(), first.trim())
+        };
+        // A trailing number is a fourth field, the oldest engine the signature is for, not part
+        // of the name, which may itself hold colons.
+        let name = name.trim();
+        let name = match name.rsplit_once(':') {
+            Some((head, level))
+                if !level.is_empty() && level.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                head.trim_end()
+            }
+            _ => name,
+        };
         if name.is_empty() {
             return false;
         }
 
-        let size = if size_text.trim() == "*" {
+        let size = if size_text == "*" {
             None
         } else {
-            match size_text.trim().parse::<u64>() {
+            match size_text.parse::<u64>() {
                 Ok(value) => Some(value),
                 Err(_) => return false,
             }
         };
 
-        let Ok(bytes) = hex::decode(hash_text.trim()) else {
-            return false;
-        };
-
-        match (family, bytes.len()) {
-            (Family::FileHash, 32) => {
-                let hash: [u8; 32] = bytes.try_into().expect("length checked above");
-                self.file_sha256.push(hash, size, name.to_owned());
-                true
+        match (family, hash_text.len()) {
+            (Family::FileHash, 64) => {
+                let Some(hash) = decode_hex::<32>(hash_text) else {
+                    return false;
+                };
+                if !self.file_sha256.push(hash, size, name) {
+                    return false;
+                }
             }
-            (Family::FileHash, 16) => {
-                let hash: [u8; 16] = bytes.try_into().expect("length checked above");
-                self.file_md5.push(hash, size, name.to_owned());
+            (Family::FileHash, 32) => {
+                let Some(hash) = decode_hex::<16>(hash_text) else {
+                    return false;
+                };
+                if !self.file_md5.push(hash, size, name) {
+                    return false;
+                }
                 self.note_md5_size(size);
-                true
+            }
+            (Family::SectionHash, 64) => {
+                let Some(hash) = decode_hex::<32>(hash_text) else {
+                    return false;
+                };
+                if !self.section_sha256.push(hash, size, name) {
+                    return false;
+                }
+                self.note_section_size(size);
             }
             (Family::SectionHash, 32) => {
-                let hash: [u8; 32] = bytes.try_into().expect("length checked above");
-                self.section_sha256.push(hash, size, name.to_owned());
+                let Some(hash) = decode_hex::<16>(hash_text) else {
+                    return false;
+                };
+                if !self.section_md5.push(hash, size, name) {
+                    return false;
+                }
                 self.note_section_size(size);
-                true
             }
-            (Family::SectionHash, 16) => {
-                let hash: [u8; 16] = bytes.try_into().expect("length checked above");
-                self.section_md5.push(hash, size, name.to_owned());
-                self.note_section_size(size);
-                true
+            (Family::Allowlist, 64) => {
+                let Some(hash) = decode_hex::<32>(hash_text) else {
+                    return false;
+                };
+                self.allow_sha256.insert(hash);
             }
             (Family::Allowlist, 32) => {
-                self.allow_sha256
-                    .insert(bytes.try_into().expect("length checked above"));
-                true
-            }
-            (Family::Allowlist, 16) => {
-                self.allow_md5
-                    .insert(bytes.try_into().expect("length checked above"));
+                let Some(hash) = decode_hex::<16>(hash_text) else {
+                    return false;
+                };
+                self.allow_md5.insert(hash);
                 self.note_md5_size(size);
-                true
             }
             // SHA-1 signatures also appear in `.hsb`; blackshard does not compute SHA-1, so they
             // are skipped rather than stored where they could never match.
-            _ => false,
+            _ => return false,
         }
+        true
     }
 
     fn note_md5_size(&mut self, size: Option<u64>) {
@@ -507,11 +773,28 @@ impl NativeIndex {
         self.md5_any_size || self.md5_sizes.contains(&file_size)
     }
 
-    fn sort(&mut self) {
+    #[cfg(test)]
+    fn sort_hashes_for_test(&mut self) {
         self.file_sha256.sort();
-        self.file_md5.sort();
-        self.section_sha256.sort();
-        self.section_md5.sort();
+    }
+
+    /// Sorts the hash tables and builds the pattern index, all at once.
+    fn finish(&mut self) {
+        let Self {
+            file_sha256,
+            file_md5,
+            section_sha256,
+            section_md5,
+            patterns,
+            ..
+        } = self;
+        std::thread::scope(|scope| {
+            scope.spawn(|| file_sha256.sort());
+            scope.spawn(|| file_md5.sort());
+            scope.spawn(|| section_sha256.sort());
+            scope.spawn(|| section_md5.sort());
+            patterns.build();
+        });
     }
 
     /// True when ClamAV's own false positive lists vouch for this file.
@@ -524,7 +807,7 @@ impl NativeIndex {
     ///
     /// Retained for callers that only have a SHA-256 to hand; prefer [`NativeIndex::evaluate`],
     /// which also consults the section databases and the allowlists.
-    pub fn evaluate_sha256(&self, sha256: &[u8], file_size: Option<u64>) -> Option<&str> {
+    pub fn evaluate_sha256(&self, sha256: &[u8], file_size: Option<u64>) -> Option<String> {
         let hash: [u8; 32] = sha256.try_into().ok()?;
         if self.allow_sha256.contains(&hash) {
             return None;
@@ -550,13 +833,13 @@ impl NativeIndex {
 
         if let Some(name) = self.file_sha256.lookup(sha256, file_size) {
             return Some(IndexMatch {
-                threat_name: name.to_owned(),
+                threat_name: name,
                 origin: MatchOrigin::WholeFile,
             });
         }
         if let Some(name) = md5.and_then(|md5| self.file_md5.lookup(md5, file_size)) {
             return Some(IndexMatch {
-                threat_name: name.to_owned(),
+                threat_name: name,
                 origin: MatchOrigin::WholeFile,
             });
         }
@@ -565,13 +848,13 @@ impl NativeIndex {
             let size = Some(section.size);
             if let Some(name) = self.section_sha256.lookup(&section.sha256, size) {
                 return Some(IndexMatch {
-                    threat_name: name.to_owned(),
+                    threat_name: name,
                     origin: MatchOrigin::PeSection,
                 });
             }
             if let Some(name) = self.section_md5.lookup(&section.md5, size) {
                 return Some(IndexMatch {
-                    threat_name: name.to_owned(),
+                    threat_name: name,
                     origin: MatchOrigin::PeSection,
                 });
             }
@@ -620,6 +903,53 @@ fn section_digests_where(bytes: &[u8], wanted: impl Fn(u64) -> bool) -> Vec<Sect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_threat_name_reads_back_exactly_as_it_was_written() {
+        let names = [
+            "Win.Trojan.Agent-403627",
+            "Pdf.Dropper.Agent-9345645-0",
+            "Win.Downloader.22694-2",
+            "Eicar-Test-Signature",
+            "Win.Trojan.Leading-0012",
+            "Win.Trojan.Rev-12-254",
+            "Win.Trojan.Huge-99999999999",
+            "Win.Trojan.Zero-0-0",
+            "-5",
+            "Plain",
+            "Ends-",
+            "a--1",
+        ];
+        let mut table = HashTable::<16>::new();
+        for (index, name) in names.iter().enumerate() {
+            assert!(table.push([index as u8; 16], None, name));
+        }
+        table.sort();
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(
+                table.lookup(&[index as u8; 16], None).as_deref(),
+                Some(*name)
+            );
+        }
+    }
+
+    #[test]
+    fn the_engine_level_field_is_not_part_of_the_name() {
+        let mut index = NativeIndex::new();
+        let hash = "ab".repeat(32);
+        assert!(index.ingest(
+            &format!("{hash}:10:Win.Trojan.Sality-93158:73"),
+            Family::FileHash,
+            true
+        ));
+        index.sort_hashes_for_test();
+        assert_eq!(
+            index
+                .evaluate_sha256(&hex::decode(&hash).unwrap(), Some(10))
+                .as_deref(),
+            Some("Win.Trojan.Sality-93158")
+        );
+    }
     use std::io::Write;
 
     fn write(directory: &Path, name: &str, contents: &str) {

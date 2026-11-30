@@ -155,6 +155,9 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Threat names from hash signatures that carry ClamAV's minimum engine level no longer end in it:
+  `Win.Trojan.Sality-93158`, not `Win.Trojan.Sality-93158:73`.
+- Loading a single hash database file sorted nothing, so its lookups could miss.
 - Real-time protection let files through unscanned ("checks skipped") whenever its queue filled,
   though the driver would have waited 1.5 s for an open and longer for anything else: a burst of
   opens behind one large file was enough. A full queue is now waited out for up to half of what
@@ -232,6 +235,14 @@ changes are listed here, newest first.
 - The UI opens without a console window.
 
 ### Changed
+- The ClamAV database loads in 2.3 s instead of 12 s, and the service needs 460 MB instead of
+  770 MB once it has (peak 505 MB instead of 885 MB), with identical verdicts. Database files are
+  read in 32 MB batches parsed on every core at once, each merged while the next is parsed; hex,
+  anchors and the index are built without an allocation per byte or per window. Body signatures
+  and their bytes are kept end to end in one pool, 44 bytes a signature instead of 96 plus two
+  allocations and two bytes per byte, and identical pieces of logical signatures are found by a
+  hash rather than a copy of every piece. Hash signatures keep each family's name once and only the
+  number that tells a signature from the rest of its family: 28 bytes an MD5 instead of 55.
 - ClamAV body signatures are found 40% faster with 45% less memory (peak 2.25 GB to 1.24 GB with
   the full database), and the slowest 1% of files scan in 68 ms instead of 112 ms. Each signature
   is found by its least predictable run of bytes, chosen from measured byte-pair statistics of a
