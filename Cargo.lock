@@ -636,7 +636,6 @@ dependencies = [
  "cfb",
  "chacha20poly1305",
  "chrono",
- "daachorse",
  "ed25519-dalek",
  "eframe",
  "env_logger",

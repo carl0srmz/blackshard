@@ -336,6 +336,15 @@ impl NativeIndex {
         self.patterns.work()
     }
 
+    /// See [`crate::clamdb::pattern::PatternSet::hottest_anchors`].
+    pub fn hottest_anchors<T: AsRef<[u8]>>(
+        &self,
+        texts: impl Iterator<Item = T>,
+        top: usize,
+    ) -> Vec<(String, u64, usize, String)> {
+        self.patterns.hottest_anchors(texts, top)
+    }
+
     /// Looks for a body signature in `sample`, the start of a file of `file_size` bytes. Files
     /// vouched for by the allowlists are never convicted.
     pub fn evaluate_patterns(

@@ -226,21 +226,25 @@ fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::p
     const SAMPLE_BYTES: u64 = 64 * 1024 * 1024;
     let (mut bytes_read, mut files, mut hits) = (0u64, 0usize, 0usize);
     let mut elapsed = std::time::Duration::ZERO;
-    for entry in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .max_depth(64)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-    {
-        let Ok(file) = fs::File::open(entry.path()) else {
-            continue;
-        };
+    let files_in = || {
+        walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .max_depth(64)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+    };
+    let read_sample = |path: &std::path::Path| -> Option<(u64, Vec<u8>)> {
+        let file = fs::File::open(path).ok()?;
         let size = file.metadata().map_or(0, |metadata| metadata.len());
         let mut sample = Vec::new();
-        if file.take(SAMPLE_BYTES).read_to_end(&mut sample).is_err() {
+        file.take(SAMPLE_BYTES).read_to_end(&mut sample).ok()?;
+        Some((size, sample))
+    };
+    for entry in files_in() {
+        let Some((size, sample)) = read_sample(entry.path()) else {
             continue;
-        }
+        };
         let started = std::time::Instant::now();
         if index
             .evaluate_patterns(&sample, size, &[0; 32], None)
@@ -261,6 +265,13 @@ fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::p
         anchors as f64 / mib.max(f64::EPSILON),
         checks as f64 / mib.max(f64::EPSILON)
     );
+    println!("Hottest anchors (occurrences x signatures behind them):");
+    // Read again file by file, so the report costs one file's memory, not the corpus's.
+    let samples =
+        files_in().filter_map(|entry| read_sample(entry.path()).map(|(_, sample)| sample));
+    for (anchor, occurrences, signatures, name) in index.hottest_anchors(samples, 15) {
+        println!("  {occurrences:>9} x {signatures:<4} {anchor:<24} {name}");
+    }
 }
 
 fn evaluate_corpus(

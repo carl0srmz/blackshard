@@ -226,6 +226,13 @@ changes are listed here, newest first.
 - The UI opens without a console window.
 
 ### Changed
+- ClamAV body signatures are found 40% faster with 45% less memory (peak 2.25 GB to 1.24 GB with
+  the full database), and the slowest 1% of files scan in 68 ms instead of 112 ms. Each signature
+  is found by its least predictable run of bytes, chosen from measured byte-pair statistics of a
+  Windows install (`tools/New-AnchorBigrams.ps1`), not a guess at rare bytes that picked words like
+  "Windows" in UTF-16: one such run stood in front of 1,209 signatures. A cache-sized filter
+  replaces the 900 MB Aho-Corasick automaton, and lowercases the file as it reads instead of
+  copying it. `--evaluate-corpus` lists the runs that cost the most.
 - "you're protected" is yellow, and a pause is plain white.
 - Every running scan reads "hunting", on the status page and the scan page, while the shard and
   the word light up in a sweep. The buttons still say "scan".

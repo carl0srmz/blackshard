@@ -11,13 +11,12 @@
 //! `i`, `w`, `a` and `f` are understood too. Anything else (alternatives, nibble wildcards,
 //! normalized text targets) is counted and skipped, never guessed at.
 //!
-//! Matching is two stage. Every signature contributes its longest run of fixed bytes to one
-//! Aho-Corasick automaton, which finds candidates in a single pass; only a candidate is checked
-//! against the whole signature. A signature with no fixed run of at least [`MIN_ANCHOR`] bytes, or
+//! Matching is two stage. Every signature contributes its least predictable run of fixed bytes,
+//! its anchor, to one cache-sized prefilter that finds candidates in a single pass; only a
+//! candidate is checked against the whole signature. A signature with no fixed run of at least [`MIN_ANCHOR`] bytes, or
 //! fewer than [`MIN_FIXED_BYTES`] fixed bytes in all, is too weak to convict on and is skipped.
 
 use super::logical::Expr;
-use daachorse::{DoubleArrayAhoCorasick, DoubleArrayAhoCorasickBuilder, MatchKind};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -249,46 +248,192 @@ pub struct PatternSet {
     verifications: AtomicU64,
 }
 
-/// An automaton over anchors, and which signatures each anchor belongs to.
+/// Every anchor, and which signatures each one belongs to, behind a filter that answers in one
+/// bit read for nearly every position of a file.
+///
+/// The Aho-Corasick automaton this replaces held about a million anchors in some 900 MB, and
+/// walking it cost a cache miss for nearly every byte scanned. Instead each anchor is filed under
+/// its least predictable four bytes, and a position's next four bytes, lowercased, are hashed into a
+/// bitmap; only where a bit is set are the anchors filed under those bytes looked up and compared
+/// whole. Anchors are lowercased, and so is the text, a word at a time as it is read, so a scan
+/// copies nothing.
 struct Anchors {
-    automaton: DoubleArrayAhoCorasick<u32>,
-    signatures: Vec<Vec<usize>>,
+    /// Every distinct anchor's bytes, lowercased, end to end.
+    bytes: Vec<u8>,
+    /// Where each anchor is in `bytes`: `(start, length)`, by anchor number.
+    spans: Vec<(u32, u32)>,
+    /// The signatures behind anchor `n` are `members[member_starts[n]..member_starts[n + 1]]`.
+    member_starts: Vec<u32>,
+    members: Vec<u32>,
+    /// One bit per hash of a key some anchor is filed under.
+    bitmap: Vec<u64>,
+    bitmap_shift: u32,
+    /// Open-addressed: `(key, first index into by_key, count)`; a count of 0 is an empty slot.
+    table: Vec<(u32, u32, u32)>,
+    table_mask: usize,
+    /// `(anchor number, where the key starts inside the anchor)`, grouped by key.
+    by_key: Vec<(u32, u32)>,
+}
+
+/// The four bytes at `text[at..]`, little-endian, with ASCII letters lowercased.
+#[inline(always)]
+fn lowered_prefix(text: &[u8], at: usize) -> u32 {
+    let word = u32::from_le_bytes([text[at], text[at + 1], text[at + 2], text[at + 3]]);
+    // Each byte in 'A'..='Z' gets 0x20 added, all four at once.
+    let low_bits = word & 0x7f7f_7f7f;
+    let at_least_a = low_bits.wrapping_add(0x3f3f_3f3f); // 0x80 - b'A', per byte
+    let past_z = low_bits.wrapping_add(0x2525_2525); // 0x80 - (b'Z' + 1), per byte
+    let upper = at_least_a & !past_z & !word & 0x8080_8080;
+    word | (upper >> 2)
+}
+
+#[inline(always)]
+fn key_hash(key: u32) -> u32 {
+    key.wrapping_mul(0x9e37_79b1)
 }
 
 impl Anchors {
-    /// `None` when there are no anchors, or the automaton cannot be built.
+    /// `None` when there are no anchors.
     fn build(anchors: Vec<(Vec<u8>, usize)>) -> Option<Self> {
-        let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut patterns: Vec<Vec<u8>> = Vec::new();
-        let mut signatures: Vec<Vec<usize>> = Vec::new();
+        let mut seen: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut bytes = Vec::new();
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(anchors.len());
         for (anchor, signature) in anchors {
-            // The automaton refuses duplicates; several signatures may share one anchor.
-            let group = *seen.entry(anchor.clone()).or_insert_with(|| {
-                patterns.push(anchor);
-                signatures.push(Vec::new());
-                patterns.len() - 1
+            if anchor.len() < MIN_ANCHOR {
+                continue;
+            }
+            // Several signatures may share one anchor; it is searched for once.
+            let group = *seen.entry(anchor).or_insert_with_key(|anchor| {
+                spans.push((bytes.len() as u32, anchor.len() as u32));
+                bytes.extend_from_slice(anchor);
+                spans.len() as u32 - 1
             });
-            signatures[group].push(signature);
+            pairs.push((group, signature as u32));
         }
-        if patterns.is_empty() {
+        drop(seen);
+        if spans.is_empty() {
             return None;
         }
-        let automaton = DoubleArrayAhoCorasickBuilder::new()
-            .match_kind(MatchKind::Standard)
-            .build(&patterns)
-            .ok()?;
+        pairs.sort_unstable();
+        let mut member_starts = vec![0u32; spans.len() + 1];
+        for &(group, _) in &pairs {
+            member_starts[group as usize + 1] += 1;
+        }
+        for index in 1..member_starts.len() {
+            member_starts[index] += member_starts[index - 1];
+        }
+        let members = pairs.into_iter().map(|(_, signature)| signature).collect();
+
+        // Each anchor is filed under its least predictable four bytes, not its first four:
+        // thousands of anchors begin alike (the start of a UTF-16 word), and every position
+        // showing that beginning would have compared all of them.
+        let mut keyed: Vec<(u32, u32, u32)> = spans
+            .iter()
+            .enumerate()
+            .map(|(group, &(start, length))| {
+                let anchor = &bytes[start as usize..(start + length) as usize];
+                let offset = (0..=anchor.len() - MIN_ANCHOR)
+                    .max_by(|&left, &right| {
+                        window_score(&anchor[left..left + MIN_ANCHOR])
+                            .total_cmp(&window_score(&anchor[right..right + MIN_ANCHOR]))
+                            .then(right.cmp(&left))
+                    })
+                    .unwrap_or(0);
+                (lowered_prefix(anchor, offset), group as u32, offset as u32)
+            })
+            .collect();
+        keyed.sort_unstable();
+        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+        for (index, &(key, ..)) in keyed.iter().enumerate() {
+            match runs.last_mut() {
+                Some(run) if run.0 == key => run.2 += 1,
+                _ => runs.push((key, index as u32, 1)),
+            }
+        }
+        // About 1 bit in 16 set, so few positions get past the bitmap.
+        let bitmap_bits = (runs.len() * 16)
+            .next_power_of_two()
+            .clamp(1 << 16, 1 << 24);
+        let bitmap_shift = 32 - bitmap_bits.trailing_zeros();
+        let mut bitmap = vec![0u64; bitmap_bits / 64];
+        let slots = (runs.len() * 2).next_power_of_two();
+        let mut table = vec![(0u32, 0u32, 0u32); slots];
+        let table_mask = slots - 1;
+        for &(key, first, count) in &runs {
+            let hash = key_hash(key);
+            let bit = (hash >> bitmap_shift) as usize;
+            bitmap[bit / 64] |= 1 << (bit % 64);
+            let mut slot = hash as usize & table_mask;
+            while table[slot].2 != 0 {
+                slot = (slot + 1) & table_mask;
+            }
+            table[slot] = (key, first, count);
+        }
+        let by_key = keyed
+            .into_iter()
+            .map(|(_, group, offset)| (group, offset))
+            .collect();
         Some(Self {
-            automaton,
-            signatures,
+            bytes,
+            spans,
+            member_starts,
+            members,
+            bitmap,
+            bitmap_shift,
+            table,
+            table_mask,
+            by_key,
         })
     }
 
-    /// Calls `found(group, start)` for every occurrence of every anchor in `text`, until it
-    /// returns `false`.
+    fn anchor(&self, group: usize) -> &[u8] {
+        let (start, length) = self.spans[group];
+        &self.bytes[start as usize..(start + length) as usize]
+    }
+
+    /// The signatures behind anchor `group`.
+    fn signatures_of(&self, group: usize) -> &[u32] {
+        &self.members[self.member_starts[group] as usize..self.member_starts[group + 1] as usize]
+    }
+
+    fn groups(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Calls `found(group, start)` for every occurrence of every anchor in `text`, ignoring ASCII
+    /// case, until it returns `false`.
     fn for_each_match<F: FnMut(usize, usize) -> bool>(&self, text: &[u8], mut found: F) {
-        for hit in self.automaton.find_overlapping_iter(text) {
-            if !found(hit.value() as usize, hit.start()) {
-                return;
+        if text.len() < MIN_ANCHOR {
+            return;
+        }
+        for at in 0..=text.len() - MIN_ANCHOR {
+            let key = lowered_prefix(text, at);
+            let hash = key_hash(key);
+            let bit = (hash >> self.bitmap_shift) as usize;
+            if self.bitmap[bit / 64] & (1 << (bit % 64)) == 0 {
+                continue;
+            }
+            let mut slot = hash as usize & self.table_mask;
+            let (first, count) = loop {
+                let (stored, first, count) = self.table[slot];
+                if count == 0 || stored == key {
+                    break (first, count);
+                }
+                slot = (slot + 1) & self.table_mask;
+            };
+            for &(group, offset) in &self.by_key[first as usize..(first + count) as usize] {
+                let anchor = self.anchor(group as usize);
+                let Some(start) = at.checked_sub(offset as usize) else {
+                    continue;
+                };
+                let end = start + anchor.len();
+                if end <= text.len()
+                    && text[start..end].eq_ignore_ascii_case(anchor)
+                    && !found(group as usize, start)
+                {
+                    return;
+                }
             }
         }
     }
@@ -511,6 +656,52 @@ impl PatternSet {
         found
     }
 
+    /// The anchors that turn up most often in `texts`, as `(anchor in hex, occurrences, signatures
+    /// sharing it, one of their names)`, most frequent first. Shows which signatures make a scan
+    /// slow: every occurrence costs a check of each signature behind the anchor.
+    pub fn hottest_anchors<T: AsRef<[u8]>>(
+        &self,
+        texts: impl Iterator<Item = T>,
+        top: usize,
+    ) -> Vec<(String, u64, usize, String)> {
+        let Some(anchors) = self.anchors.as_ref() else {
+            return Vec::new();
+        };
+        let mut counts = vec![0u64; anchors.groups()];
+        for text in texts {
+            anchors.for_each_match(text.as_ref(), |group, _| {
+                counts[group] += 1;
+                true
+            });
+        }
+        let mut order: Vec<usize> = (0..counts.len()).filter(|&g| counts[g] > 0).collect();
+        order.sort_unstable_by_key(|&group| {
+            std::cmp::Reverse(counts[group] * anchors.signatures_of(group).len() as u64)
+        });
+        order
+            .into_iter()
+            .take(top)
+            .map(|group| {
+                let first = anchors.signatures_of(group)[0];
+                let signature = &self.signatures[first as usize];
+                let name = if signature.piece {
+                    self.logicals
+                        .iter()
+                        .find(|logical| logical.pieces.contains(&first))
+                        .map_or_else(|| "(piece)".to_owned(), |logical| logical.name.clone())
+                } else {
+                    signature.name.clone()
+                };
+                (
+                    hex::encode(signature.anchor()),
+                    counts[group],
+                    anchors.signatures_of(group).len(),
+                    name,
+                )
+            })
+            .collect()
+    }
+
     /// `(anchor occurrences, whole-signature checks)` over all scans so far.
     pub fn work(&self) -> (u64, u64) {
         (
@@ -532,15 +723,15 @@ impl PatternSet {
         let mut layout: Option<PeLayout> = None;
         // Which kinds of file this is, decided once rather than at every hit.
         let applies = Target::ALL.map(|target| target.applies_to(text));
-        let lowered = text.to_ascii_lowercase();
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.prepare(self.signatures.len(), self.logicals.len());
             let scratch = &mut *scratch;
             // Set when a body signature matches, or the scan gives up.
             let mut verdict: Option<Option<&str>> = None;
-            anchors.for_each_match(&lowered, |group, start| {
-                for &index in &anchors.signatures[group] {
+            anchors.for_each_match(text, |group, start| {
+                for &index in anchors.signatures_of(group) {
+                    let index = index as usize;
                     *hits += 1;
                     let signature = &self.signatures[index];
                     if !applies[signature.target.index()] || (signature.piece && truncated) {
@@ -740,50 +931,49 @@ fn build_signature(
 }
 
 /// The longest window of a signature's fixed bytes searched for as its anchor.
-const MAX_ANCHOR: usize = 12;
+const MAX_ANCHOR: usize = 16;
 /// A window with fewer different bytes than this (padding, a run of no-ops) is not worth
 /// searching for, whatever its length.
 const MIN_DISTINCT_BYTES: usize = 3;
 
-/// How rare a byte is in executables: those that fill padding and make up common instructions
-/// count for little.
-fn byte_weight(byte: u8) -> f32 {
-    match byte {
-        0x00
-        | 0xff
-        | 0x90
-        | 0xcc
-        | 0x20
-        | 0x0a
-        | 0x0d
-        | 0x01..=0x04
-        | 0x08
-        | 0x10
-        | 0x24
-        | 0x40..=0x5f
-        | 0x83
-        | 0x89
-        | 0x8b
-        | 0xe8
-        | 0x0f
-        | 0xc2
-        | 0xc3 => 0.5,
-        _ => 1.5,
+/// How surprising each byte is after each other byte in the programs, libraries and text files of
+/// a Windows install: -log2 of its probability, times 16, row-major by the previous byte. Built by
+/// tools/New-AnchorBigrams.ps1.
+static BIGRAM_SURPRISAL: &[u8; 65536] = include_bytes!("../../assets/anchor-bigrams.bin");
+
+/// Bits of surprise in a run of bytes, pair by pair.
+fn chain_bits(bytes: impl Iterator<Item = u8>) -> f32 {
+    let mut previous: Option<u8> = None;
+    let mut bits = 0.0;
+    for byte in bytes {
+        if let Some(previous) = previous {
+            bits += f32::from(BIGRAM_SURPRISAL[(usize::from(previous) << 8) | usize::from(byte)]);
+        }
+        previous = Some(byte);
     }
+    bits / 16.0
 }
 
-/// How unlikely `window` is to turn up by chance: its bytes' rarity, and how many differ.
+/// How unlikely `window` is to turn up in an ordinary file, in bits, measured rather than
+/// guessed: an anchor that is common costs a full signature check every time it is found.
+///
+/// Text stored as UTF-16 is scored by its letters alone. Byte pairs only ever see a letter next
+/// to a zero there, so "Windows" would look as rare as gibberish, and it is in the version
+/// information of every program: one such anchor once stood in front of 1,209 signatures.
 fn window_score(window: &[u8]) -> f32 {
-    let mut seen = [false; 256];
-    let mut score = 0.0;
-    for &byte in window {
-        score += byte_weight(byte);
-        if !seen[byte as usize] {
-            seen[byte as usize] = true;
-            score += 0.5;
+    if window.len() >= 4 {
+        for zeros_at in 0..2 {
+            if window
+                .iter()
+                .skip(zeros_at)
+                .step_by(2)
+                .all(|byte| *byte == 0)
+            {
+                return chain_bits(window.iter().skip(1 - zeros_at).step_by(2).copied());
+            }
         }
     }
-    score
+    chain_bits(window.iter().copied())
 }
 
 /// Where to search for a signature: the rarest window of up to [`MAX_ANCHOR`] fixed bytes inside
@@ -1752,6 +1942,112 @@ mod tests {
         ]);
         assert_eq!(stats.loaded, 0);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn every_planted_signature_is_found_wherever_it_sits() {
+        // A small fixed-seed generator, so the test is the same on every run.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut lines = Vec::new();
+        let mut plants = Vec::new();
+        for number in 0..400 {
+            // Binary bytes, UTF-16 text, or plain text, with wildcards and gaps between runs.
+            let mut hex = String::new();
+            let mut planted = Vec::new();
+            for run in 0..1 + next(3) {
+                if run > 0 {
+                    let gap = next(5);
+                    hex.push_str(&format!("{{{gap}}}"));
+                    planted.extend((0..gap).map(|_| next(256) as u8));
+                }
+                for _ in 0..8 + next(12) {
+                    let byte = match number % 3 {
+                        0 => next(256) as u8,
+                        1 => b'a' + next(26) as u8,
+                        _ => b'A' + next(26) as u8,
+                    };
+                    let wildcard = number % 3 == 0 && next(10) == 0;
+                    if wildcard {
+                        hex.push_str("??");
+                        planted.push(next(256) as u8);
+                    } else {
+                        hex.push_str(&format!("{byte:02x}"));
+                        planted.push(byte);
+                    }
+                    if number % 3 == 2 {
+                        hex.push_str("00");
+                        planted.push(0);
+                    }
+                }
+            }
+            lines.push(format!("Win.Test.Random{number}:0:*:{hex}"));
+            plants.push(planted);
+        }
+        // A few random signatures are too weak to be kept; plant only those that are.
+        let kept: Vec<usize> = (0..lines.len())
+            .filter(|&index| set_of(&[lines[index].as_str()]).1.loaded == 1)
+            .collect();
+        assert!(kept.len() > 380, "{} of {} kept", kept.len(), lines.len());
+        let refs: Vec<&str> = kept.iter().map(|&index| lines[index].as_str()).collect();
+        let (all, _) = set_of(&refs);
+        for planted in kept.iter().map(|&index| &plants[index]) {
+            let mut text: Vec<u8> = (0..next(300)).map(|_| next(256) as u8).collect();
+            text.extend_from_slice(planted);
+            text.extend((0..next(300)).map(|_| next(256) as u8));
+            assert!(
+                scan(&all, &text).is_some(),
+                "missed a signature planted in {text:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_word_at_a_time_lowercasing_matches_byte_by_byte_lowercasing() {
+        for byte in 0..=255u8 {
+            let text = [byte, b'Q', 0xc1, b'z'];
+            let expected = u32::from_le_bytes([byte.to_ascii_lowercase(), b'q', 0xc1, b'z']);
+            assert_eq!(lowered_prefix(&text, 0), expected, "byte {byte:#04x}");
+        }
+    }
+
+    #[test]
+    fn anchors_are_found_at_every_position_and_in_any_case() {
+        let (set, _) = set_of(&["Win.Test.Edge:0:*:4142434445464748"]);
+        // At the very start, the very end, and in mixed case.
+        assert_eq!(scan(&set, b"ABCDEFGH"), Some("Win.Test.Edge"));
+        assert_eq!(scan(&set, b"xxxxABCDEFGH"), Some("Win.Test.Edge"));
+        assert_eq!(scan(&set, b"ABCDEFG"), None);
+    }
+
+    #[test]
+    fn common_text_loses_to_rarer_bytes_as_an_anchor() {
+        // "Windows" in UTF-16, as in every program's version information, then code bytes.
+        let line = "Win.Test.Wide:0:*:570069006e0064006f0077007300c745fc4a8b5d0c";
+        let (mixed, _) = set(&[line]);
+        let anchor = mixed.signatures[0].anchor();
+        assert!(
+            anchor
+                .windows(4)
+                .any(|window| window == [0xc7, 0x45, 0xfc, 0x4a]),
+            "{anchor:02x?}"
+        );
+
+        // All text: the uncommon word wins over the common one.
+        let wide =
+            |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x}00")).collect() };
+        let line = format!("Win.Test.Words:0:*:{}{}", wide("Windows"), wide("Qzvykt"));
+        let (words, _) = set(&[line.as_str()]);
+        let anchor = words.signatures[0].anchor();
+        assert!(
+            anchor.windows(4).any(|window| window == [b'z', 0, b'v', 0]),
+            "{anchor:02x?}"
+        );
     }
 
     #[test]
