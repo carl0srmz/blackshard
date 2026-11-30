@@ -243,6 +243,8 @@ mod windows_service_host {
 
     const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
     const HEALTH_WRITE_INTERVAL: Duration = Duration::from_secs(2);
+    /// How long a driver health answer stands in for queries that fail while still connected.
+    const DRIVER_HEALTH_GRACE: Duration = Duration::from_secs(10);
     const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
     const STOP_WAIT_HINT: Duration = Duration::from_secs(30);
     const MANUAL_UPDATE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
@@ -630,6 +632,8 @@ mod windows_service_host {
         let mut self_test_passed = false;
         let mut last_self_test_attempt = None::<Instant>;
         let mut last_version_refresh = None::<Instant>;
+        // The last answer the driver gave to a health query, and when.
+        let mut last_driver_health = None::<(Instant, crate::realtime::DriverHealthCounters)>;
         while !stop_requested.load(Ordering::Acquire) {
             let mut changed = false;
             match event_receiver.recv_timeout(Duration::from_millis(500)) {
@@ -679,8 +683,15 @@ mod windows_service_host {
                     Err(error) => {
                         let message = format!("ClamAV definition download failed: {error}");
                         append_error(&history, &message);
-                        snapshot.last_error = Some(message);
-                        changed = true;
+                        // With definitions loaded, a failed download (no network, a mirror down)
+                        // leaves protection whole; it is in the activity list, not the headline
+                        // the status page shows whenever protection is not ready.
+                        if active_freshclam.is_none() {
+                            snapshot.last_error = Some(message);
+                            changed = true;
+                        } else {
+                            log::warn!("{message}; keeping the loaded definitions");
+                        }
                         continue;
                     }
                 };
@@ -853,7 +864,24 @@ mod windows_service_host {
                 .map(|active| active.external_rules_tripped())
                 .unwrap_or(true);
 
-            let driver_health = protection.driver_health().ok();
+            // One health query that fails while the connection stands is not a lost driver: under a
+            // scan's load a query can time out, and readiness dropped on it at once, flashing the
+            // status page to an error for a few seconds. A lost connection is reported apart.
+            let driver_health = match protection.driver_health() {
+                Ok(health) => {
+                    last_driver_health = Some((Instant::now(), health));
+                    Some(health)
+                }
+                Err(error) => {
+                    log::debug!("Driver health query failed: {error}");
+                    last_driver_health
+                        .filter(|(answered, _)| {
+                            answered.elapsed() < DRIVER_HEALTH_GRACE
+                                && snapshot.connection == ServiceConnection::Connected
+                        })
+                        .map(|(_, health)| health)
+                }
+            };
             if last_version_refresh
                 .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(30))
             {

@@ -155,6 +155,11 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- The status page no longer flashes "ClamAV definition download failed" for a few seconds. With
+  definitions loaded, a failed download (no network, a mirror down) is recorded in the activity
+  list but is no longer the error the page shows. One driver health query that times out under
+  load, while the driver stays connected, no longer drops protection out of "ready" either: the
+  last answer stands for up to 10 s.
 - Real-time checks no longer time out while a scan runs. The hunt after a pause kept every CPU
   busy, so real-time scans missed the driver's deadline and files opened unjudged: 81 times in one
   three-minute hunt on a two-CPU VM. On-demand scan workers now run below normal priority, and
