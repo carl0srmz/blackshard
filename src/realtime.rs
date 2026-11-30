@@ -483,10 +483,11 @@ impl Drop for RealtimeProtection {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct WorkItem {
     pub port: HANDLE,
     pub message: BlackshardMessage,
+    /// Holds on-demand scans back until this request is answered and dropped.
+    pub _in_flight: crate::scan_priority::RealtimeRequest,
 }
 
 #[allow(clippy::too_many_arguments)]

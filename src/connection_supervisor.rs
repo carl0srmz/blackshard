@@ -306,6 +306,7 @@ pub fn connection_loop(
             let item = Box::new(WorkItem {
                 port: port_handle,
                 message,
+                _in_flight: crate::scan_priority::RealtimeRequest::begin(),
             });
             match queue_for_worker(&sender, item, &stop) {
                 Ok(()) => {}
@@ -393,11 +394,16 @@ mod tests {
         // A notification is plain data; zeros are a valid, empty one.
         let mut message: BlackshardMessage = unsafe { std::mem::zeroed() };
         message.notification.operation = operation;
-        Box::new(WorkItem { port: 0, message })
+        Box::new(WorkItem {
+            port: 0,
+            message,
+            _in_flight: crate::scan_priority::RealtimeRequest::begin(),
+        })
     }
 
     #[test]
     fn a_full_queue_is_waited_out_rather_than_skipped() {
+        let _turn = crate::scan_priority::test_turn();
         let (sender, receiver) = mpsc::sync_channel::<Box<WorkItem>>(1);
         let stop = AtomicBool::new(false);
         queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();
@@ -419,6 +425,7 @@ mod tests {
 
     #[test]
     fn a_queue_that_stays_full_gives_the_request_back_after_its_budget() {
+        let _turn = crate::scan_priority::test_turn();
         let (sender, _receiver) = mpsc::sync_channel::<Box<WorkItem>>(1);
         let stop = AtomicBool::new(false);
         queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();

@@ -155,6 +155,10 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Real-time checks no longer time out while a scan runs. The hunt after a pause kept every CPU
+  busy, so real-time scans missed the driver's deadline and files opened unjudged: 81 times in one
+  three-minute hunt on a two-CPU VM. On-demand scan workers now run below normal priority, and
+  before each file they hold back, for up to 100 ms, while a real-time request is unanswered.
 - Threat names from hash signatures that carry ClamAV's minimum engine level no longer end in it:
   `Win.Trojan.Sality-93158`, not `Win.Trojan.Sality-93158:73`.
 - Loading a single hash database file sorted nothing, so its lookups could miss.

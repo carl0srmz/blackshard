@@ -34,6 +34,7 @@ pub mod rollback;
 pub mod rootkit_scan;
 pub mod rules;
 pub mod scan_manager;
+pub mod scan_priority;
 pub mod self_test;
 pub mod service;
 pub mod service_log;

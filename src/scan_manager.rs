@@ -447,6 +447,8 @@ fn scan_worker(
     progress: Arc<Mutex<ScanProgress>>,
     cancelled: Arc<AtomicBool>,
 ) {
+    // Real-time checks have a deadline and a scan does not: see crate::scan_priority.
+    crate::scan_priority::lower_current_thread_priority();
     loop {
         if cancelled.load(Ordering::Acquire) {
             return;
@@ -467,6 +469,7 @@ fn scan_worker(
             current.phase = ScanPhase::Scanning;
             current.current_path = Some(path.clone());
         }
+        crate::scan_priority::yield_to_realtime();
         let report = engine.scan_path(&path);
         let mut quarantine_record = None;
         let mut action_error = None;
