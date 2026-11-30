@@ -6,7 +6,9 @@ use crate::realtime::{
     hresult_text, interruptible_wait, missing_driver_features, notification_path,
     query_driver_health, realtime_worker, reply, valid_notification, BlackshardMessage,
     DriverVerdict, FilterConnectCommunicationPort, FilterGetMessage, ProtectionConnection,
-    RealtimeCounters, RealtimeEvent, SharedDetectionEngine, WorkItem, OPERATION_IMAGE_LOAD,
+    RealtimeCounters, RealtimeEvent, SharedDetectionEngine, WorkItem, OPERATION_EXECUTE_SECTION,
+    OPERATION_IMAGE_LOAD, OPERATION_PROCESS_CREATE, OPERATION_PROTECTED_METADATA,
+    OPERATION_PROTECTED_WRITE,
 };
 use crate::verdict_cache::VerdictCache;
 use std::collections::HashMap;
@@ -23,6 +25,54 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 
 const HRESULT_IO_PENDING: i32 = (0x8007_0000u32 | ERROR_IO_PENDING) as i32;
 const RECEIVE_WAIT_MILLISECONDS: u32 = 250;
+
+/// How many real-time scan workers to run: one per CPU, at least two and at most eight.
+///
+/// This used to be the "scan workers" setting, which low-resource mode keeps small to throttle
+/// on-demand scans: one worker on a two-CPU machine. Real-time requests are a person or a program
+/// waiting, and an idle worker costs nothing, so they are not throttled with it.
+fn realtime_worker_count() -> usize {
+    thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .clamp(2, 8)
+}
+
+/// How long a request may wait for a free worker when every one is busy: half of what the driver
+/// waits for its verdict (blackshard_driver.c), leaving the other half for the scan.
+///
+/// A full queue used to let the request through unscanned at once, though the driver would have
+/// waited a second and a half for an open and longer for anything else: a burst of opens behind
+/// one large file was enough to let files past unjudged.
+fn queue_wait_budget(operation: u32) -> Duration {
+    Duration::from_millis(match operation {
+        OPERATION_EXECUTE_SECTION => 15_000,
+        OPERATION_PROCESS_CREATE => 5_000,
+        OPERATION_PROTECTED_WRITE | OPERATION_PROTECTED_METADATA => 2_500,
+        _ => 750,
+    })
+}
+
+/// Queues `item` for a worker, waiting up to its [`queue_wait_budget`] for room. Gives the item
+/// back if the queue stayed full, or if the workers are gone.
+fn queue_for_worker(
+    sender: &mpsc::SyncSender<Box<WorkItem>>,
+    mut item: Box<WorkItem>,
+    stop: &AtomicBool,
+) -> Result<(), mpsc::TrySendError<Box<WorkItem>>> {
+    let deadline = Instant::now() + queue_wait_budget(item.message.notification.operation);
+    loop {
+        match sender.try_send(item) {
+            Err(mpsc::TrySendError::Full(full))
+                if Instant::now() < deadline && !stop.load(Ordering::Acquire) =>
+            {
+                item = full;
+                thread::sleep(Duration::from_millis(1));
+            }
+            other => return other,
+        }
+    }
+}
 
 fn cancel_receive(port: HANDLE, overlapped: &OVERLAPPED) {
     unsafe {
@@ -173,13 +223,12 @@ pub fn connection_loop(
             Err(error) => log::warn!("Could not read the minifilter's health: {error}"),
         }
 
-        let worker_count = settings
-            .read()
-            .map(|value| value.worker_count.clamp(1, 8))
-            .unwrap_or(2);
+        let worker_count = realtime_worker_count();
 
         log::info!("Spawning {} realtime workers", worker_count);
-        let (sender, receiver) = mpsc::sync_channel::<WorkItem>(worker_count * 16);
+        // Requests are about 6 KB each (a path and a command line), so the queue holds boxes:
+        // handing one over moves a pointer, and the queue's slots cost 8 bytes each.
+        let (sender, receiver) = mpsc::sync_channel::<Box<WorkItem>>(worker_count * 32);
         let receiver = Arc::new(Mutex::new(receiver));
         let mut scan_workers = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
@@ -254,11 +303,11 @@ pub fn connection_loop(
                 );
                 continue;
             }
-            let item = WorkItem {
+            let item = Box::new(WorkItem {
                 port: port_handle,
                 message,
-            };
-            match sender.try_send(item) {
+            });
+            match queue_for_worker(&sender, item, &stop) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(item)) => {
                     let overload_verdict = if item.message.notification.must_enforce != 0 {
@@ -332,5 +381,54 @@ pub fn connection_loop(
         if !stop.load(Ordering::Acquire) {
             interruptible_wait(&stop, Duration::from_secs(2));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realtime::OPERATION_OPEN;
+
+    fn item(operation: u32) -> Box<WorkItem> {
+        // A notification is plain data; zeros are a valid, empty one.
+        let mut message: BlackshardMessage = unsafe { std::mem::zeroed() };
+        message.notification.operation = operation;
+        Box::new(WorkItem { port: 0, message })
+    }
+
+    #[test]
+    fn a_full_queue_is_waited_out_rather_than_skipped() {
+        let (sender, receiver) = mpsc::sync_channel::<Box<WorkItem>>(1);
+        let stop = AtomicBool::new(false);
+        queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();
+        // A worker frees a slot after 50 ms, well within an open's budget.
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let first = receiver.recv().unwrap();
+            let second = receiver.recv().unwrap();
+            (
+                first.message.notification.operation,
+                second.message.notification.operation,
+            )
+        });
+        let started = Instant::now();
+        queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert_eq!(worker.join().unwrap(), (OPERATION_OPEN, OPERATION_OPEN));
+    }
+
+    #[test]
+    fn a_queue_that_stays_full_gives_the_request_back_after_its_budget() {
+        let (sender, _receiver) = mpsc::sync_channel::<Box<WorkItem>>(1);
+        let stop = AtomicBool::new(false);
+        queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();
+        let started = Instant::now();
+        let refused = queue_for_worker(&sender, item(OPERATION_OPEN), &stop);
+        assert!(matches!(refused, Err(mpsc::TrySendError::Full(_))));
+        let waited = started.elapsed();
+        assert!(waited >= queue_wait_budget(OPERATION_OPEN), "{waited:?}");
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+        // Program starts get longer than opens; the driver waits longer for them too.
+        assert!(queue_wait_budget(OPERATION_PROCESS_CREATE) > queue_wait_budget(OPERATION_OPEN));
     }
 }

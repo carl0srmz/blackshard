@@ -155,6 +155,12 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Real-time protection let files through unscanned ("checks skipped") whenever its queue filled,
+  though the driver would have waited 1.5 s for an open and longer for anything else: a burst of
+  opens behind one large file was enough. A full queue is now waited out for up to half of what
+  the driver allows for that kind of request, and real-time workers follow the CPU count (two to
+  eight) instead of the "scan workers" setting, which low-resource mode keeps at one on a small
+  machine.
 - Adware signatures also spare files Microsoft signs directly, not only through Windows'
   catalogs: `PUA.Win.Packer.Lzexe` matched Defender's own engine, `mpengine.dll`, which then
   showed as a threat that could not be removed. The signer is read from the chain Windows

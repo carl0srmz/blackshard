@@ -32,11 +32,11 @@ const BLACKSHARD_PROTOCOL_VERSION: u16 = 9;
 const CONTROL_GET_HEALTH: u32 = 1;
 const CONTROL_SET_READY_GENERATION: u32 = 2;
 const CONTROL_SET_STOPPING: u32 = 3;
-const OPERATION_OPEN: u32 = 1;
-const OPERATION_EXECUTE_SECTION: u32 = 2;
-const OPERATION_PROTECTED_WRITE: u32 = 3;
-const OPERATION_PROTECTED_METADATA: u32 = 4;
-const OPERATION_PROCESS_CREATE: u32 = 5;
+pub(crate) const OPERATION_OPEN: u32 = 1;
+pub(crate) const OPERATION_EXECUTE_SECTION: u32 = 2;
+pub(crate) const OPERATION_PROTECTED_WRITE: u32 = 3;
+pub(crate) const OPERATION_PROTECTED_METADATA: u32 = 4;
+pub(crate) const OPERATION_PROCESS_CREATE: u32 = 5;
 pub(crate) const OPERATION_IMAGE_LOAD: u32 = 6;
 const MAX_FILE_PATH_LENGTH: usize = 1024;
 const MAX_COMMAND_LINE_LENGTH: usize = 2048;
@@ -491,7 +491,7 @@ pub(crate) struct WorkItem {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn realtime_worker(
-    receiver: Arc<Mutex<mpsc::Receiver<WorkItem>>>,
+    receiver: Arc<Mutex<mpsc::Receiver<Box<WorkItem>>>>,
     engine: SharedDetectionEngine,
     quarantine: Arc<QuarantineStore>,
     history: Arc<EventHistory>,
