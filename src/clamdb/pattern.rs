@@ -160,18 +160,18 @@ impl PeLayout {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Part {
-    /// Bytes to match; `None` is a wildcard byte.
-    Bytes(Vec<Option<u8>>),
+    /// Bytes to match; `None` is a wildcard byte. Exact-size: there are millions.
+    Bytes(Box<[Option<u8>]>),
     /// A run of `min` to `max` (or unbounded) arbitrary bytes.
     Gap { min: usize, max: Option<usize> },
 }
 
 #[derive(Debug, Clone)]
 struct Signature {
-    name: String,
+    name: Box<str>,
     target: Target,
     offset: Offset,
-    parts: Vec<Part>,
+    parts: Box<[Part]>,
     /// Which part holds the anchor, and where in that part it begins.
     anchor_part: usize,
     anchor_start: usize,
@@ -202,7 +202,7 @@ struct Logical {
 
 /// What identifies a piece, so a piece shared by many logical signatures is kept, found and
 /// counted once.
-type PieceKey = (Target, Offset, Vec<Part>, bool, bool);
+type PieceKey = (Target, Offset, Box<[Part]>, bool, bool);
 
 /// Which logical signatures use each piece, as one flat array: the users of piece `p` are
 /// `users[starts[p]..starts[p + 1]]`.
@@ -583,7 +583,7 @@ impl PatternSet {
         for (slot, variants) in built.into_iter().enumerate() {
             for mut signature in variants {
                 signature.piece = true;
-                signature.name = String::new();
+                signature.name = Box::default();
                 let key = (
                     signature.target,
                     signature.offset,
@@ -611,8 +611,13 @@ impl PatternSet {
         Ok(())
     }
 
-    /// Builds the automaton once everything is loaded. Idempotent.
+    /// Builds the anchor index once everything is loaded. Idempotent.
     pub fn build(&mut self) {
+        // The map that shares identical pieces holds a copy of every piece, and is only needed
+        // while signatures are read in; a set loaded again afterwards just shares less.
+        self.piece_index = HashMap::new();
+        self.signatures.shrink_to_fit();
+        self.logicals.shrink_to_fit();
         let anchors = self
             .signatures
             .iter()
@@ -690,7 +695,7 @@ impl PatternSet {
                         .find(|logical| logical.pieces.contains(&first))
                         .map_or_else(|| "(piece)".to_owned(), |logical| logical.name.clone())
                 } else {
-                    signature.name.clone()
+                    signature.name.to_string()
                 };
                 (
                     hex::encode(signature.anchor()),
@@ -748,7 +753,7 @@ impl PatternSet {
                     *verified += 1;
                     if verify(signature, &context, start, &mut steps) {
                         if !signature.piece {
-                            verdict = Some(Some(signature.name.as_str()));
+                            verdict = Some(Some(&*signature.name));
                             return false;
                         }
                         let counter = &mut scratch.counts[index];
@@ -917,10 +922,10 @@ fn build_signature(
         return Parsed::TooWeak;
     };
     Parsed::Kept(Signature {
-        name: name.to_owned(),
+        name: name.into(),
         target,
         offset,
-        parts,
+        parts: parts.into_boxed_slice(),
         anchor_part,
         anchor_start,
         anchor_len,
@@ -1166,10 +1171,10 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Signature>,
             return Err(Parsed::TooWeak);
         };
         signatures.push(Signature {
-            name: name.to_owned(),
+            name: name.into(),
             target,
             offset,
-            parts,
+            parts: parts.into_boxed_slice(),
             anchor_part,
             anchor_start,
             anchor_len,
@@ -1256,7 +1261,7 @@ fn parse_hex(text: &str) -> Option<Vec<Part>> {
     let mut index = 0;
     let flush = |run: &mut Vec<Option<u8>>, parts: &mut Vec<Part>| {
         if !run.is_empty() {
-            parts.push(Part::Bytes(std::mem::take(run)));
+            parts.push(Part::Bytes(std::mem::take(run).into_boxed_slice()));
         }
     };
     while index < bytes.len() {

@@ -233,6 +233,10 @@ changes are listed here, newest first.
   "Windows" in UTF-16: one such run stood in front of 1,209 signatures. A cache-sized filter
   replaces the 900 MB Aho-Corasick automaton, and lowercases the file as it reads instead of
   copying it. `--evaluate-corpus` lists the runs that cost the most.
+- The loaded ClamAV database takes 62% less memory at its peak than before these changes (2.25 GB
+  to 852 MB) and 42% less once loaded (1.33 GB to 777 MB). Hash signatures store their names end
+  to end instead of one allocation each, body signatures are stored at their exact size, and the
+  table that shares identical logical-signature pieces is dropped once loading is done.
 - "you're protected" is yellow, and a pause is plain white.
 - Every running scan reads "hunting", on the status page and the scan page, while the shard and
   the word light up in a sweep. The buttons still say "scan".

@@ -30,18 +30,28 @@ use std::path::Path;
 /// Longest line accepted from a database file, guarding against a corrupt or hostile feed.
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
-/// A single hash signature. `size` of `None` corresponds to the `*` wildcard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HashEntry<const N: usize> {
-    pub hash: [u8; N],
-    pub size: Option<u64>,
-    pub name: String,
+/// The size an entry with the `*` wildcard records: it matches a subject of any size.
+const ANY_SIZE: u64 = u64::MAX;
+
+/// One hash signature, kept small: there are millions. Its name lives in the table's `names`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HashEntry<const N: usize> {
+    hash: [u8; N],
+    /// [`ANY_SIZE`] for the `*` wildcard.
+    size: u64,
+    name_start: u32,
+    name_len: u16,
 }
 
 /// A sorted, binary searchable table of fixed width digests.
+///
+/// Each entry used to carry its own `String` and an `Option<u64>`: about 104 bytes, with an
+/// allocation, for each of the 3.2 million hashes in the ClamAV database. Names are now stored
+/// end to end in one string, and entries are 32 or 48 bytes.
 #[derive(Debug, Clone)]
 pub struct HashTable<const N: usize> {
     entries: Vec<HashEntry<N>>,
+    names: String,
 }
 
 impl<const N: usize> Default for HashTable<N> {
@@ -54,6 +64,7 @@ impl<const N: usize> HashTable<N> {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            names: String::new(),
         }
     }
 
@@ -66,11 +77,25 @@ impl<const N: usize> HashTable<N> {
     }
 
     fn push(&mut self, hash: [u8; N], size: Option<u64>, name: String) {
-        self.entries.push(HashEntry { hash, size, name });
+        // A name longer than 64 KiB is cut at a character boundary; ClamAV's are under 100 bytes.
+        let mut length = name.len().min(u16::MAX as usize);
+        while !name.is_char_boundary(length) {
+            length -= 1;
+        }
+        let name_start = self.names.len() as u32;
+        self.names.push_str(&name[..length]);
+        self.entries.push(HashEntry {
+            hash,
+            size: size.unwrap_or(ANY_SIZE),
+            name_start,
+            name_len: length as u16,
+        });
     }
 
     fn sort(&mut self) {
         self.entries.sort_by_key(|entry| entry.hash);
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
     }
 
     /// Returns the threat name recorded for `hash`, provided the declared size also matches.
@@ -89,8 +114,11 @@ impl<const N: usize> HashTable<N> {
         self.entries[low..]
             .iter()
             .take_while(|entry| entry.hash == *hash)
-            .find(|entry| size_matches(entry.size, size))
-            .map(|entry| entry.name.as_str())
+            .find(|entry| size_matches((entry.size != ANY_SIZE).then_some(entry.size), size))
+            .map(|entry| {
+                let start = entry.name_start as usize;
+                &self.names[start..start + usize::from(entry.name_len)]
+            })
     }
 }
 
