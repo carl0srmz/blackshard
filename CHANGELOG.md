@@ -171,10 +171,16 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- YARA rule scans no longer time out at random. YARA-X counts its timeout in ticks of a clock
+  that ticks once a second, so the quarter-second timeout ran out at the next tick, anywhere from
+  at once to a second later: scans of a few milliseconds failed (2 of 7,738 clean files in one
+  run), losing what the rules would have found and leaving a verdict that is never cached. The
+  timeout is now two ticks, so every scan gets at least a full second; the rules take 60 ms over
+  the largest file they read.
 - A file a real-time scan could not analyse completely is analysed again in the background, so
   one built to be slow is still convicted. A scan with the driver waiting keeps its budgets tight
-  (a quarter second for the YARA rules, three quarters for an archive, about a second of byte
-  patterns), and a file that ran out of one was let through with an incomplete verdict, never
+  (one to two seconds for the YARA rules, three quarters of one for an archive, about a second
+  of byte patterns), and a file that ran out of one was let through with an incomplete verdict, never
   cached: every later open scanned it again for the same incomplete answer. Such a file is now
   queued, once per version, for a thread below normal priority that analyses it with every budget
   sixteen times as large, caches that verdict, and quarantines and reports a detection as a

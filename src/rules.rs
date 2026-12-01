@@ -168,6 +168,17 @@ pub struct RuleEngine {
     policies: Arc<HashMap<String, RulePolicy>>,
 }
 
+/// How long the rules may take over one file.
+///
+/// YARA-X counts time in whole seconds: a background thread ticks once a second, and a scan's
+/// deadline is the current tick plus its timeout rounded up to whole seconds. A timeout of 250 ms
+/// was therefore one tick, and ran out at the next tick, wherever that fell: anywhere from at once
+/// to a second later. Scans of a few milliseconds timed out at random (2 of 7,738 clean files in
+/// one run, 16 ms and 47 ms in), losing what the rules would have found and leaving a verdict that
+/// is never cached. Two ticks give every scan at least a full second, far more than the rules take
+/// over the largest file read (60 ms for 64 MB on two cores).
+const RULE_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl RuleEngine {
     pub fn builtin() -> Result<Self, String> {
         Self::compile(&[])
@@ -220,7 +231,7 @@ impl RuleEngine {
 
     fn scan_with(&self, scanner: &mut Scanner<'_>, bytes: &[u8]) -> Result<Vec<RuleMatch>, String> {
         scanner
-            .set_timeout(Duration::from_millis(250) * crate::scan_budget::factor())
+            .set_timeout(RULE_SCAN_TIMEOUT * crate::scan_budget::factor())
             .max_matches_per_pattern(32)
             .fast_scan(true);
         let results = scanner
@@ -551,5 +562,22 @@ mod tests {
         let mut large = macro_text.as_bytes().to_vec();
         large.resize(2 << 20, b' ');
         assert!(!matched(&large));
+    }
+
+    #[test]
+    fn a_scan_is_not_cut_short_by_the_next_tick_of_the_timeout_clock() {
+        // YARA-X times scans out at the ticks of a clock that ticks once a second. Scanning back
+        // to back for over two seconds, some scan is running at each tick; with a timeout of one
+        // tick, that scan failed however quickly it would have finished.
+        let engine = RuleEngine::builtin().unwrap();
+        let text =
+            b"Set objShell = CreateObject(\"WScript.Shell\") ' harmless test text\n".repeat(4096);
+        let started = std::time::Instant::now();
+        let mut scans = 0;
+        while started.elapsed() < Duration::from_millis(2_500) {
+            engine.scan(&text).expect("no scan times out");
+            scans += 1;
+        }
+        assert!(scans > 1);
     }
 }
