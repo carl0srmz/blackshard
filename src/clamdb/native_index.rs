@@ -904,6 +904,33 @@ fn section_digests_where(bytes: &[u8], wanted: impl Fn(u64) -> bool) -> Vec<Sect
 mod tests {
     use super::*;
 
+    /// Prints why the signatures of a real database were skipped, most common first, to show
+    /// what to model next: `BLACKSHARD_CLAMAV_DB=<unpacked databases> cargo test --release
+    /// skip_reasons_of_a_real_database -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a real ClamAV database"]
+    fn skip_reasons_of_a_real_database() {
+        let Some(root) = std::env::var_os("BLACKSHARD_CLAMAV_DB") else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let mut index = NativeIndex::new();
+        let stats = index
+            .load_from_directory(&root, LoadOptions::default())
+            .expect("the database loads");
+        println!(
+            "loaded {} body and logical signatures, skipped {}, in {:.2?}",
+            stats.patterns,
+            stats.patterns_skipped,
+            started.elapsed()
+        );
+        let mut reasons: Vec<_> = stats.pattern_skip_reasons.iter().collect();
+        reasons.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
+        for (reason, count) in reasons {
+            println!("  skipped {count:>7}  {reason}");
+        }
+    }
+
     #[test]
     fn every_threat_name_reads_back_exactly_as_it_was_written() {
         let names = [

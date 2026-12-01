@@ -80,6 +80,14 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- ClamAV signatures with alternatives (`(aa|bbcc|d?)`, negated `!(aa|bb)`), nibble wildcards
+  (`a?`, `?a`), byte-count ranges (`aa[n-m]`, `[n-m]aa`) and short exact gaps at either end, and
+  those for Mach-O files, now load: 2,018 more signatures (401,225 of the 414,000 in the live
+  databases, up from 399,207), matched as ClamAV documents them. A range's lone byte stays outside
+  the match, so offsets are measured from the bytes after it, and alternatives of unequal length
+  are all tried. What ClamAV itself would read differently or refuse (a negated alternative with a
+  modifier, a range beside a gap) stays skipped, and `--update-definitions` now names regular
+  expressions, byte comparisons and image hashes among the reasons.
 - `install.ps1` adds blackshard to the Start menu and the desktop, with the blackshard icon, like the
   setup installer does; `-Uninstall` removes both shortcuts. `deploy.ps1` now ships the icon in
   `dist\` (and so in the portable zip).

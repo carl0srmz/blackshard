@@ -4,12 +4,15 @@
 //! wildcards between them. Hash signatures identify one exact file; these identify a family,
 //! because the bytes that make a malware family what it is survive repacking and small edits.
 //!
-//! What is understood: target types any, PE, OLE2, ELF and PDF; offsets `*`, absolute, and
+//! What is understood: target types any, PE, OLE2, ELF, PDF and Mach-O; offsets `*`, absolute, and
 //! `EOF-n`, `EP+n`/`EP-n` and `Sx+n`/`SL+n` (relative to the entry point or a PE section), each
-//! optionally followed by `,shift`; bytes, `??` for any byte, `*` for any run of bytes, and `{n}`, `{n-m}`, `{-m}` and
-//! `{n-}` for a run of bounded length. In `.ldb` pieces that are plain byte runs, the modifiers
-//! `i`, `w`, `a` and `f` are understood too. Anything else (alternatives, nibble wildcards,
-//! normalized text targets) is counted and skipped, never guessed at.
+//! optionally followed by `,shift`; bytes, `??` for any byte, `a?` and `?a` for a byte by one
+//! nibble, `*` for any run of bytes, `{n}`, `{n-m}`, `{-m}` and `{n-}` for a run of bounded
+//! length, alternatives `(aa|bbcc|d?)` and negated ones `!(aa|bb)`, and a lone byte up to 32
+//! bytes beside a part of a signature, `aa[n-m]` and `[n-m]aa`. In `.ldb` pieces the modifiers
+//! `i`, `a` and `f` are understood too, and `w` on plain byte runs. Anything else (boundary
+//! classes, regular expressions, normalized text targets) is counted and skipped, never guessed
+//! at.
 //!
 //! Matching is two stage. Every signature contributes its least predictable run of fixed bytes,
 //! its anchor, to one cache-sized prefilter that finds candidates in a single pass; only a
@@ -40,10 +43,19 @@ enum Target {
     Ole2,
     Elf,
     Pdf,
+    /// A Mach-O program or library for one architecture, 32 or 64-bit, either byte order.
+    MachO,
 }
 
 impl Target {
-    const ALL: [Target; 5] = [Self::Any, Self::Pe, Self::Ole2, Self::Elf, Self::Pdf];
+    const ALL: [Target; 6] = [
+        Self::Any,
+        Self::Pe,
+        Self::Ole2,
+        Self::Elf,
+        Self::Pdf,
+        Self::MachO,
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -52,6 +64,7 @@ impl Target {
             Self::Ole2 => 2,
             Self::Elf => 3,
             Self::Pdf => 4,
+            Self::MachO => 5,
         }
     }
 
@@ -64,6 +77,12 @@ impl Target {
             Self::Pdf => text[..text.len().min(1024)]
                 .windows(4)
                 .any(|window| window == b"%PDF"),
+            Self::MachO => text.get(..4).is_some_and(|magic| {
+                matches!(
+                    magic,
+                    [0xfe, 0xed, 0xfa, 0xce | 0xcf] | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+                )
+            }),
         }
     }
 }
@@ -158,13 +177,51 @@ impl PeLayout {
     }
 }
 
+/// One byte of a pattern: a byte of text matches when `text & mask == value`. A mask of `0xff` is
+/// a fixed byte, `0` is `??`, and `0xf0` or `0x0f` a nibble (`a?`, `?a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Unit {
+    value: u8,
+    mask: u8,
+}
+
+impl Unit {
+    const ANY: Self = Self { value: 0, mask: 0 };
+
+    fn fixed(value: u8) -> Self {
+        Self { value, mask: 0xff }
+    }
+
+    /// The byte, if this is a fixed one.
+    fn byte(self) -> Option<u8> {
+        (self.mask == 0xff).then_some(self.value)
+    }
+}
+
 /// A part of a signature as it is parsed, before it is stored in a [`Pool`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum DraftPart {
-    /// Bytes to match; `None` is a wildcard byte.
-    Bytes(Box<[Option<u8>]>),
+    /// Bytes to match, some of them wildcards or nibbles.
+    Bytes(Box<[Unit]>),
     /// A run of `min` to `max` (or unbounded) arbitrary bytes.
     Gap { min: usize, max: Option<usize> },
+    /// `(aa|bbcc|d?)`: any one of several runs of bytes, which may differ in length. With
+    /// `negated`, `!(aa|bb)`: a run as long as each of them (they are all fixed and alike in
+    /// length) that is none of them.
+    Choice {
+        alternatives: Box<[Box<[Unit]>]>,
+        negated: bool,
+    },
+    /// `aa[n-m]` before the first bytes of a part of a signature, or `[n-m]aa` after its last:
+    /// the byte `byte` must stand `min` to `max` bytes before (or after) where the signature is
+    /// at that point, but is not itself part of the match, so it moves neither the match's
+    /// start, which an offset is checked against, nor its end.
+    Near {
+        byte: u8,
+        min: u8,
+        max: u8,
+        after: bool,
+    },
 }
 
 /// A signature as it is parsed. Each is stored as a [`Signature`] at once, and the draft dropped.
@@ -190,11 +247,25 @@ struct Draft {
 /// A stored part of a signature: its bytes are in the set's [`Pool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
-    /// `len` bytes at `start` in the pool. With `wild`, as many more follow them: a mask that is
-    /// 0 where any byte will do.
+    /// `len` bytes at `start` in the pool. With `wild`, as many more follow them: a mask, where
+    /// a byte of text matches if `text & mask` is the byte (0 where any byte will do).
     Bytes { start: u32, len: u16, wild: bool },
     /// A run of `min` to `max` arbitrary bytes; a `max` of `u32::MAX` is unbounded.
     Gap { min: u32, max: u32 },
+    /// `count` alternatives at `start` in the pool, each as its length, its bytes and its mask;
+    /// see [`DraftPart::Choice`].
+    Choice {
+        start: u32,
+        count: u16,
+        negated: bool,
+    },
+    /// See [`DraftPart::Near`].
+    Near {
+        byte: u8,
+        min: u8,
+        max: u8,
+        after: bool,
+    },
 }
 
 /// A body signature, or a piece of logical ones, as it is kept: 44 bytes, its parts, bytes and
@@ -260,6 +331,54 @@ impl Pool {
         &self.bytes[start as usize..start as usize + width]
     }
 
+    /// The alternatives of a [`Part::Choice`], each as its bytes and its mask.
+    fn alternatives(&self, start: u32, count: u16) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let mut at = start as usize;
+        (0..count).map(move |_| {
+            let len = usize::from(self.bytes[at]);
+            let values = &self.bytes[at + 1..at + 1 + len];
+            let mask = &self.bytes[at + 1 + len..at + 1 + 2 * len];
+            at += 1 + 2 * len;
+            (values, mask)
+        })
+    }
+
+    /// Everything a [`Part::Choice`] holds, for copying, comparing and hashing.
+    fn choice_raw(&self, start: u32, count: u16) -> &[u8] {
+        let width: usize = self
+            .alternatives(start, count)
+            .map(|(values, _)| 1 + 2 * values.len())
+            .sum();
+        &self.bytes[start as usize..start as usize + width]
+    }
+
+    /// Everything a part holds, its pooled bytes included, for comparing and hashing.
+    fn part_raw(&self, part: Part) -> (Part, &[u8]) {
+        match part {
+            Part::Bytes { start, len, wild } => (
+                Part::Bytes {
+                    start: 0,
+                    len,
+                    wild,
+                },
+                self.raw(start, len, wild),
+            ),
+            Part::Choice {
+                start,
+                count,
+                negated,
+            } => (
+                Part::Choice {
+                    start: 0,
+                    count,
+                    negated,
+                },
+                self.choice_raw(start, count),
+            ),
+            other => (other, &[]),
+        }
+    }
+
     fn store_name(&mut self, name: &str) -> (u32, u16) {
         // A name longer than 64 KiB is cut at a character boundary; ClamAV's are under 100 bytes.
         let mut length = name.len().min(usize::from(u16::MAX));
@@ -277,12 +396,10 @@ impl Pool {
             let stored = match part {
                 DraftPart::Bytes(bytes) => {
                     let start = pool_index(self.bytes.len());
-                    self.bytes
-                        .extend(bytes.iter().map(|byte| byte.unwrap_or(0)));
-                    let wild = bytes.iter().any(Option::is_none);
+                    self.bytes.extend(bytes.iter().map(|unit| unit.value));
+                    let wild = bytes.iter().any(|unit| unit.mask != 0xff);
                     if wild {
-                        self.bytes
-                            .extend(bytes.iter().map(|byte| u8::from(byte.is_some())));
+                        self.bytes.extend(bytes.iter().map(|unit| unit.mask));
                     }
                     Part::Bytes {
                         start,
@@ -290,6 +407,34 @@ impl Pool {
                         wild,
                     }
                 }
+                DraftPart::Choice {
+                    alternatives,
+                    negated,
+                } => {
+                    let start = pool_index(self.bytes.len());
+                    for alternative in alternatives.iter() {
+                        self.bytes
+                            .push(u8::try_from(alternative.len()).expect("alternatives are short"));
+                        self.bytes.extend(alternative.iter().map(|unit| unit.value));
+                        self.bytes.extend(alternative.iter().map(|unit| unit.mask));
+                    }
+                    Part::Choice {
+                        start,
+                        count: u16::try_from(alternatives.len()).expect("choices are short"),
+                        negated: *negated,
+                    }
+                }
+                DraftPart::Near {
+                    byte,
+                    min,
+                    max,
+                    after,
+                } => Part::Near {
+                    byte: *byte,
+                    min: *min,
+                    max: *max,
+                    after: *after,
+                },
                 // Gaps are only ever searched up to MAX_UNBOUNDED_GAP, so clamping changes nothing.
                 DraftPart::Gap { min, max } => Part::Gap {
                     min: u32::try_from(*min).unwrap_or(u32::MAX),
@@ -331,7 +476,20 @@ impl Pool {
                         wild,
                     }
                 }
-                gap => gap,
+                Part::Choice {
+                    start,
+                    count,
+                    negated,
+                } => {
+                    let moved = pool_index(self.bytes.len());
+                    self.bytes.extend_from_slice(from.choice_raw(start, count));
+                    Part::Choice {
+                        start: moved,
+                        count,
+                        negated,
+                    }
+                }
+                other => other,
             };
             self.parts.push(copied);
         }
@@ -355,7 +513,7 @@ impl Pool {
         let fixed = mask.map_or(to - from, |mask| {
             mask[from..to]
                 .iter()
-                .take_while(|fixed| **fixed != 0)
+                .take_while(|mask| **mask == 0xff)
                 .count()
         });
         &values[from..from + fixed]
@@ -407,13 +565,19 @@ fn piece_key(pool: &Pool, signature: &Signature) -> u64 {
     )
         .hash(&mut hasher);
     for part in pool.parts(signature.parts) {
-        match *part {
-            Part::Bytes { start, len, wild } => {
-                (0u8, len, wild).hash(&mut hasher);
-                pool.raw(start, len, wild).hash(&mut hasher);
-            }
+        let (shape, raw) = pool.part_raw(*part);
+        match shape {
+            Part::Bytes { len, wild, .. } => (0u8, len, wild).hash(&mut hasher),
             Part::Gap { min, max } => (1u8, min, max).hash(&mut hasher),
+            Part::Choice { count, negated, .. } => (2u8, count, negated).hash(&mut hasher),
+            Part::Near {
+                byte,
+                min,
+                max,
+                after,
+            } => (3u8, byte, min, max, after).hash(&mut hasher),
         }
+        raw.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -428,22 +592,7 @@ fn same_piece(left_pool: &Pool, left: &Signature, right_pool: &Pool, right: &Sig
             .parts(left.parts)
             .iter()
             .zip(right_pool.parts(right.parts))
-            .all(|pair| match *pair.0 {
-                Part::Bytes { start, len, wild } => match *pair.1 {
-                    Part::Bytes {
-                        start: other,
-                        len: other_len,
-                        wild: other_wild,
-                    } => {
-                        len == other_len
-                            && wild == other_wild
-                            && left_pool.raw(start, len, wild)
-                                == right_pool.raw(other, other_len, other_wild)
-                    }
-                    Part::Gap { .. } => false,
-                },
-                gap => gap == *pair.1,
-            })
+            .all(|(mine, theirs)| left_pool.part_raw(*mine) == right_pool.part_raw(*theirs))
 }
 
 /// A `.ldb` line that has been parsed but not yet added to a set, which shares its pieces.
@@ -1278,6 +1427,7 @@ fn parse_line(line: &str) -> Parsed {
         "1" => Target::Pe,
         "2" => Target::Ole2,
         "6" => Target::Elf,
+        "9" => Target::MachO,
         "10" => Target::Pdf,
         _ => return Parsed::Unsupported("ndb: target type (text, mail, graphics, ...)"),
     };
@@ -1300,18 +1450,11 @@ fn build_signature(
     hex: &str,
     min_fixed: usize,
 ) -> Parsed {
-    let Some(parts) = parse_hex(hex) else {
-        return Parsed::Unsupported(hex_reason(hex));
+    let parts = match parse_hex(hex) {
+        Ok(parts) => parts,
+        Err(reason) => return Parsed::Unsupported(reason),
     };
-
-    let fixed: usize = parts
-        .iter()
-        .map(|part| match part {
-            DraftPart::Bytes(bytes) => bytes.iter().flatten().count(),
-            DraftPart::Gap { .. } => 0,
-        })
-        .sum();
-    if fixed < min_fixed {
+    if fixed_in(&parts) < min_fixed {
         return Parsed::TooWeak;
     }
     let Some((anchor_part, anchor_start, anchor_len)) = best_anchor(&parts) else {
@@ -1393,12 +1536,12 @@ fn best_anchor(parts: &[DraftPart]) -> Option<(usize, usize, usize)> {
         };
         let mut start = 0;
         while start < bytes.len() {
-            if bytes[start].is_none() {
+            if bytes[start].byte().is_none() {
                 start += 1;
                 continue;
             }
             run.clear();
-            run.extend(bytes[start..].iter().map_while(|byte| *byte));
+            run.extend(bytes[start..].iter().map_while(|unit| unit.byte()));
             if run.len() >= MIN_ANCHOR {
                 let width = run.len().min(MAX_ANCHOR);
                 let mut distinct = 0;
@@ -1432,15 +1575,19 @@ fn best_anchor(parts: &[DraftPart]) -> Option<(usize, usize, usize)> {
     best.map(|(_, index, start, width)| (index, start, width))
 }
 
-/// The byte two hex digits spell, either case.
-fn hex_byte(high: u8, low: u8) -> Option<u8> {
-    let digit = |byte: u8| match byte {
+/// The value of one hex digit, either case.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
-    };
-    Some(digit(high)? << 4 | digit(low)?)
+    }
+}
+
+/// The byte two hex digits spell, either case.
+fn hex_byte(high: u8, low: u8) -> Option<u8> {
+    Some(hex_digit(high)? << 4 | hex_digit(low)?)
 }
 
 /// How many pieces a logical signature may have.
@@ -1448,10 +1595,15 @@ const MAX_LOGICAL_SUBSIGNATURES: usize = 64;
 
 /// Fixed bytes of a piece that may be wide: the zeros between characters say nothing.
 fn fixed_bytes_narrow(signature: &Draft) -> usize {
-    let bytes = fixed_bytes(signature);
+    let bytes = fixed_in(&signature.parts);
     match signature.parts.first() {
         Some(DraftPart::Bytes(run))
-            if run.len() >= 2 && run.iter().skip(1).step_by(2).all(|b| *b == Some(0)) =>
+            if run.len() >= 2
+                && run
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .all(|unit| unit.byte() == Some(0)) =>
         {
             bytes / 2
         }
@@ -1459,13 +1611,15 @@ fn fixed_bytes_narrow(signature: &Draft) -> usize {
     }
 }
 
-fn fixed_bytes(signature: &Draft) -> usize {
-    signature
-        .parts
+/// How many fully fixed bytes `parts` must find. Nibbles, alternatives and the byte of a
+/// `[n-m]` range narrow a match too, but are not counted: a signature is judged strong enough
+/// on what it pins down exactly.
+fn fixed_in(parts: &[DraftPart]) -> usize {
+    parts
         .iter()
         .map(|part| match part {
-            DraftPart::Bytes(bytes) => bytes.iter().flatten().count(),
-            DraftPart::Gap { .. } => 0,
+            DraftPart::Bytes(bytes) => bytes.iter().filter(|unit| unit.mask == 0xff).count(),
+            _ => 0,
         })
         .sum()
 }
@@ -1484,6 +1638,7 @@ fn parse_target_block(text: &str) -> Option<(Target, Option<(u64, u64)>)> {
                     "1" => Target::Pe,
                     "2" => Target::Ole2,
                     "6" => Target::Elf,
+                    "9" => Target::MachO,
                     "10" => Target::Pdf,
                     _ => return None,
                 });
@@ -1503,16 +1658,26 @@ fn parse_target_block(text: &str) -> Option<(Target, Option<(u64, u64)>)> {
 /// One piece of a logical signature: `hex`, `offset:hex`, either followed by `::modifiers`.
 /// Regular expressions and macros are not modelled. The modifiers `i` (either case), `w` (wide,
 /// each byte followed by a zero), `a` (ascii, the default; with `w`, both) and `f` (fullword) are,
-/// but only on a piece that is a plain run of bytes. A wide and ascii piece is two signatures.
+/// `w` only on a piece that is a plain run of bytes. A wide and ascii piece is two signatures.
 fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Parsed> {
     if text.is_empty() {
         return Err(Parsed::Unsupported("ldb: empty piece"));
+    }
+    if text.starts_with("fuzzy_img#") {
+        return Err(Parsed::Unsupported("ldb piece: image fuzzy hash"));
     }
     if text.starts_with('/') {
         return Err(Parsed::Unsupported("ldb piece: regular expression"));
     }
     if text.contains('$') {
         return Err(Parsed::Unsupported("ldb piece: macro"));
+    }
+    // A regular expression, with or without the pieces that trigger it before its `/`.
+    if text.contains('/') {
+        return Err(Parsed::Unsupported("ldb piece: regular expression"));
+    }
+    if text.contains('#') {
+        return Err(Parsed::Unsupported("ldb piece: byte comparison"));
     }
     let (body, modifiers) = match text.split_once("::") {
         Some((body, modifiers)) => (body, Some(modifiers)),
@@ -1570,6 +1735,27 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Par
     let Some(literal) = literal else {
         return match build_signature(name, target, offset, hex, MIN_ANCHOR) {
             Parsed::Kept(mut signature) => {
+                // ClamAV refuses a negated alternative in a piece with any modifier.
+                if signature
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, DraftPart::Choice { negated: true, .. }))
+                {
+                    return Err(Parsed::Unsupported(
+                        "ldb piece: negated alternatives with a modifier",
+                    ));
+                }
+                // Where the word must end is not settled with a byte beside the match.
+                if fullword
+                    && signature
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part, DraftPart::Near { .. }))
+                {
+                    return Err(Parsed::Unsupported(
+                        "ldb piece: fullword with a byte-count range",
+                    ));
+                }
                 signature.fold = fold;
                 signature.fullword = fullword;
                 Ok(vec![signature])
@@ -1590,7 +1776,9 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Par
     }
     let mut signatures = Vec::with_capacity(forms.len());
     for bytes in forms {
-        let parts = vec![DraftPart::Bytes(bytes.into_iter().map(Some).collect())];
+        let parts = vec![DraftPart::Bytes(
+            bytes.into_iter().map(Unit::fixed).collect(),
+        )];
         let Some((anchor_part, anchor_start, anchor_len)) = best_anchor(&parts) else {
             return Err(Parsed::TooWeak);
         };
@@ -1619,25 +1807,6 @@ fn parse_literal(hex: &str) -> Option<Vec<u8>> {
         .chunks(2)
         .map(|pair| hex_byte(pair[0], pair[1]))
         .collect()
-}
-
-/// Why `parse_hex` refused `text`, for the report of what to build next.
-fn hex_reason(text: &str) -> &'static str {
-    if text.contains('!') {
-        "hex: negated alternatives"
-    } else if text.contains('(') {
-        "hex: alternatives (a|b)"
-    } else if text.contains('[') {
-        "hex: byte-count ranges [n-m]"
-    } else if text.contains('?') && !text.replace("??", "").contains('?') {
-        "hex: other wildcard"
-    } else if text.contains('?') {
-        "hex: nibble wildcards (a?, ?a)"
-    } else if text.contains('{') || text.contains('*') {
-        "hex: gap form"
-    } else {
-        "hex: other"
-    }
 }
 
 fn parse_offset(text: &str) -> Option<Offset> {
@@ -1677,18 +1846,111 @@ fn parse_offset(text: &str) -> Option<Offset> {
     })
 }
 
-/// Hex digits, `??`, `*` and `{…}` into parts. `None` for anything this matcher does not model.
+/// Why a hex signature was refused, for the report of what to build next.
+const HEX_MALFORMED: &str = "hex: malformed";
+const HEX_RANGE_PLACEMENT: &str = "hex: byte-count range [n-m] not beside a lone byte";
+
+/// One unit of a pattern at `text[at..at + 2]`: two hex digits, `??`, or a nibble (`a?`, `?a`).
+fn parse_unit(text: &[u8], at: usize) -> Option<Unit> {
+    let (high, low) = (*text.get(at)?, *text.get(at + 1)?);
+    Some(match (high, low) {
+        (b'?', b'?') => Unit::ANY,
+        (b'?', low) => Unit {
+            value: hex_digit(low)?,
+            mask: 0x0f,
+        },
+        (high, b'?') => Unit {
+            value: hex_digit(high)? << 4,
+            mask: 0xf0,
+        },
+        (high, low) => Unit::fixed(hex_byte(high, low)?),
+    })
+}
+
+/// The inside of `(…)` or `!(…)`: alternatives of hex digits, `??` and nibbles.
+///
+/// ClamAV takes a single byte, or runs of fixed bytes all of one length, as a set to look up,
+/// and anything else as a generic alternative it backtracks through, which may not be negated.
+/// Both are one thing here: every alternative is tried in turn.
+fn parse_choice(inner: &str, negated: bool) -> Result<DraftPart, &'static str> {
+    if matches!(inner, "B" | "L" | "W") {
+        return Err("hex: boundary classes (B), (L), (W)");
+    }
+    if inner.contains('(') {
+        return Err("hex: nested alternatives");
+    }
+    if inner.contains(['{', '}', '*', '[', ']', '!', '~']) {
+        return Err("hex: gaps or negation inside alternatives");
+    }
+    let mut alternatives = Vec::new();
+    for member in inner.split('|') {
+        let member = member.as_bytes();
+        if member.is_empty() || !member.len().is_multiple_of(2) || member.len() > 2 * 255 {
+            return Err(HEX_MALFORMED);
+        }
+        let units = (0..member.len())
+            .step_by(2)
+            .map(|at| parse_unit(member, at))
+            .collect::<Option<Box<[Unit]>>>()
+            .ok_or(HEX_MALFORMED)?;
+        alternatives.push(units);
+    }
+    if negated {
+        let width = alternatives[0].len();
+        if alternatives
+            .iter()
+            .any(|units| units.len() != width || units.iter().any(|unit| unit.mask != 0xff))
+        {
+            return Err("hex: negated alternatives of unequal length or with wildcards");
+        }
+    }
+    Ok(DraftPart::Choice {
+        alternatives: alternatives.into_boxed_slice(),
+        negated,
+    })
+}
+
+/// Exact gaps shorter than this ClamAV reads as that many `??`; it splits a signature at longer
+/// ones, ranged ones and `*`.
+const SHORT_GAP: usize = 128;
+
+/// Whether ClamAV splits a signature at the gap `{inside}`.
+fn splits_at(inside: &str) -> bool {
+    inside.contains('-')
+        || inside
+            .parse::<usize>()
+            .is_ok_and(|exact| exact >= SHORT_GAP)
+}
+
+/// `n-m` or `n` inside `[…]`, at most 32 apart from the signature, as ClamAV allows.
+fn parse_near_range(text: &str) -> Option<(u8, u8)> {
+    let (min, max) = text.split_once('-').unwrap_or((text, text));
+    let number = |digits: &str| -> Option<u8> {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    };
+    let (min, max) = (number(min)?, number(max)?);
+    (min <= max && max <= 32).then_some((min, max))
+}
+
+/// Hex digits, `??`, nibbles, `*`, `{…}`, alternatives `(…)` and `!(…)`, and `[n-m]` ranges into
+/// parts. `Err` names what this matcher does not model.
 ///
 /// A database load parses over a million of these, so each run of bytes is allocated once, at its
 /// exact size, and adjacent gaps are merged as they are read.
-fn parse_hex(text: &str) -> Option<Vec<DraftPart>> {
+fn parse_hex(text: &str) -> Result<Vec<DraftPart>, &'static str> {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_SIGNATURE_BYTES * 2 + 64 {
-        return None;
+    if bytes.is_empty() {
+        return Err(HEX_MALFORMED);
+    }
+    if bytes.len() > MAX_SIGNATURE_BYTES * 2 + 64 {
+        return Err("hex: longer than 4 KiB");
     }
     let mut parts: Vec<DraftPart> = Vec::new();
-    let mut run: Vec<Option<u8>> = Vec::with_capacity(bytes.len() / 2);
-    let flush = |run: &mut Vec<Option<u8>>, parts: &mut Vec<DraftPart>| {
+    let mut run: Vec<Unit> = Vec::with_capacity(bytes.len() / 2);
+    let flush = |run: &mut Vec<Unit>, parts: &mut Vec<DraftPart>| {
         if !run.is_empty() {
             parts.push(DraftPart::Bytes(Box::from(run.as_slice())));
             run.clear();
@@ -1704,6 +1966,12 @@ fn parse_hex(text: &str) -> Option<Vec<DraftPart>> {
         }
         _ => parts.push(DraftPart::Gap { min, max }),
     };
+    // ClamAV splits a signature into parts at `*` and at ranged or long gaps (a short exact gap
+    // `{n}` it reads as n `??`), and lets each part have a `[n-m]` range after a lone first byte,
+    // before a lone last one, or both. Where the text of the current part began (or of its body,
+    // after a first range), and how far its ranges have got: 1 after the first, 2 after the last.
+    let mut part_from = 0;
+    let mut ranges = 0u8;
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
@@ -1711,25 +1979,120 @@ fn parse_hex(text: &str) -> Option<Vec<DraftPart>> {
                 flush(&mut run, &mut parts);
                 gap(&mut parts, 0, None);
                 index += 1;
+                (part_from, ranges) = (index, 0);
             }
             b'{' => {
-                let close = text[index..].find('}')? + index;
-                let (min, max) = parse_range(&text[index + 1..close])?;
+                let close = text[index..].find('}').ok_or(HEX_MALFORMED)? + index;
+                let inside = &text[index + 1..close];
+                let (min, max) = parse_range(inside).ok_or("hex: gap form")?;
                 flush(&mut run, &mut parts);
                 gap(&mut parts, min, max);
                 index = close + 1;
+                if splits_at(inside) {
+                    (part_from, ranges) = (index, 0);
+                }
             }
-            b'?' if bytes.get(index + 1) == Some(&b'?') => {
-                run.push(None);
-                index += 2;
+            b'[' => {
+                let close = text[index..].find(']').ok_or(HEX_MALFORMED)? + index;
+                let (min, max) = parse_near_range(&text[index + 1..close])
+                    .ok_or("hex: byte-count range form")?;
+                let before = &bytes[part_from..index];
+                if before.len() <= 3 {
+                    // A range after the part's lone first byte, which is not part of the match.
+                    let byte = match (ranges, before) {
+                        (0, &[high, low]) => hex_byte(high, low),
+                        _ => None,
+                    }
+                    .ok_or(HEX_RANGE_PLACEMENT)?;
+                    run.clear();
+                    parts.push(DraftPart::Near {
+                        byte,
+                        min,
+                        max,
+                        after: false,
+                    });
+                    index = close + 1;
+                    (part_from, ranges) = (index, 1);
+                } else {
+                    // Otherwise a range before the part's lone last byte, which must end the part
+                    // at `*`, a gap ClamAV splits at, or the end of the signature.
+                    let after_from = close + 1;
+                    let after_to = bytes[after_from..]
+                        .iter()
+                        .position(|byte| matches!(byte, b'*' | b'{'))
+                        .map_or(bytes.len(), |at| at + after_from);
+                    let ends_part = bytes.get(after_to) != Some(&b'{')
+                        || text[after_to..]
+                            .split_once('}')
+                            .is_some_and(|(inside, _)| splits_at(&inside[1..]));
+                    let byte = match &bytes[after_from..after_to] {
+                        &[high, low] if ranges < 2 && ends_part => hex_byte(high, low),
+                        _ => None,
+                    }
+                    .ok_or(HEX_RANGE_PLACEMENT)?;
+                    flush(&mut run, &mut parts);
+                    parts.push(DraftPart::Near {
+                        byte,
+                        min,
+                        max,
+                        after: true,
+                    });
+                    index = after_to;
+                    ranges = 2;
+                }
             }
-            high => {
-                run.push(Some(hex_byte(high, *bytes.get(index + 1)?)?));
+            b'(' | b'!' => {
+                let negated = bytes[index] == b'!';
+                let open = index + usize::from(negated);
+                if bytes.get(open) != Some(&b'(') {
+                    return Err(HEX_MALFORMED);
+                }
+                let close = text[open..].find(')').ok_or(HEX_MALFORMED)? + open;
+                let choice = parse_choice(&text[open + 1..close], negated)?;
+                flush(&mut run, &mut parts);
+                parts.push(choice);
+                index = close + 1;
+            }
+            b'~' => return Err("hex: negated bytes ~"),
+            _ => {
+                run.push(parse_unit(bytes, index).ok_or(HEX_MALFORMED)?);
                 index += 2;
             }
         }
     }
     flush(&mut run, &mut parts);
+
+    // A short exact gap at either end is that many `??`, which still need the bytes to be there.
+    let wildcards = |part: Option<&DraftPart>| match part {
+        Some(&DraftPart::Gap {
+            min,
+            max: Some(max),
+        }) if min == max && min < SHORT_GAP => Some(min),
+        _ => None,
+    };
+    if let Some(count) = wildcards(parts.last()) {
+        parts.pop();
+        let mut units = match parts.pop() {
+            Some(DraftPart::Bytes(units)) => units.into_vec(),
+            other => {
+                parts.extend(other);
+                Vec::new()
+            }
+        };
+        units.extend(std::iter::repeat_n(Unit::ANY, count));
+        parts.push(DraftPart::Bytes(units.into_boxed_slice()));
+    }
+    if let Some(count) = wildcards(parts.first()) {
+        let mut units = vec![Unit::ANY; count];
+        match parts.get_mut(1) {
+            Some(DraftPart::Bytes(after)) => {
+                units.extend_from_slice(after);
+                *after = units.into_boxed_slice();
+                parts.remove(0);
+            }
+            _ => parts[0] = DraftPart::Bytes(units.into_boxed_slice()),
+        }
+    }
 
     // A gap at either end is meaningful only as `*`, which says nothing.
     if matches!(parts.first(), Some(DraftPart::Gap { min: 0, max: None })) {
@@ -1742,9 +2105,23 @@ fn parse_hex(text: &str) -> Option<Vec<DraftPart>> {
         || matches!(parts.last(), Some(DraftPart::Gap { .. }))
         || parts.is_empty()
     {
-        return None;
+        return Err("hex: gap form");
     }
-    Some(parts)
+    // A range's byte stands beside bytes the signature matches, never beside a gap or nothing.
+    for (at, part) in parts.iter().enumerate() {
+        let DraftPart::Near { after, .. } = part else {
+            continue;
+        };
+        let beside = if *after {
+            at.checked_sub(1).and_then(|before| parts.get(before))
+        } else {
+            parts.get(at + 1)
+        };
+        if !matches!(beside, Some(DraftPart::Bytes(_) | DraftPart::Choice { .. })) {
+            return Err(HEX_RANGE_PLACEMENT);
+        }
+    }
+    Ok(parts)
 }
 
 fn parse_range(text: &str) -> Option<(usize, Option<usize>)> {
@@ -1763,7 +2140,9 @@ fn parse_range(text: &str) -> Option<(usize, Option<usize>)> {
     Some((min, max))
 }
 
-/// Whether `text` is the bytes `values`, where `mask`, if any, is not 0.
+/// Whether `text` is the bytes `values`, each byte of text first masked by `mask`, if any. With
+/// `fold`, a fully fixed byte matches in either case; a nibble is compared as it is, as ClamAV
+/// does.
 #[inline]
 fn bytes_match(values: &[u8], mask: Option<&[u8]>, text: &[u8], fold: bool) -> bool {
     if values.len() != text.len() {
@@ -1776,10 +2155,44 @@ fn bytes_match(values: &[u8], mask: Option<&[u8]>, text: &[u8], fold: bool) -> b
             .iter()
             .zip(mask)
             .zip(text)
-            .all(|((wanted, fixed), actual)| {
-                *fixed == 0 || wanted == actual || (fold && wanted.eq_ignore_ascii_case(actual))
+            .all(|((wanted, mask), actual)| {
+                actual & mask == *wanted
+                    || (fold && *mask == 0xff && wanted.eq_ignore_ascii_case(actual))
             }),
     }
+}
+
+/// Whether `byte` stands `min` to `max` bytes after `at`, or before it: a [`Part::Near`].
+fn near_holds(
+    text: &[u8],
+    at: usize,
+    byte: u8,
+    (min, max): (u8, u8),
+    after: bool,
+    fold: bool,
+) -> bool {
+    (min..=max).any(|distance| {
+        let distance = usize::from(distance);
+        let index = if after {
+            at.checked_add(distance)
+        } else {
+            at.checked_sub(distance + 1)
+        };
+        index
+            .and_then(|index| text.get(index))
+            .is_some_and(|actual| *actual == byte || (fold && actual.eq_ignore_ascii_case(&byte)))
+    })
+}
+
+/// The width of a negated [`Part::Choice`], if `text` at `at` is none of its alternatives;
+/// they are all fixed and alike in width.
+fn none_of(pool: &Pool, (start, count): (u32, u16), text: &[u8], at: usize) -> Option<usize> {
+    let width = pool.alternatives(start, count).next()?.0.len();
+    let window = text.get(at..at.checked_add(width)?)?;
+    (!pool
+        .alternatives(start, count)
+        .any(|(values, _)| values == window))
+    .then_some(width)
 }
 
 /// Whether the bytes just outside `start..end` are not letters or digits.
@@ -1899,6 +2312,50 @@ fn match_right(
             }
             None
         }
+        Part::Choice {
+            start,
+            count,
+            negated: true,
+        } => {
+            *steps += usize::from(count);
+            if *steps > MAX_VERIFY_STEPS {
+                return None;
+            }
+            let width = none_of(pool, (start, count), text, position)?;
+            match_right(pool, rest, text, position + width, steps, fold)
+        }
+        Part::Choice { start, count, .. } => {
+            for (values, mask) in pool.alternatives(start, count) {
+                *steps += values.len();
+                if *steps > MAX_VERIFY_STEPS {
+                    return None;
+                }
+                let Some(window) = text.get(position..position + values.len()) else {
+                    continue;
+                };
+                if bytes_match(values, Some(mask), window, fold) {
+                    let end = position + values.len();
+                    if let Some(found) = match_right(pool, rest, text, end, steps, fold) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        Part::Near {
+            byte,
+            min,
+            max,
+            after,
+        } => {
+            *steps += usize::from(max - min) + 1;
+            if *steps > MAX_VERIFY_STEPS
+                || !near_holds(text, position, byte, (min, max), after, fold)
+            {
+                return None;
+            }
+            match_right(pool, rest, text, position, steps, fold)
+        }
     }
 }
 
@@ -1937,6 +2394,49 @@ fn match_left(
                 }
             }
             None
+        }
+        Part::Choice {
+            start,
+            count,
+            negated: true,
+        } => {
+            *steps += usize::from(count);
+            if *steps > MAX_VERIFY_STEPS {
+                return None;
+            }
+            let width = pool.alternatives(start, count).next()?.0.len();
+            let from = end.checked_sub(width)?;
+            none_of(pool, (start, count), text, from)?;
+            match_left(pool, rest, text, from, steps, fold)
+        }
+        Part::Choice { start, count, .. } => {
+            for (values, mask) in pool.alternatives(start, count) {
+                *steps += values.len();
+                if *steps > MAX_VERIFY_STEPS {
+                    return None;
+                }
+                let Some(from) = end.checked_sub(values.len()) else {
+                    continue;
+                };
+                if bytes_match(values, Some(mask), &text[from..end], fold) {
+                    if let Some(found) = match_left(pool, rest, text, from, steps, fold) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        Part::Near {
+            byte,
+            min,
+            max,
+            after,
+        } => {
+            *steps += usize::from(max - min) + 1;
+            if *steps > MAX_VERIFY_STEPS || !near_holds(text, end, byte, (min, max), after, fold) {
+                return None;
+            }
+            match_left(pool, rest, text, end, steps, fold)
         }
     }
 }
@@ -2121,8 +2621,8 @@ mod tests {
         let (set, stats) = set(&[
             "Weak.Short:0:*:aabbccdd",
             "Weak.NoAnchor:0:*:aa??bb??cc??dd??ee",
-            "Unsupported.Alternation:0:*:(aabb|ccdd)11223344556677",
-            "Unsupported.Nibble:0:*:aab?ccdd11223344",
+            "Unsupported.Boundary:0:*:(B)11223344556677889900",
+            "Unsupported.Nested:0:*:(aa|(bb|cc))11223344556677889900",
             "Unsupported.Offset:1:VI:11223344556677889900",
             "Unsupported.EpOutsidePe:0:EP+0:11223344556677889900",
             "Unsupported.Text:7:*:11223344556677889900",
@@ -2238,11 +2738,14 @@ mod tests {
     #[test]
     fn unmodelled_pieces_drop_the_whole_signature() {
         for line in [
-            // A regular expression piece, a modifier, a macro, an alternative.
+            // A regular expression piece, a modifier, a macro, a boundary class.
             "A;Target:0;0&1;aabbccdd;/evil.*payload/",
+            "A;Target:0;0&1;aabbccdd11223344;0/evil.*payload/",
+            "A;Target:0;0&1;aabbccdd11223344;0(>>26#ib2#>512)",
+            "A;Target:0;0;fuzzy_img#af43432fbcb8603c",
             "A;Target:0;0&1;aabbccdd;11223344::i",
             "A;Target:0;0&1;aabbccdd;${3-6}0$",
-            "A;Target:0;0&1;aabbccdd;(11223344|55667788)",
+            "A;Target:0;0&1;aabbccdd;(B)11223344",
             // A condition on the container.
             "A;Target:0,Container:CL_TYPE_ZIP;0&1;aabbccdd;11223344",
             // Mixed operators, or a piece the expression never uses.
@@ -2556,7 +3059,7 @@ mod tests {
             "Win.L:Target:1,FileSize:10-5000;0&1&(2|3)>1;aabbccdd11223344;0:4d5a900011223344::i;99887766554433221100::wa;55667788aabbccdd::f",
             "Win.M:Target:0;0=0&1;aabbccddeeff00112233445566778899;deadbeefcafebabe",
         ];
-        let alphabet = b"0123456789abcdef:;,*?{}()|&<>=-+EOFPSLx ::iwaf\n";
+        let alphabet = b"0123456789abcdef:;,*?{}()[]!~|&<>=-+EOFPSLBx ::iwaf\n";
         for round in 0..1000 {
             let mut set = PatternSet::default();
             let mut stats = PatternStats::default();
@@ -2599,6 +3102,509 @@ mod tests {
             }
             let _ = set.scan(&text, text.len() as u64, false);
             let _ = set.scan(&text, text.len() as u64 + 5, true);
+        }
+    }
+
+    /// `text` with `body` in the middle of some filler that none of these tests look for.
+    fn among(body: &[u8]) -> Vec<u8> {
+        let mut text = vec![0x20u8; 7];
+        text.extend_from_slice(body);
+        text.extend_from_slice(&[0x20; 7]);
+        text
+    }
+
+    #[test]
+    fn nibble_wildcards_match_one_half_of_a_byte() {
+        let (set, stats) = set(&["Win.Test.Nibble:0:*:deadbeef4?cafe?5babe0102"]);
+        assert_eq!(stats.loaded, 1);
+        let with = |high: u8, low: u8| {
+            among(&[
+                0xde, 0xad, 0xbe, 0xef, high, 0xca, 0xfe, low, 0xba, 0xbe, 0x01, 0x02,
+            ])
+        };
+        for (high, low) in [(0x40, 0x05), (0x4f, 0xf5), (0x4a, 0x75)] {
+            assert_eq!(scan(&set, &with(high, low)), Some("Win.Test.Nibble"));
+        }
+        for (high, low) in [(0x50, 0x05), (0x04, 0x05), (0x40, 0x06), (0x40, 0x50)] {
+            assert_eq!(scan(&set, &with(high, low)), None, "{high:02x} {low:02x}");
+        }
+        // Nibbles are never searched for, and are not fixed bytes when strength is judged.
+        assert_eq!(set.pool.anchor(&set.signatures[0]).len(), 4);
+        let (_, stats) = set_of(&["Weak.Nibbles:0:*:a?b?c?d?e?f?1122334455"]);
+        assert_eq!((stats.loaded, stats.too_weak), (0, 1));
+    }
+
+    #[test]
+    fn nibbles_are_compared_as_they_are_when_case_is_folded() {
+        // "Ev" then a byte whose high nibble is 6 (a lowercase letter), then "lpayload".
+        let (set, stats) = logical_set(&[
+            "Win.Test.NibbleFold;Target:0;0&1;45766?6c7061796c6f6164::i;aabbccddeeff1122",
+        ]);
+        assert_eq!(stats.loaded, 1);
+        let with = |word: &[u8]| {
+            let mut text = among(word);
+            text.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22]);
+            text
+        };
+        assert_eq!(
+            scan(&set, &with(b"evilpayload")),
+            Some("Win.Test.NibbleFold")
+        );
+        assert_eq!(
+            scan(&set, &with(b"EVoLPAYLOAD")),
+            Some("Win.Test.NibbleFold")
+        );
+        // 'I' is 0x49: its high nibble is 4, and folding does not change that.
+        assert_eq!(scan(&set, &with(b"EVILPAYLOAD")), None);
+    }
+
+    #[test]
+    fn alternatives_match_any_one_of_their_bytes() {
+        let (set, stats) = set(&["Win.Test.Alt:0:*:(aa|bb|cc)1122334455667788(dd|ee)"]);
+        assert_eq!(stats.loaded, 1);
+        let body = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let with = |first: u8, last: u8| {
+            let mut text = vec![first];
+            text.extend_from_slice(&body);
+            text.push(last);
+            text
+        };
+        for (first, last) in [(0xaa, 0xdd), (0xbb, 0xee), (0xcc, 0xdd)] {
+            // At the very start and end of the text, and in the middle of it.
+            assert_eq!(scan(&set, &with(first, last)), Some("Win.Test.Alt"));
+            assert_eq!(scan(&set, &among(&with(first, last))), Some("Win.Test.Alt"));
+        }
+        for (first, last) in [(0xab, 0xdd), (0xaa, 0xef), (0xdd, 0xaa)] {
+            assert_eq!(scan(&set, &among(&with(first, last))), None);
+        }
+        // With no room for the alternatives at either end.
+        assert_eq!(scan(&set, &body), None);
+        assert_eq!(scan(&set, &[&[0xaa][..], &body[..]].concat()), None);
+    }
+
+    #[test]
+    fn alternatives_of_several_bytes_and_unequal_lengths_are_all_tried() {
+        let (set, stats) = set(&[
+            // The first alternative matches but leaves the rest unmatched; the second does not.
+            "Win.Test.Forward:0:*:0102030405060708(aa|aabb)bbcc",
+            // The same backwards, before the anchor.
+            "Win.Test.Backward:0:*:ddee(ff|99ff)1112131415161718",
+            "Win.Test.Wild:0:*:2122232425262728(3?44|??55??|66)7777",
+        ]);
+        assert_eq!(stats.loaded, 3);
+        let anchor = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let forward = |tail: &[u8]| among(&[&anchor[..], tail].concat());
+        assert_eq!(
+            scan(&set, &forward(&[0xaa, 0xbb, 0xcc])),
+            Some("Win.Test.Forward")
+        );
+        assert_eq!(
+            scan(&set, &forward(&[0xaa, 0xbb, 0xbb, 0xcc])),
+            Some("Win.Test.Forward")
+        );
+        assert_eq!(scan(&set, &forward(&[0xaa, 0xcc, 0xcc])), None);
+        assert_eq!(scan(&set, &forward(&[0xaa, 0xbb])), None);
+
+        let back = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
+        let backward = |head: &[u8]| among(&[head, &back[..]].concat());
+        assert_eq!(
+            scan(&set, &backward(&[0xdd, 0xee, 0xff])),
+            Some("Win.Test.Backward")
+        );
+        assert_eq!(
+            scan(&set, &backward(&[0xdd, 0xee, 0x99, 0xff])),
+            Some("Win.Test.Backward")
+        );
+        assert_eq!(scan(&set, &backward(&[0xdd, 0x99, 0xff])), None);
+
+        let wild = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+        let generic = |middle: &[u8]| among(&[&wild[..], middle, &[0x77, 0x77][..]].concat());
+        for middle in [&[0x3a, 0x44][..], &[0x00, 0x55, 0xff], &[0x66]] {
+            assert_eq!(scan(&set, &generic(middle)), Some("Win.Test.Wild"));
+        }
+        for middle in [&[0x4a, 0x44][..], &[0x00, 0x56, 0xff], &[0x67], &[]] {
+            assert_eq!(scan(&set, &generic(middle)), None, "{middle:02x?}");
+        }
+    }
+
+    #[test]
+    fn negated_alternatives_match_anything_else() {
+        let (set, stats) = set(&[
+            "Win.Test.Not:0:*:0102030405060708!(00|ff)0a0b",
+            "Win.Test.NotWord:0:*:!(4d5a|5a4d)1112131415161718",
+        ]);
+        assert_eq!(stats.loaded, 2);
+        let not = |byte: u8| among(&[1, 2, 3, 4, 5, 6, 7, 8, byte, 0x0a, 0x0b]);
+        assert_eq!(scan(&set, &not(0x41)), Some("Win.Test.Not"));
+        assert_eq!(scan(&set, &not(0x01)), Some("Win.Test.Not"));
+        assert_eq!(scan(&set, &not(0x00)), None);
+        assert_eq!(scan(&set, &not(0xff)), None);
+
+        let word =
+            |head: &[u8]| [head, &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18][..]].concat();
+        assert_eq!(scan(&set, &among(&word(b"AB"))), Some("Win.Test.NotWord"));
+        assert_eq!(scan(&set, &among(&word(b"MM"))), Some("Win.Test.NotWord"));
+        assert_eq!(scan(&set, &among(&word(b"MZ"))), None);
+        assert_eq!(scan(&set, &among(&word(b"ZM"))), None);
+        // Two bytes must be there to be something else.
+        assert_eq!(scan(&set, &word(b"A")[..]), None);
+    }
+
+    #[test]
+    fn alternatives_follow_the_case_of_their_signature() {
+        // "download", then 'x' or 'y', then 'r'.
+        let (set, stats) = logical_set(&[
+            "Win.Test.FoldAlt;Target:0;0&1;646f776e6c6f6164(78|79)72::i;aabbccddeeff1122",
+        ]);
+        assert_eq!(stats.loaded, 1);
+        let with = |word: &[u8]| {
+            let mut text = among(word);
+            text.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22]);
+            text
+        };
+        assert_eq!(scan(&set, &with(b"DOWNLOADXR")), Some("Win.Test.FoldAlt"));
+        assert_eq!(scan(&set, &with(b"downloadyr")), Some("Win.Test.FoldAlt"));
+        assert_eq!(scan(&set, &with(b"downloadzr")), None);
+
+        let (set, _) = set_of(&["Win.Test.CaseAlt:0:*:646f776e6c6f6164(78|79)72"]);
+        assert_eq!(scan(&set, &among(b"downloadxr")), Some("Win.Test.CaseAlt"));
+        assert_eq!(scan(&set, &among(b"downloadXr")), None);
+    }
+
+    #[test]
+    fn a_byte_count_range_places_a_lone_byte_beside_the_signature() {
+        let (set, stats) = set(&[
+            "Win.Test.Lead:0:*:68[4-4]8bcb871424438d46",
+            "Win.Test.Trail:0:*:c7451c2d3e4f5a6b[0-3]c3",
+            "Win.Test.Both:0:*:aa[1-2]0102030405060708[2]bb",
+        ]);
+        assert_eq!(stats.loaded, 3);
+        let lead = [0x8b, 0xcb, 0x87, 0x14, 0x24, 0x43, 0x8d, 0x46];
+        let leading = |distance: usize| {
+            let mut text = vec![0x68];
+            text.extend(std::iter::repeat_n(0x90, distance));
+            text.extend_from_slice(&lead);
+            among(&text)
+        };
+        assert_eq!(scan(&set, &leading(4)), Some("Win.Test.Lead"));
+        assert_eq!(scan(&set, &leading(3)), None);
+        assert_eq!(scan(&set, &leading(5)), None);
+        // No room before the signature for the byte.
+        assert_eq!(scan(&set, &lead), None);
+
+        let trail = [0xc7, 0x45, 0x1c, 0x2d, 0x3e, 0x4f, 0x5a, 0x6b];
+        let trailing = |distance: usize| {
+            let mut text = trail.to_vec();
+            text.extend(std::iter::repeat_n(0x90, distance));
+            text.push(0xc3);
+            text
+        };
+        for distance in 0..=3 {
+            assert_eq!(scan(&set, &trailing(distance)), Some("Win.Test.Trail"));
+        }
+        assert_eq!(scan(&set, &among(&trailing(4))), None);
+        assert_eq!(scan(&set, &trail), None);
+
+        let both = |before: usize, after: usize| {
+            let mut text = vec![0xaa];
+            text.extend(std::iter::repeat_n(0x90, before));
+            text.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            text.extend(std::iter::repeat_n(0x90, after));
+            text.push(0xbb);
+            among(&text)
+        };
+        assert_eq!(scan(&set, &both(1, 2)), Some("Win.Test.Both"));
+        assert_eq!(scan(&set, &both(2, 2)), Some("Win.Test.Both"));
+        assert_eq!(scan(&set, &both(0, 2)), None);
+        assert_eq!(scan(&set, &both(1, 1)), None);
+        assert_eq!(scan(&set, &both(1, 3)), None);
+    }
+
+    #[test]
+    fn a_ranged_byte_is_not_part_of_the_match() {
+        // The offset is where the bytes after the range start, not where its lone byte is.
+        let (set, stats) = set(&["Win.Test.LeadAt:0:10:68[2-3]8bcb871424438d46"]);
+        assert_eq!(stats.loaded, 1);
+        let lead = [0x8b, 0xcb, 0x87, 0x14, 0x24, 0x43, 0x8d, 0x46];
+        let placed = |byte_at: usize, body_at: usize| {
+            let mut text = vec![0x90; 40];
+            text[byte_at] = 0x68;
+            text[body_at..body_at + lead.len()].copy_from_slice(&lead);
+            text
+        };
+        assert_eq!(scan(&set, &placed(7, 10)), Some("Win.Test.LeadAt"));
+        assert_eq!(scan(&set, &placed(6, 10)), Some("Win.Test.LeadAt"));
+        assert_eq!(scan(&set, &placed(10, 13)), None);
+
+        // The next part may begin where the range's byte would be: ClamAV measures from the end
+        // of the bytes before the range.
+        let (set, stats) = set_of(&["Win.Test.Mid:0:*:0102030405060708[4-4]e8*a1a2a3a4e8a5a6a7"]);
+        assert_eq!(stats.loaded, 1);
+        let text = among(&[
+            1, 2, 3, 4, 5, 6, 7, 8, 0xa1, 0xa2, 0xa3, 0xa4, 0xe8, 0xa5, 0xa6, 0xa7,
+        ]);
+        assert_eq!(scan(&set, &text), Some("Win.Test.Mid"));
+    }
+
+    #[test]
+    fn ranges_clamav_would_read_otherwise_are_refused() {
+        for line in [
+            // Neither side a lone byte; a lone byte on both sides of one body; out of range.
+            "A:0:*:aabb[1-2]0102030405060708",
+            "A:0:*:aa[1-2]bb[3-4]0102030405060708",
+            "A:0:*:aa[1-33]0102030405060708",
+            "A:0:*:aa[2-1]0102030405060708",
+            "A:0:*:aa[1-]0102030405060708",
+            "A:0:*:[1-2]0102030405060708",
+            "A:0:*:0102030405060708[1-2]",
+            "A:0:*:0102030405060708[1-2]cc11",
+            // A lone byte that is not a plain byte.
+            "A:0:*:a?[1-2]0102030405060708",
+            // Beside a short exact gap, which ClamAV reads as `??`, so the byte is not alone.
+            "A:0:*:1122334455667788{4}aa[1-2]0102030405060708",
+            "A:0:*:0102030405060708[1-2]cc{4}1122334455667788",
+            // A range beside a gap, not beside bytes.
+            "A:0:*:aa[1-2]*0102030405060708",
+        ] {
+            let (set, stats) = set(&[line]);
+            assert_eq!((stats.loaded, stats.unsupported), (0, 1), "{line}");
+            assert!(set.is_empty(), "{line}");
+        }
+        // After a ranged gap or `*` a part starts afresh.
+        for line in [
+            "A:0:*:1122334455667788{4-5}aa[1-2]0102030405060708",
+            "A:0:*:1122334455667788*aa[1-2]0102030405060708",
+            "A:0:*:0102030405060708[1-2]cc{4-5}1122334455667788",
+            "A:0:*:0102030405060708[1-2]cc*1122334455667788",
+            "A:0:*:1122334455667788{200}aa[1-2]0102030405060708",
+            "A:0:*:0102030405060708[1-2]cc{128}1122334455667788",
+            "A:0:*:aa[1-2]0102{4}030405060708[1-2]bb",
+        ] {
+            let (_, stats) = set(&[line]);
+            assert_eq!(stats.loaded, 1, "{line}");
+        }
+        let (set, _) = set(&["Win.Test.Split:0:*:1122334455667788{4-5}aa[1-2]0102030405060708"]);
+        let mut text = vec![
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0xaa, 0,
+        ];
+        text.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        // Four bytes from the end of the first part to the start of the second, the lone byte
+        // among them.
+        assert_eq!(scan(&set, &text), Some("Win.Test.Split"));
+    }
+
+    #[test]
+    fn short_exact_gaps_at_either_end_are_wildcards() {
+        let (set, stats) = set(&[
+            "Win.Test.Trailing:0:*:0102030405060708{3}",
+            "Win.Test.Leading:0:4:{4}1112131415161718",
+        ]);
+        assert_eq!(stats.loaded, 2);
+        let trailing = |after: usize| {
+            let mut text = vec![1, 2, 3, 4, 5, 6, 7, 8];
+            text.extend(std::iter::repeat_n(0x90, after));
+            text
+        };
+        assert_eq!(scan(&set, &trailing(3)), Some("Win.Test.Trailing"));
+        assert_eq!(scan(&set, &trailing(2)), None);
+
+        // The offset is where the wildcards start.
+        let mut leading = vec![0x90; 8];
+        leading.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+        assert_eq!(scan(&set, &leading), Some("Win.Test.Leading"));
+        leading.insert(0, 0x90);
+        assert_eq!(scan(&set, &leading), None);
+
+        // A long gap is not read as wildcards.
+        let (_, stats) = set_of(&["A:0:*:0102030405060708{128}"]);
+        assert_eq!(stats.unsupported, 1);
+    }
+
+    #[test]
+    fn unmodelled_alternatives_are_refused() {
+        for line in [
+            // Negated alternatives must be fixed bytes of one length.
+            "A:0:*:0102030405060708!(00|0000)1112",
+            "A:0:*:0102030405060708!(0?)1112",
+            "A:0:*:0102030405060708!(??)1112",
+            // Gaps, ranges and negation inside alternatives, boundary classes, empty ones.
+            "A:0:*:0102030405060708(00{2}11|22)1112",
+            "A:0:*:0102030405060708(00*11|22)1112",
+            "A:0:*:0102030405060708(!(00)|22)1112",
+            "A:0:*:0102030405060708(L)1112",
+            "A:0:*:0102030405060708(W)1112",
+            "A:0:*:0102030405060708()1112",
+            "A:0:*:0102030405060708(00|)1112",
+            "A:0:*:0102030405060708(0|1)1112",
+            "A:0:*:0102030405060708(001112",
+            "A:0:*:0102030405060708!001112",
+            "A:0:*:0102030405060708~001112",
+        ] {
+            let (set, stats) = set(&[line]);
+            assert_eq!((stats.loaded, stats.unsupported), (0, 1), "{line}");
+            assert!(set.is_empty(), "{line}");
+        }
+        for line in [
+            // ClamAV refuses a negated alternative with any modifier.
+            "A;Target:0;0&1;0102030405060708!(00)1112::i;1122334455667788",
+            "A;Target:0;0&1;0102030405060708!(00)1112::a;1122334455667788",
+            // Wide text and fullword have no settled meaning here.
+            "A;Target:0;0&1;0102030405060708(00|11)1112::w;1122334455667788",
+            "A;Target:0;0&1;aa[1-2]0102030405060708::f;1122334455667788",
+        ] {
+            let (set, stats) = logical_set(&[line]);
+            assert_eq!(stats.loaded, 0, "{line}");
+            assert!(set.is_empty(), "{line}");
+        }
+        // Without a modifier, a negated alternative in a piece is fine.
+        let (_, stats) =
+            logical_set(&["A;Target:0;0&1;0102030405060708!(00)1112;1122334455667788"]);
+        assert_eq!(stats.loaded, 1);
+    }
+
+    #[test]
+    fn pieces_with_different_alternatives_are_not_shared() {
+        let (set, stats) = logical_set(&[
+            "Win.Test.A;Target:0;0&1;(aa|bb)0102030405060708;1122334455667788",
+            "Win.Test.B;Target:0;0&1;(aa|cc)0102030405060708;9988776655443322",
+            "Win.Test.C;Target:0;0&1;(aa|bb)0102030405060708;a1a2a3a4a5a6a7a8",
+        ]);
+        assert_eq!(stats.loaded, 3);
+        let piece = |first: u8| -> Vec<u8> { vec![first, 1, 2, 3, 4, 5, 6, 7, 8] };
+        let a: &[u8] = &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let b: &[u8] = &[0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let c: &[u8] = &[0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
+        assert_eq!(
+            scan(&set, &document(&[&piece(0xbb), a])),
+            Some("Win.Test.A")
+        );
+        assert_eq!(
+            scan(&set, &document(&[&piece(0xcc), b])),
+            Some("Win.Test.B")
+        );
+        assert_eq!(
+            scan(&set, &document(&[&piece(0xbb), c])),
+            Some("Win.Test.C")
+        );
+        assert_eq!(scan(&set, &document(&[&piece(0xbb), b])), None);
+        assert_eq!(scan(&set, &document(&[&piece(0xcc), a])), None);
+        // The first and third share their identical piece.
+        assert_eq!(set.signatures.len(), 5);
+    }
+
+    #[test]
+    fn every_planted_signature_with_alternatives_nibbles_and_ranges_is_found() {
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut lines = Vec::new();
+        let mut plants = Vec::new();
+        for number in 0..300 {
+            let mut hex = String::new();
+            let mut planted = Vec::new();
+            // Sometimes a lone byte before the signature.
+            if next(4) == 0 {
+                let (byte, distance) = (next(256) as u8, next(5));
+                hex.push_str(&format!("{byte:02x}[{distance}-{}]", distance + next(3)));
+                planted.push(byte);
+                planted.extend((0..distance).map(|_| next(256) as u8));
+            }
+            for _ in 0..10 + next(10) {
+                match next(8) {
+                    0 => {
+                        let byte = next(256) as u8;
+                        hex.push_str(&format!("{:x}?", byte >> 4));
+                        planted.push(byte);
+                    }
+                    1 => {
+                        let byte = next(256) as u8;
+                        hex.push_str(&format!("?{:x}", byte & 15));
+                        planted.push(byte);
+                    }
+                    2 => {
+                        let choices: Vec<Vec<u8>> = (0..1 + next(4))
+                            .map(|_| (0..1 + next(3)).map(|_| next(256) as u8).collect())
+                            .collect();
+                        let rendered: Vec<String> = choices.iter().map(hex::encode).collect();
+                        hex.push_str(&format!("({})", rendered.join("|")));
+                        planted.extend(&choices[next(choices.len() as u64) as usize]);
+                    }
+                    3 => {
+                        let byte = next(255) as u8;
+                        hex.push_str(&format!("!({:02x})", byte.wrapping_add(1)));
+                        planted.push(byte);
+                    }
+                    _ => {
+                        let byte = next(256) as u8;
+                        hex.push_str(&format!("{byte:02x}"));
+                        planted.push(byte);
+                    }
+                }
+            }
+            // Always a run of fixed bytes to anchor on, then sometimes a lone byte after it.
+            for _ in 0..6 {
+                let byte = next(256) as u8;
+                hex.push_str(&format!("{byte:02x}"));
+                planted.push(byte);
+            }
+            if next(4) == 0 {
+                let (byte, distance) = (next(256) as u8, next(5));
+                hex.push_str(&format!("[{distance}-{}]{byte:02x}", distance + next(3)));
+                planted.extend((0..distance).map(|_| next(256) as u8));
+                planted.push(byte);
+            }
+            lines.push(format!("Win.Test.Mixed{number}:0:*:{hex}"));
+            plants.push(planted);
+        }
+        let kept: Vec<usize> = (0..lines.len())
+            .filter(|&index| set_of(&[lines[index].as_str()]).1.loaded == 1)
+            .collect();
+        assert!(kept.len() > 200, "{} of {} kept", kept.len(), lines.len());
+        let refs: Vec<&str> = kept.iter().map(|&index| lines[index].as_str()).collect();
+        let (all, _) = set_of(&refs);
+        for &index in &kept {
+            let mut text: Vec<u8> = (0..next(300)).map(|_| next(256) as u8).collect();
+            text.extend_from_slice(&plants[index]);
+            text.extend((0..next(300)).map(|_| next(256) as u8));
+            assert!(
+                scan(&all, &text).is_some(),
+                "missed {} planted in {text:02x?}",
+                lines[index]
+            );
+        }
+    }
+
+    #[test]
+    fn mach_o_signatures_apply_to_mach_o_files_only() {
+        let (set, stats) = set(&["Osx.Test.Macho:9:*:deadbeefcafef00d"]);
+        assert_eq!(stats.loaded, 1);
+        let (logical, stats) =
+            logical_set(&["Osx.Test.Logical;Engine:51-255,Target:9;0;deadbeefcafef00d1122"]);
+        assert_eq!(stats.loaded, 1);
+        let body = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xf0, 0x0d, 0x11, 0x22];
+        for magic in [
+            [0xfe, 0xed, 0xfa, 0xce],
+            [0xce, 0xfa, 0xed, 0xfe],
+            [0xfe, 0xed, 0xfa, 0xcf],
+            [0xcf, 0xfa, 0xed, 0xfe],
+        ] {
+            let file = [&magic[..], &[0; 12], &body].concat();
+            assert_eq!(scan(&set, &file), Some("Osx.Test.Macho"));
+            assert_eq!(scan(&logical, &file), Some("Osx.Test.Logical"));
+        }
+        // Not a Mach-O, or a universal one, which is not matched as a whole.
+        for magic in [
+            [0x7f, b'E', b'L', b'F'],
+            [0xca, 0xfe, 0xba, 0xbe],
+            [b'M', b'Z', 0, 0],
+        ] {
+            let file = [&magic[..], &[0; 12], &body].concat();
+            assert_eq!(scan(&set, &file), None);
+            assert_eq!(scan(&logical, &file), None);
         }
     }
 }
