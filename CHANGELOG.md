@@ -163,6 +163,20 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- ClamAV signatures of more than one part are found anywhere in a large file again. The matcher's
+  step budget, meant to bound the check of one candidate, was shared by the whole scan, and in a
+  large program ran out within the first megabyte; from there on every signature with a gap or a
+  wildcard run failed silently, and only single runs of bytes were still found. Two benign 57 MB
+  programs with a ClamAV signature planted 40 and 50 MB in (Win.Trojan.Kruls-1, Win.Worm.Antim-3)
+  were reported clean; both are now found. Each candidate now has a budget of its own, and a scan
+  that would cost more than any file is allowed (about a second's work) stops and says so: its
+  clean verdict is not cached, and the next open or scan tries again.
+- Checking every candidate costs less than checking part of them did. A gap is no longer tried at
+  each of up to a million places: the rarest byte of what follows it is found with a SIMD search,
+  and what one candidate's search showed is remembered for the next. A signature tied to a place
+  in the file is ruled out by its first bytes there before any gap is searched. The signature
+  matcher reads the large-file corpus at 912 MiB/s instead of 646 (232 instead of 208 on two
+  cores), and the slowest 5% of those files take 615 ms on two cores instead of 735.
 - Files over 64 MB (Firefox's 172 MB xul.dll, for one) and archives past their entry limits are
   no longer rescanned on every open. Their clean verdicts were never cached because the analysis
   covered only part of them, though a rescan of the unchanged file under the same definitions

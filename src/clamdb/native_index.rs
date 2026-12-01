@@ -376,6 +376,15 @@ pub struct IndexMatch {
     pub origin: MatchOrigin,
 }
 
+/// What looking for body signatures in a file came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternOutcome {
+    pub matched: Option<IndexMatch>,
+    /// Whether every candidate was checked; see [`super::pattern::Scanned::complete`]. A file
+    /// that was not completely checked must not be taken for clean.
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchOrigin {
     /// A whole file digest matched.
@@ -608,6 +617,15 @@ impl NativeIndex {
         self.patterns.work()
     }
 
+    /// See [`crate::clamdb::pattern::PatternSet::costliest_signatures`].
+    pub fn costliest_signatures<T: AsRef<[u8]>>(
+        &self,
+        texts: impl Iterator<Item = T>,
+        top: usize,
+    ) -> Vec<(String, u64, u64, u64)> {
+        self.patterns.costliest_signatures(texts, top)
+    }
+
     /// See [`crate::clamdb::pattern::PatternSet::hottest_anchors`].
     pub fn hottest_anchors<T: AsRef<[u8]>>(
         &self,
@@ -625,17 +643,22 @@ impl NativeIndex {
         file_size: u64,
         sha256: &[u8; 32],
         md5: Option<&[u8; 16]>,
-    ) -> Option<IndexMatch> {
+    ) -> PatternOutcome {
         if self.patterns.is_empty() || self.is_allowlisted(sha256, md5) {
-            return None;
+            return PatternOutcome {
+                matched: None,
+                complete: true,
+            };
         }
         let truncated = file_size > sample.len() as u64;
-        self.patterns
-            .scan(sample, file_size, truncated)
-            .map(|name| IndexMatch {
+        let scanned = self.patterns.scan(sample, file_size, truncated);
+        PatternOutcome {
+            matched: scanned.found.map(|name| IndexMatch {
                 threat_name: name.to_owned(),
                 origin: MatchOrigin::Pattern,
-            })
+            }),
+            complete: scanned.complete,
+        }
     }
 
     /// Parses one signature line. Returns whether it was understood and stored.
@@ -1011,11 +1034,13 @@ mod tests {
         let digest = sha("ab");
         let matched = index
             .evaluate_patterns(&sample, sample.len() as u64, &digest, None)
+            .matched
             .expect("pattern should match");
         assert_eq!(matched.threat_name, "Win.Test.Family");
         assert_eq!(matched.origin, MatchOrigin::Pattern);
         assert!(index
             .evaluate_patterns(&[0u8; 64], 64, &digest, None)
+            .matched
             .is_none());
 
         // A file ClamAV vouches for is never convicted by a pattern.
@@ -1030,6 +1055,7 @@ mod tests {
             .unwrap();
         assert!(vouched
             .evaluate_patterns(&sample, sample.len() as u64, &digest, Some(&md5("ab")))
+            .matched
             .is_none());
     }
 
@@ -1054,10 +1080,12 @@ mod tests {
         let digest = sha("ab");
         assert!(index
             .evaluate_patterns(&sample, sample.len() as u64, &digest, None)
+            .matched
             .is_none());
         sample.extend_from_slice(&[0xca, 0xfe, 0xba, 0xbe, 0x44, 0x55, 0x66, 0x77]);
         let matched = index
             .evaluate_patterns(&sample, sample.len() as u64, &digest, None)
+            .matched
             .expect("both pieces are present");
         assert_eq!(matched.threat_name, "Win.Test.Logical");
         assert_eq!(matched.origin, MatchOrigin::Pattern);

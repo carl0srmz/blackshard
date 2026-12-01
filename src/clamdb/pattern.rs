@@ -23,15 +23,17 @@
 
 use super::logical::Expr;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// The shortest fixed run a signature may be found by.
 const MIN_ANCHOR: usize = 4;
 /// Fewer fixed bytes in all than this is too likely to occur in a clean file.
 const MIN_FIXED_BYTES: usize = 8;
-/// How far a `*` is followed before giving up, and the most byte comparisons one candidate may
-/// cost. A signature that cannot be confirmed within them is a miss, never a hang.
+/// How far a `*` is followed before giving up.
 const MAX_UNBOUNDED_GAP: usize = 1 << 20;
+/// The most work checking one candidate may cost: bytes compared, places a gap is tried at, and
+/// bytes searched for what follows a gap. A signature that cannot be confirmed within it is a
+/// miss at that candidate, never a hang, and costs every other candidate nothing.
 const MAX_VERIFY_STEPS: usize = 4 << 20;
 const MAX_SIGNATURE_BYTES: usize = 4096;
 /// A logical signature joins weak pieces, so what its expression needs in all must be about as
@@ -718,6 +720,17 @@ impl PatternStats {
             *self.reasons.entry(reason).or_default() += count;
         }
     }
+}
+
+/// What a scan of one text came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scanned<'a> {
+    /// The first signature the text matches.
+    pub found: Option<&'a str>,
+    /// Whether every candidate was checked. A scan that would cost more than any file is allowed
+    /// stops early: a file built to be slow must not stall the machine, and must not be taken
+    /// for clean either.
+    pub complete: bool,
 }
 
 #[derive(Default)]
@@ -1638,18 +1651,93 @@ impl PatternSet {
         self.users = PieceUsers { starts, users };
     }
 
-    /// The name of the first signature `text` matches.
+    /// The name of the first signature `text` matches, and whether every candidate was checked.
     ///
     /// `truncated` says `text` is only the start of a larger file of `file_size` bytes, so
     /// signatures anchored to the end of the file cannot be judged, and neither can a logical
     /// signature, whose expression may depend on something not being there.
-    pub fn scan(&self, text: &[u8], file_size: u64, truncated: bool) -> Option<&str> {
-        let (mut hits, mut verified) = (0u64, 0u64);
+    pub fn scan(&self, text: &[u8], file_size: u64, truncated: bool) -> Scanned<'_> {
+        let mut work = (0u64, 0u64);
         let split = Split::for_text(text.len());
-        let found = self.scan_counting(text, file_size, truncated, split, &mut hits, &mut verified);
+        let scanned =
+            self.scan_counting(text, file_size, truncated, split, MAX_SCAN_STEPS, &mut work);
+        let (hits, verified) = work;
         self.anchor_hits.fetch_add(hits, Ordering::Relaxed);
         self.verifications.fetch_add(verified, Ordering::Relaxed);
-        found
+        scanned
+    }
+
+    /// The signatures whose candidates cost the most to check in `texts`, as `(name, candidates
+    /// checked, steps spent on them, the most one candidate cost)`, costliest first. Shows which
+    /// signatures make a large file slow, and why: many cheap candidates or a few dear ones.
+    pub fn costliest_signatures<T: AsRef<[u8]>>(
+        &self,
+        texts: impl Iterator<Item = T>,
+        top: usize,
+    ) -> Vec<(String, u64, u64, u64)> {
+        let Some(anchors) = self.anchors.as_ref() else {
+            return Vec::new();
+        };
+        // (candidates, steps, most steps) by signature.
+        let mut costs: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+        for text in texts {
+            let text = text.as_ref();
+            let applies = Target::ALL.map(|target| target.applies_to(text));
+            let layout = PeLayout::read(text);
+            let context = Context {
+                text,
+                file_size: text.len() as u64,
+                truncated: false,
+                layout: &layout,
+            };
+            let mut memo = GapMemo::default();
+            anchors.filters[class_of(&applies, false)].for_each_match(
+                text,
+                0..text.len(),
+                |group, start| {
+                    for &index in anchors.signatures_of(group) {
+                        let signature = &self.signatures[index as usize];
+                        if !applies[signature.target.index()] {
+                            continue;
+                        }
+                        let mut steps = 0;
+                        verify(
+                            signature, &self.pool, &context, start, &mut steps, &mut memo,
+                        );
+                        let cost = costs.entry(index).or_default();
+                        cost.0 += 1;
+                        cost.1 += steps as u64;
+                        cost.2 = cost.2.max(steps as u64);
+                    }
+                    true
+                },
+            );
+        }
+        let mut order: Vec<(u32, (u64, u64, u64))> = costs.into_iter().collect();
+        order.sort_unstable_by_key(|&(index, (_, steps, _))| (std::cmp::Reverse(steps), index));
+        order
+            .into_iter()
+            .take(top)
+            .map(|(index, (candidates, steps, most))| {
+                (self.name_of(index), candidates, steps, most)
+            })
+            .collect()
+    }
+
+    /// The name a signature is reported by: its own, or for a piece, that of a logical signature
+    /// that uses it.
+    fn name_of(&self, index: u32) -> String {
+        let signature = &self.signatures[index as usize];
+        if !signature.piece {
+            return self.pool.name(signature.name).to_owned();
+        }
+        self.logicals
+            .iter()
+            .find(|logical| self.pieces_of(logical).0.contains(&index))
+            .map_or_else(
+                || "(piece)".to_owned(),
+                |logical| format!("{} (piece)", self.pool.name(logical.name)),
+            )
     }
 
     /// The anchors that turn up most often in `texts`, as `(anchor in hex, occurrences, signatures
@@ -1685,23 +1773,11 @@ impl PatternSet {
             .take(top)
             .map(|group| {
                 let first = anchors.signatures_of(group)[0];
-                let signature = &self.signatures[first as usize];
-                let name = if signature.piece {
-                    self.logicals
-                        .iter()
-                        .find(|logical| self.pieces_of(logical).0.contains(&first))
-                        .map_or_else(
-                            || "(piece)".to_owned(),
-                            |logical| self.pool.name(logical.name).to_owned(),
-                        )
-                } else {
-                    self.pool.name(signature.name).to_owned()
-                };
                 (
-                    hex::encode(self.pool.anchor(signature)),
+                    hex::encode(self.pool.anchor(&self.signatures[first as usize])),
                     counts[group],
                     anchors.signatures_of(group).len(),
-                    name,
+                    self.name_of(first),
                 )
             })
             .collect()
@@ -1715,16 +1791,23 @@ impl PatternSet {
         )
     }
 
+    /// [`PatternSet::scan`], sharing out the text as `split` says and spending at most
+    /// `max_steps`, with the anchor hits and checks it made added to `work`.
     fn scan_counting(
         &self,
         text: &[u8],
         file_size: u64,
         truncated: bool,
         split: Split,
-        hits: &mut u64,
-        verified: &mut u64,
-    ) -> Option<&str> {
-        let anchors = self.anchors.as_ref()?;
+        max_steps: usize,
+        work: &mut (u64, u64),
+    ) -> Scanned<'_> {
+        let Some(anchors) = self.anchors.as_ref() else {
+            return Scanned {
+                found: None,
+                complete: true,
+            };
+        };
         // Which kinds of file this is, decided once rather than at every hit.
         let applies = Target::ALL.map(|target| target.applies_to(text));
         let layout = PeLayout::read(text);
@@ -1733,6 +1816,7 @@ impl PatternSet {
             anchors,
             filter: &anchors.filters[class_of(&applies, truncated)],
             applies,
+            max_steps,
             context: Context {
                 text,
                 file_size,
@@ -1744,19 +1828,29 @@ impl PatternSet {
             let mut scratch = cell.borrow_mut();
             scratch.prepare(self.signatures.len(), self.logicals.len());
             let scratch = &mut *scratch;
-            match walker.find(scratch, split, hits, verified) {
+            match walker.find(scratch, split, &mut work.0, &mut work.1) {
                 Some(Stop::Body(index)) => {
                     scratch.clear();
-                    return Some(self.pool.name(self.signatures[index as usize].name));
+                    Scanned {
+                        found: Some(self.pool.name(self.signatures[index as usize].name)),
+                        complete: true,
+                    }
                 }
-                // One adversarial file must not be allowed to cost minutes.
-                Some(Stop::GaveUp | Stop::OverBudget) => {
+                // One adversarial file must not be allowed to cost minutes. Logical signatures
+                // are not judged on what was counted before the scan stopped: an expression may
+                // need a piece not to be there, or to be there a set number of times.
+                Some(Stop::GaveUp) => {
                     scratch.clear();
-                    return None;
+                    Scanned {
+                        found: None,
+                        complete: false,
+                    }
                 }
-                None => {}
+                None => Scanned {
+                    found: self.judge(scratch, file_size),
+                    complete: true,
+                },
             }
-            self.judge(scratch, file_size)
         })
     }
 
@@ -1832,57 +1926,25 @@ impl Split {
 enum Stop {
     /// This body signature matched.
     Body(u32),
-    /// Checking candidates cost more than any file is allowed.
+    /// Checking candidates cost more than any one file is allowed.
     GaveUp,
-    /// Checking candidates cost more than a speculative walk may spend; see [`Walker::find`].
-    OverBudget,
 }
 
-/// The most a whole scan may spend checking candidates before it gives up.
-const MAX_SCAN_STEPS: usize = MAX_VERIFY_STEPS * 16;
+/// The most a whole scan may spend checking candidates before it gives up, as [`verify`] counts
+/// it: about a second of one core. Clean programs of tens of megabytes cost a few million; only a
+/// file built to be slow comes near it, and a scan that stops here says it was not complete.
+const MAX_SCAN_STEPS: usize = 1 << 30;
 
-/// One way of walking a chunk: from a cost count of `base`, ending at the first body signature
-/// that matches or when the count passes `limit`. See [`Walker::find`].
-struct Track {
-    base: usize,
-    steps: usize,
-    limit: usize,
+/// How many steps a walk spends before it adds them to the scan's shared count, so the threads of
+/// one scan do not contend for it on every candidate.
+const BILLING_STEPS: usize = 1 << 16;
+
+/// What walking part of the text found.
+#[derive(Default)]
+struct Walk {
     stop: Option<Stop>,
     /// Pieces matched, in order, as `(piece, times in a row)`.
     pieces: Vec<(u32, u32)>,
-}
-
-impl Track {
-    fn new(base: usize, limit: usize) -> Self {
-        Self {
-            base,
-            steps: base,
-            limit,
-            stop: None,
-            pieces: Vec::new(),
-        }
-    }
-
-    /// Whether the walk this track made is exactly what a walk arriving with a cost count of
-    /// `before` would have made: [`verify`] and the walk only ever ask whether the count has
-    /// passed [`MAX_VERIFY_STEPS`] or [`MAX_SCAN_STEPS`], so the two walks agree if every count
-    /// either saw is on the same side of both.
-    fn holds_after(&self, before: usize) -> bool {
-        let real_end = before.saturating_add(self.steps - self.base);
-        // Counts only grow, so both walks are on one side of a limit throughout if they start
-        // past it, or end short of it.
-        let same_side = |limit: usize| {
-            (self.base > limit && before > limit) || (self.steps <= limit && real_end <= limit)
-        };
-        same_side(MAX_VERIFY_STEPS) && same_side(MAX_SCAN_STEPS)
-    }
-}
-
-/// What the walks of one chunk found, for joining with the other chunks in order.
-struct Findings {
-    /// Arriving within the verification budget, and arriving past it.
-    fresh: Track,
-    spent: Track,
     hits: u64,
     verified: u64,
 }
@@ -1893,94 +1955,80 @@ struct Walker<'a> {
     anchors: &'a Anchors,
     filter: &'a Filter,
     applies: [bool; Target::ALL.len()],
+    /// What the scan may spend in all: [`MAX_SCAN_STEPS`], but for tests.
+    max_steps: usize,
     context: Context<'a>,
 }
 
 impl Walker<'_> {
     /// Checks every candidate whose anchor key starts in `positions`, in order, against its whole
-    /// signature, each track counting the cost as [`verify`] does from its own count. Each track
-    /// stops at the first body signature that matches for it, or when its count passes
-    /// [`MAX_SCAN_STEPS`] or its limit; the walk ends when every track has stopped.
-    fn walk(
-        &self,
-        positions: std::ops::Range<usize>,
-        tracks: &mut [Track],
-        hits: &mut u64,
-        verified: &mut u64,
-    ) {
+    /// signature, until a body signature matches or the scan's shared count of steps, `spent`,
+    /// passes its limit, [`MAX_SCAN_STEPS`].
+    ///
+    /// Each candidate is checked on its own budget of [`MAX_VERIFY_STEPS`], so what it finds
+    /// depends on nothing but the text: a costly candidate early in a file cannot leave the rest
+    /// of the file unchecked, and any part of the text can be walked apart from the others.
+    fn walk(&self, positions: std::ops::Range<usize>, spent: &AtomicUsize) -> Walk {
         let (set, truncated) = (self.set, self.context.truncated);
+        let mut walk = Walk::default();
+        let mut memo = GapMemo::default();
+        let mut unbilled = 0usize;
+        let bill = |steps: usize| -> bool {
+            let total = spent.fetch_add(steps, Ordering::Relaxed) + steps;
+            total <= self.max_steps
+        };
         self.filter
             .for_each_match(self.context.text, positions, |group, start| {
                 for &index in self.anchors.signatures_of(group) {
-                    *hits += 1;
+                    walk.hits += 1;
                     let signature = &set.signatures[index as usize];
                     if !self.applies[signature.target.index()] || (signature.piece && truncated) {
                         continue;
                     }
-                    *verified += 1;
-                    let mut running = false;
-                    for track in tracks.iter_mut().filter(|track| track.stop.is_none()) {
-                        if verify(signature, &set.pool, &self.context, start, &mut track.steps) {
-                            if !signature.piece {
-                                track.stop = Some(Stop::Body(index));
-                                continue;
-                            }
-                            match track.pieces.last_mut() {
-                                Some((last, times)) if *last == index => {
-                                    *times = times.saturating_add(1)
-                                }
-                                _ => track.pieces.push((index, 1)),
-                            }
+                    walk.verified += 1;
+                    let mut steps = 0;
+                    let matched = verify(
+                        signature,
+                        &set.pool,
+                        &self.context,
+                        start,
+                        &mut steps,
+                        &mut memo,
+                    );
+                    unbilled += steps;
+                    if matched {
+                        if !signature.piece {
+                            walk.stop = Some(Stop::Body(index));
+                            return false;
                         }
-                        if track.steps > MAX_SCAN_STEPS {
-                            // One adversarial file must not be allowed to cost minutes.
-                            track.stop = Some(Stop::GaveUp);
-                        } else if track.steps > track.limit {
-                            track.stop = Some(Stop::OverBudget);
-                        } else {
-                            running = true;
+                        match walk.pieces.last_mut() {
+                            Some((last, times)) if *last == index => {
+                                *times = times.saturating_add(1)
+                            }
+                            _ => walk.pieces.push((index, 1)),
                         }
                     }
-                    if !running {
+                    // One adversarial file must not be allowed to cost minutes.
+                    if unbilled >= BILLING_STEPS && !bill(std::mem::take(&mut unbilled)) {
+                        walk.stop = Some(Stop::GaveUp);
                         return false;
                     }
                 }
                 true
             });
-    }
-
-    /// Walks `positions` exactly, arriving with a cost count of `steps`, counting pieces in
-    /// `scratch`. Returns why it stopped, if it did.
-    fn walk_exactly(
-        &self,
-        positions: std::ops::Range<usize>,
-        steps: &mut usize,
-        scratch: &mut Scratch,
-        hits: &mut u64,
-        verified: &mut u64,
-    ) -> Option<Stop> {
-        let mut track = [Track::new(*steps, usize::MAX)];
-        self.walk(positions, &mut track, hits, verified);
-        let [track] = track;
-        *steps = track.steps;
-        for (piece, times) in track.pieces {
-            scratch.count(piece, times);
+        if unbilled > 0 && !bill(unbilled) && walk.stop.is_none() {
+            walk.stop = Some(Stop::GaveUp);
         }
-        track.stop
+        walk
     }
 
     /// Walks the whole text, counting pieces in `scratch`, and returns the first body signature
-    /// that matches, exactly as one walk from start to end would.
+    /// that matches, exactly as one walk from start to end would, or that the scan gave up.
     ///
-    /// A long text is cut into chunks walked on several threads at once. What a candidate check
-    /// finds depends on nothing but the text and one number: [`verify`] counts its cost across
-    /// the whole scan, and once the count passes [`MAX_VERIFY_STEPS`] fails at once every
-    /// signature that is more than one run of bytes. A chunk does not know the count it will
-    /// arrive with, but whether it is past that budget is all that matters, so it is walked both
-    /// ways at once (a check past the budget costs next to nothing): counting from zero, and
-    /// counting from just past the budget. The chunks are then joined in order, each taking the
-    /// walk that matches the count it really arrives with. The one chunk in which the budget runs
-    /// out matches neither, and is walked again, alone, with the true count.
+    /// A long text is cut into chunks walked on several threads at once. A candidate's check
+    /// depends only on the text, so each chunk's walk is what one walk over the whole text does
+    /// over that chunk, and the chunks are joined in order. Only the shared count of steps ties
+    /// them together: once it passes [`MAX_SCAN_STEPS`] every walk stops.
     fn find(
         &self,
         scratch: &mut Scratch,
@@ -1989,18 +2037,23 @@ impl Walker<'_> {
         verified: &mut u64,
     ) -> Option<Stop> {
         let text = self.context.text;
+        let spent = AtomicUsize::new(0);
         let chunk_bytes = split.chunk_bytes.max(1);
         let chunks = text.len().div_ceil(chunk_bytes);
         let threads = split.threads.min(chunks);
         if threads < 2 {
-            return self.walk_exactly(0..text.len(), &mut 0, scratch, hits, verified);
+            let walk = self.walk(0..text.len(), &spent);
+            *hits += walk.hits;
+            *verified += walk.verified;
+            for (piece, times) in walk.pieces {
+                scratch.count(piece, times);
+            }
+            return walk.stop;
         }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        // The first chunk in which a body signature matches however it is walked: chunks after
-        // it need not be walked at all.
-        let first_stop = std::sync::atomic::AtomicUsize::new(usize::MAX);
-        let mut parts: Vec<Option<Findings>> =
-            std::iter::repeat_with(|| None).take(chunks).collect();
+        let next = AtomicUsize::new(0);
+        // The first chunk in which a body signature matches: chunks after it need not be walked.
+        let first_stop = AtomicUsize::new(usize::MAX);
+        let mut parts: Vec<Option<Walk>> = std::iter::repeat_with(|| None).take(chunks).collect();
         std::thread::scope(|scope| {
             let running: Vec<_> = (0..threads)
                 .map(|_| {
@@ -2008,31 +2061,18 @@ impl Walker<'_> {
                         let mut done = Vec::new();
                         loop {
                             let chunk = next.fetch_add(1, Ordering::Relaxed);
-                            if chunk >= chunks || chunk > first_stop.load(Ordering::Relaxed) {
+                            if chunk >= chunks
+                                || chunk > first_stop.load(Ordering::Relaxed)
+                                || spent.load(Ordering::Relaxed) > self.max_steps
+                            {
                                 return done;
                             }
-                            let mut tracks = [
-                                Track::new(0, MAX_VERIFY_STEPS),
-                                Track::new(MAX_VERIFY_STEPS + 1, usize::MAX),
-                            ];
-                            let (mut hits, mut verified) = (0, 0);
                             let positions = chunk * chunk_bytes..(chunk + 1) * chunk_bytes;
-                            self.walk(positions, &mut tracks, &mut hits, &mut verified);
-                            let [fresh, spent] = tracks;
-                            if matches!(fresh.stop, Some(Stop::Body(_)))
-                                && matches!(spent.stop, Some(Stop::Body(_)))
-                            {
+                            let walk = self.walk(positions, &spent);
+                            if matches!(walk.stop, Some(Stop::Body(_))) {
                                 first_stop.fetch_min(chunk, Ordering::Relaxed);
                             }
-                            done.push((
-                                chunk,
-                                Findings {
-                                    fresh,
-                                    spent,
-                                    hits,
-                                    verified,
-                                },
-                            ));
+                            done.push((chunk, walk));
                         }
                     })
                 })
@@ -2041,41 +2081,37 @@ impl Walker<'_> {
                 let done = thread
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                for (chunk, part) in done {
-                    parts[chunk] = Some(part);
+                for (chunk, walk) in done {
+                    parts[chunk] = Some(walk);
                 }
             }
         });
-        let mut steps = 0usize;
-        for (chunk, part) in parts.into_iter().enumerate() {
-            // Chunks after one that stopped either way were left; that one was walked again
-            // and did not stop after all, so the rest of the text is walked here.
-            let Some(part) = part else {
-                let rest = chunk * chunk_bytes..text.len();
-                return self.walk_exactly(rest, &mut steps, scratch, hits, verified);
-            };
-            *hits += part.hits;
-            *verified += part.verified;
-            let track = if steps > MAX_VERIFY_STEPS {
-                part.spent
-            } else {
-                part.fresh
-            };
-            if !track.holds_after(steps) {
-                let positions = chunk * chunk_bytes..(chunk + 1) * chunk_bytes;
-                let stop = self.walk_exactly(positions, &mut steps, scratch, hits, verified);
-                if stop.is_some() {
-                    return stop;
-                }
+        // A chunk was left unwalked only after an earlier one matched, which ends the join before
+        // it is reached, or once the scan's steps ran out. A match found after the steps ran out
+        // is still a match, and is reported rather than the incomplete scan.
+        let mut gave_up = false;
+        let mut pieces = Vec::new();
+        for walk in parts {
+            let Some(walk) = walk else {
+                gave_up = true;
                 continue;
+            };
+            *hits += walk.hits;
+            *verified += walk.verified;
+            match walk.stop {
+                Some(Stop::Body(index)) => return Some(Stop::Body(index)),
+                Some(Stop::GaveUp) => gave_up = true,
+                None => {}
             }
-            steps += track.steps - track.base;
-            for (piece, times) in track.pieces {
-                scratch.count(piece, times);
+            if !gave_up {
+                pieces.extend(walk.pieces);
             }
-            if track.stop.is_some() {
-                return track.stop;
-            }
+        }
+        if gave_up {
+            return Some(Stop::GaveUp);
+        }
+        for (piece, times) in pieces {
+            scratch.count(piece, times);
         }
         None
     }
@@ -3006,13 +3042,16 @@ struct Context<'a> {
     layout: &'a PeLayout,
 }
 
-/// Whether the whole signature matches with its anchor found at `anchor_at`.
+/// Whether the whole signature matches with its anchor found at `anchor_at`. What the check cost,
+/// which may not pass [`MAX_VERIFY_STEPS`], is added to `steps`; `memo` carries what earlier
+/// candidates in the same text showed about its gaps.
 fn verify(
     signature: &Signature,
     pool: &Pool,
     context: &Context<'_>,
     anchor_at: usize,
     steps: &mut usize,
+    memo: &mut GapMemo,
 ) -> bool {
     let &Context {
         text,
@@ -3036,29 +3075,222 @@ fn verify(
     if !bytes_match(values, mask, &text[part_start..part_end], signature.fold) {
         return false;
     }
-    let before = &parts[..anchor_part];
-    let after = &parts[anchor_part + 1..];
-    let Some(start) = match_left(pool, before, text, part_start, steps, signature.fold) else {
-        return false;
+    // Where a signature tied to a place in the file may start.
+    let offset = signature.offset;
+    let starts = if offset.base == Base::Anywhere {
+        None
+    } else {
+        // The end of a file is unknown when only its start was read.
+        if matches!(offset.base, Base::FromEnd(_))
+            && (truncated || file_size as usize != text.len())
+        {
+            return false;
+        }
+        let Some(first) = layout.resolve(offset.base, text.len()) else {
+            return false;
+        };
+        Some(first..=first.saturating_add(offset.shift as usize))
     };
-    let Some(end) = match_right(pool, after, text, part_end, steps, signature.fold) else {
+    // Such a signature is ruled out cheaply where it cannot start in its place: its first bytes are
+    // looked for there before any gap between them and the anchor is searched.
+    if let Some(starts) = &starts {
+        if anchor_part == 0 {
+            if !starts.contains(&part_start) {
+                return false;
+            }
+        } else if let Part::Bytes { start, len, wild } = parts[0] {
+            let (values, mask) = pool.bytes_of(start, len, wild);
+            let places = starts.clone().take_while(|place| *place < text.len());
+            let mut tried = 0;
+            let found = places.inspect(|_| tried += 1).any(|place| {
+                text.get(place..place + values.len())
+                    .is_some_and(|window| bytes_match(values, mask, window, signature.fold))
+            });
+            *steps += tried;
+            if !found {
+                return false;
+            }
+        }
+    }
+    let first = signature.parts.0 as usize;
+    let mut check = Check {
+        pool,
+        text,
+        fold: signature.fold,
+        steps: 0,
+        memo,
+    };
+    // What comes before the anchor first, and what follows it only if that matched.
+    let matched = check
+        .left(&parts[..anchor_part], first, part_start)
+        .and_then(|start| {
+            check
+                .right(&parts[anchor_part + 1..], first + anchor_part + 1, part_end)
+                .map(|end| (start, end))
+        });
+    *steps += check.steps;
+    let Some((start, end)) = matched else {
         return false;
     };
     if signature.fullword && !on_word_boundaries(text, start, end) {
         return false;
     }
-    let offset = signature.offset;
-    if offset.base == Base::Anywhere {
-        return true;
+    starts.is_none_or(|starts| end <= text.len() && starts.contains(&start))
+}
+
+/// A gap that may end in this many places or more is not tried at each of them: only where the
+/// probe byte of what follows it is, found by `memchr`, and never twice at one place. A `*` used
+/// to be tried at each of up to a million places, with a comparison of what follows it at every
+/// one, and again for every candidate.
+const PROBED_GAP: usize = 32;
+
+/// How many bytes `memchr` searches for the cost of one step: it reads a vector at a time.
+const SEARCHED_PER_STEP: usize = 16;
+
+/// What searching after (or before) gaps has shown about one text: for the parts that follow a
+/// gap, a stretch of places they are known not to match at. Whether parts match at a place
+/// depends on nothing but the text, so this holds for every candidate in it. Candidates of one
+/// signature come in order through the text, and a `*` reaches a megabyte ahead, so without it
+/// each candidate searched again most of what the one before it had searched.
+#[derive(Default)]
+struct GapMemo {
+    /// By [`GapMemo::key`]: the first and last place of the stretch.
+    failed: HashMap<u64, (usize, usize)>,
+}
+
+impl GapMemo {
+    /// Names the parts that follow a gap by where the first of them is in the pool, or those
+    /// that come before one by where the last of them ends.
+    fn key(at: usize, before: bool) -> u64 {
+        ((at as u64) << 1) | u64::from(before)
     }
-    // The end of a file is unknown when only its start was read.
-    if matches!(offset.base, Base::FromEnd(_)) && (truncated || file_size as usize != text.len()) {
-        return false;
+
+    /// The places from `first` to `last` not known to fail, as up to two stretches in the order
+    /// they are tried: ascending, or descending when `backwards`.
+    fn unknown(
+        &self,
+        key: u64,
+        first: usize,
+        last: usize,
+        backwards: bool,
+    ) -> [Option<(usize, usize)>; 2] {
+        let Some(&(low, high)) = self
+            .failed
+            .get(&key)
+            .filter(|(low, high)| *low <= last && *high >= first)
+        else {
+            return [Some((first, last)), None];
+        };
+        let below = (low > first).then(|| (first, low - 1));
+        let above = (high < last).then(|| (high + 1, last));
+        if backwards {
+            [above, below]
+        } else {
+            [below, above]
+        }
     }
-    let Some(first) = layout.resolve(offset.base, text.len()) else {
-        return false;
+
+    /// Records that every place from `first` to `last` fails, joined to what was known if the two
+    /// touch.
+    fn fail(&mut self, key: u64, first: usize, last: usize) {
+        let joined = match self.failed.get(&key) {
+            Some(&(low, high))
+                if first <= high.saturating_add(1) && low <= last.saturating_add(1) =>
+            {
+                (low.min(first), high.max(last))
+            }
+            _ => (first, last),
+        };
+        self.failed.insert(key, joined);
+    }
+}
+
+/// How rare each byte value is in the programs, libraries and text files of a Windows install:
+/// how surprising it is after each other byte, summed. Larger is rarer.
+fn byte_rarity() -> &'static [u32; 256] {
+    static RARITY: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    RARITY.get_or_init(|| {
+        let mut rarity = [0u32; 256];
+        for (pair, surprisal) in BIGRAM_SURPRISAL.iter().enumerate() {
+            rarity[pair & 0xff] += u32::from(*surprisal);
+        }
+        rarity
+    })
+}
+
+/// The fixed byte of `values` least likely to turn up in a file, and where it is.
+fn rarest_fixed(values: &[u8], mask: Option<&[u8]>, fold: bool) -> Option<(usize, u8)> {
+    let rarity = byte_rarity();
+    // Searched for in either case, a letter is as common as its commoner case.
+    let rarity_of = |byte: u8| {
+        if fold {
+            rarity[usize::from(byte.to_ascii_lowercase())]
+                .min(rarity[usize::from(byte.to_ascii_uppercase())])
+        } else {
+            rarity[usize::from(byte)]
+        }
     };
-    end <= text.len() && (first..=first.saturating_add(offset.shift as usize)).contains(&start)
+    best_of(
+        values
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| mask.is_none_or(|mask| mask[*index] == 0xff))
+            .map(|(index, byte)| (index, *byte)),
+        |(_, byte)| rarity_of(byte) as f32,
+    )
+}
+
+/// The probe byte of what follows a gap: the rarest fixed byte of its first run of bytes, and how
+/// far it is from where that run starts. A byte placed beside the run takes up no text, so it is
+/// passed over; anything else gives no probe.
+fn probe_right(pool: &Pool, parts: &[Part], fold: bool) -> Option<(usize, u8)> {
+    for part in parts {
+        match *part {
+            Part::Near { .. } => continue,
+            Part::Bytes { start, len, wild } => {
+                let (values, mask) = pool.bytes_of(start, len, wild);
+                return rarest_fixed(values, mask, fold);
+            }
+            Part::Gap { .. } | Part::Choice { .. } => return None,
+        }
+    }
+    None
+}
+
+/// The probe byte of what comes before a gap: the rarest fixed byte of its last run of bytes, and
+/// how far back it is from where that run ends.
+fn probe_left(pool: &Pool, parts: &[Part], fold: bool) -> Option<(usize, u8)> {
+    for part in parts.iter().rev() {
+        match *part {
+            Part::Near { .. } => continue,
+            Part::Bytes { start, len, wild } => {
+                let (values, mask) = pool.bytes_of(start, len, wild);
+                return rarest_fixed(values, mask, fold)
+                    .map(|(index, byte)| (values.len() - index, byte));
+            }
+            Part::Gap { .. } | Part::Choice { .. } => return None,
+        }
+    }
+    None
+}
+
+/// The places in a text one byte is, in either case with `fold`, in order or `backwards`.
+enum Probes<'t> {
+    One(memchr::Memchr<'t>, bool),
+    Two(memchr::Memchr2<'t>, bool),
+}
+
+impl Iterator for Probes<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::One(found, false) => found.next(),
+            Self::One(found, true) => found.next_back(),
+            Self::Two(found, false) => found.next(),
+            Self::Two(found, true) => found.next_back(),
+        }
+    }
 }
 
 /// How many bytes a gap may skip, at most and at least.
@@ -3071,170 +3303,292 @@ fn gap_limits(min: u32, max: u32) -> (usize, usize) {
     (min as usize, max)
 }
 
-/// Matches `parts` forward from `position`; returns where the match ends.
-fn match_right(
-    pool: &Pool,
-    parts: &[Part],
-    text: &[u8],
-    position: usize,
-    steps: &mut usize,
+/// One candidate's check against the parts of its signature either side of the anchor.
+struct Check<'a, 'm> {
+    pool: &'a Pool,
+    text: &'a [u8],
+    /// ASCII letters match in either case.
     fold: bool,
-) -> Option<usize> {
-    let Some((first, rest)) = parts.split_first() else {
-        return Some(position);
-    };
-    match *first {
-        Part::Bytes { start, len, wild } => {
-            let (values, mask) = pool.bytes_of(start, len, wild);
-            *steps += values.len();
-            let end = position.checked_add(values.len())?;
-            if *steps > MAX_VERIFY_STEPS
-                || end > text.len()
-                || !bytes_match(values, mask, &text[position..end], fold)
-            {
-                return None;
-            }
-            match_right(pool, rest, text, end, steps, fold)
-        }
-        Part::Gap { min, max } => {
-            let (min, limit) = gap_limits(min, max);
-            for skip in min..=limit {
-                *steps += 1;
-                if *steps > MAX_VERIFY_STEPS || position + skip > text.len() {
-                    return None;
-                }
-                if let Some(end) = match_right(pool, rest, text, position + skip, steps, fold) {
-                    return Some(end);
-                }
-            }
-            None
-        }
-        Part::Choice {
-            start,
-            count,
-            negated: true,
-        } => {
-            *steps += usize::from(count);
-            if *steps > MAX_VERIFY_STEPS {
-                return None;
-            }
-            let width = none_of(pool, (start, count), text, position)?;
-            match_right(pool, rest, text, position + width, steps, fold)
-        }
-        Part::Choice { start, count, .. } => {
-            for (values, mask) in pool.alternatives(start, count) {
-                *steps += values.len();
-                if *steps > MAX_VERIFY_STEPS {
-                    return None;
-                }
-                let Some(window) = text.get(position..position + values.len()) else {
-                    continue;
-                };
-                if bytes_match(values, Some(mask), window, fold) {
-                    let end = position + values.len();
-                    if let Some(found) = match_right(pool, rest, text, end, steps, fold) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        }
-        Part::Near {
-            byte,
-            min,
-            max,
-            after,
-        } => {
-            *steps += usize::from(max - min) + 1;
-            if *steps > MAX_VERIFY_STEPS
-                || !near_holds(text, position, byte, (min, max), after, fold)
-            {
-                return None;
-            }
-            match_right(pool, rest, text, position, steps, fold)
-        }
-    }
+    /// What the check has cost so far; see [`MAX_VERIFY_STEPS`].
+    steps: usize,
+    memo: &'m mut GapMemo,
 }
 
-/// Matches `parts` backward from `end`; returns where the match starts.
-fn match_left(
-    pool: &Pool,
-    parts: &[Part],
-    text: &[u8],
-    end: usize,
-    steps: &mut usize,
-    fold: bool,
-) -> Option<usize> {
-    let Some((last, rest)) = parts.split_last() else {
-        return Some(end);
-    };
-    match *last {
-        Part::Bytes { start, len, wild } => {
-            let (values, mask) = pool.bytes_of(start, len, wild);
-            *steps += values.len();
-            let start = end.checked_sub(values.len())?;
-            if *steps > MAX_VERIFY_STEPS || !bytes_match(values, mask, &text[start..end], fold) {
-                return None;
-            }
-            match_left(pool, rest, text, start, steps, fold)
-        }
-        Part::Gap { min, max } => {
-            let (min, limit) = gap_limits(min, max);
-            for skip in min..=limit {
-                *steps += 1;
-                if *steps > MAX_VERIFY_STEPS {
+impl Check<'_, '_> {
+    fn spent(&self) -> bool {
+        self.steps > MAX_VERIFY_STEPS
+    }
+
+    /// Matches `parts`, the first of them at `at` in the pool, forward from `position`; returns
+    /// where the match ends.
+    fn right(&mut self, parts: &[Part], at: usize, position: usize) -> Option<usize> {
+        let (pool, text, fold) = (self.pool, self.text, self.fold);
+        let Some((first, rest)) = parts.split_first() else {
+            return Some(position);
+        };
+        match *first {
+            Part::Bytes { start, len, wild } => {
+                let (values, mask) = pool.bytes_of(start, len, wild);
+                self.steps += values.len();
+                let end = position.checked_add(values.len())?;
+                if self.spent()
+                    || end > text.len()
+                    || !bytes_match(values, mask, &text[position..end], fold)
+                {
                     return None;
                 }
-                let start = end.checked_sub(skip)?;
-                if let Some(found) = match_left(pool, rest, text, start, steps, fold) {
-                    return Some(found);
-                }
+                self.right(rest, at + 1, end)
             }
-            None
-        }
-        Part::Choice {
-            start,
-            count,
-            negated: true,
-        } => {
-            *steps += usize::from(count);
-            if *steps > MAX_VERIFY_STEPS {
-                return None;
-            }
-            let width = pool.alternatives(start, count).next()?.0.len();
-            let from = end.checked_sub(width)?;
-            none_of(pool, (start, count), text, from)?;
-            match_left(pool, rest, text, from, steps, fold)
-        }
-        Part::Choice { start, count, .. } => {
-            for (values, mask) in pool.alternatives(start, count) {
-                *steps += values.len();
-                if *steps > MAX_VERIFY_STEPS {
+            Part::Gap { min, max } => {
+                let (min, limit) = gap_limits(min, max);
+                // The gap may end anywhere from `first` to `last`, nearest first.
+                let first = position.checked_add(min)?;
+                let last = position.saturating_add(limit).min(text.len());
+                if first > last {
                     return None;
                 }
-                let Some(from) = end.checked_sub(values.len()) else {
-                    continue;
-                };
-                if bytes_match(values, Some(mask), &text[from..end], fold) {
-                    if let Some(found) = match_left(pool, rest, text, from, steps, fold) {
-                        return Some(found);
+                if last - first < PROBED_GAP {
+                    return self.each_place(rest, at + 1, first..=last);
+                }
+                let key = GapMemo::key(at + 1, false);
+                let probe = probe_right(pool, rest, fold);
+                for (from, to) in self
+                    .memo
+                    .unknown(key, first, last, false)
+                    .into_iter()
+                    .flatten()
+                {
+                    let found = match probe {
+                        // What follows a gap that ends at `end` has its probe byte at
+                        // `end + offset`.
+                        Some((offset, byte)) => {
+                            let haystack = from + offset..(to + offset + 1).min(text.len());
+                            self.each_probe(haystack, byte, false, |check, place| {
+                                check.right(rest, at + 1, place - offset)
+                            })
+                        }
+                        None => self.each_place(rest, at + 1, from..=to),
+                    };
+                    if found.is_some() || self.spent() {
+                        return found;
                     }
                 }
+                self.memo.fail(key, first, last);
+                None
             }
-            None
+            Part::Choice {
+                start,
+                count,
+                negated: true,
+            } => {
+                self.steps += usize::from(count);
+                if self.spent() {
+                    return None;
+                }
+                let width = none_of(pool, (start, count), text, position)?;
+                self.right(rest, at + 1, position + width)
+            }
+            Part::Choice { start, count, .. } => {
+                for (values, mask) in pool.alternatives(start, count) {
+                    self.steps += values.len();
+                    if self.spent() {
+                        return None;
+                    }
+                    let Some(window) = text.get(position..position + values.len()) else {
+                        continue;
+                    };
+                    if bytes_match(values, Some(mask), window, fold) {
+                        let end = position + values.len();
+                        if let Some(found) = self.right(rest, at + 1, end) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            Part::Near {
+                byte,
+                min,
+                max,
+                after,
+            } => {
+                self.steps += usize::from(max - min) + 1;
+                if self.spent() || !near_holds(text, position, byte, (min, max), after, fold) {
+                    return None;
+                }
+                self.right(rest, at + 1, position)
+            }
         }
-        Part::Near {
-            byte,
-            min,
-            max,
-            after,
-        } => {
-            *steps += usize::from(max - min) + 1;
-            if *steps > MAX_VERIFY_STEPS || !near_holds(text, end, byte, (min, max), after, fold) {
+    }
+
+    /// Matches `parts`, the first of them at `at` in the pool, backward from `end`; returns where
+    /// the match starts.
+    fn left(&mut self, parts: &[Part], at: usize, end: usize) -> Option<usize> {
+        let (pool, text, fold) = (self.pool, self.text, self.fold);
+        let Some((last, rest)) = parts.split_last() else {
+            return Some(end);
+        };
+        match *last {
+            Part::Bytes { start, len, wild } => {
+                let (values, mask) = pool.bytes_of(start, len, wild);
+                self.steps += values.len();
+                let start = end.checked_sub(values.len())?;
+                if self.spent() || !bytes_match(values, mask, &text[start..end], fold) {
+                    return None;
+                }
+                self.left(rest, at, start)
+            }
+            Part::Gap { min, max } => {
+                let (min, limit) = gap_limits(min, max);
+                // What comes before the gap may end anywhere from `nearest` back to `farthest`.
+                let nearest = end.checked_sub(min)?;
+                let farthest = end.saturating_sub(limit);
+                if nearest - farthest < PROBED_GAP {
+                    return self.each_place_back(rest, at, farthest, nearest);
+                }
+                let key = GapMemo::key(at + rest.len(), true);
+                let probe = probe_left(pool, rest, fold);
+                let stretches = self.memo.unknown(key, farthest, nearest, true);
+                for (from, to) in stretches.into_iter().flatten() {
+                    let found = match probe {
+                        // What comes before a gap and ends at `stop` has its probe byte at
+                        // `stop - offset`.
+                        Some((offset, byte)) => match to.checked_sub(offset) {
+                            Some(top) => {
+                                let haystack = from.saturating_sub(offset)..top + 1;
+                                self.each_probe(haystack, byte, true, |check, place| {
+                                    check.left(rest, at, place + offset)
+                                })
+                            }
+                            None => None,
+                        },
+                        None => self.each_place_back(rest, at, from, to),
+                    };
+                    if found.is_some() || self.spent() {
+                        return found;
+                    }
+                }
+                self.memo.fail(key, farthest, nearest);
+                None
+            }
+            Part::Choice {
+                start,
+                count,
+                negated: true,
+            } => {
+                self.steps += usize::from(count);
+                if self.spent() {
+                    return None;
+                }
+                let width = pool.alternatives(start, count).next()?.0.len();
+                let from = end.checked_sub(width)?;
+                none_of(pool, (start, count), text, from)?;
+                self.left(rest, at, from)
+            }
+            Part::Choice { start, count, .. } => {
+                for (values, mask) in pool.alternatives(start, count) {
+                    self.steps += values.len();
+                    if self.spent() {
+                        return None;
+                    }
+                    let Some(from) = end.checked_sub(values.len()) else {
+                        continue;
+                    };
+                    if bytes_match(values, Some(mask), &text[from..end], fold) {
+                        if let Some(found) = self.left(rest, at, from) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            Part::Near {
+                byte,
+                min,
+                max,
+                after,
+            } => {
+                self.steps += usize::from(max - min) + 1;
+                if self.spent() || !near_holds(text, end, byte, (min, max), after, fold) {
+                    return None;
+                }
+                self.left(rest, at, end)
+            }
+        }
+    }
+
+    /// Tries `parts` forward from each of `places` in turn, one step each.
+    fn each_place(
+        &mut self,
+        parts: &[Part],
+        at: usize,
+        places: std::ops::RangeInclusive<usize>,
+    ) -> Option<usize> {
+        for place in places {
+            self.steps += 1;
+            if self.spent() {
                 return None;
             }
-            match_left(pool, rest, text, end, steps, fold)
+            if let Some(found) = self.right(parts, at, place) {
+                return Some(found);
+            }
         }
+        None
+    }
+
+    /// Tries `parts` backward from each place from `last` down to `first`, one step each.
+    fn each_place_back(
+        &mut self,
+        parts: &[Part],
+        at: usize,
+        first: usize,
+        last: usize,
+    ) -> Option<usize> {
+        for place in (first..=last).rev() {
+            self.steps += 1;
+            if self.spent() {
+                return None;
+            }
+            if let Some(found) = self.left(parts, at, place) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Tries `try_at` at each place in `haystack` holding `byte`, in order or `backwards`, until
+    /// it gives an answer, counting the bytes searched as well as each place tried. `None` if no
+    /// place gives an answer, or the steps run out.
+    fn each_probe(
+        &mut self,
+        haystack: std::ops::Range<usize>,
+        byte: u8,
+        backwards: bool,
+        mut try_at: impl FnMut(&mut Self, usize) -> Option<usize>,
+    ) -> Option<usize> {
+        let text = self.text;
+        let searched = text.get(haystack.clone())?;
+        let (lower, upper) = (byte.to_ascii_lowercase(), byte.to_ascii_uppercase());
+        let places = if self.fold && lower != upper {
+            Probes::Two(memchr::memchr2_iter(lower, upper, searched), backwards)
+        } else {
+            Probes::One(memchr::memchr_iter(byte, searched), backwards)
+        };
+        // Where the search has got to.
+        let mut reached = if backwards { searched.len() } else { 0 };
+        for place in places {
+            self.steps += place.abs_diff(reached) / SEARCHED_PER_STEP + 1;
+            reached = place;
+            if self.spent() {
+                return None;
+            }
+            if let Some(found) = try_at(self, haystack.start + place) {
+                return Some(found);
+            }
+        }
+        let end = if backwards { 0 } else { searched.len() };
+        self.steps += end.abs_diff(reached) / SEARCHED_PER_STEP;
+        None
     }
 }
 
@@ -3257,7 +3611,7 @@ mod tests {
     }
 
     fn scan<'a>(set: &'a PatternSet, text: &[u8]) -> Option<&'a str> {
-        set.scan(text, text.len() as u64, false)
+        set.scan(text, text.len() as u64, false).found
     }
 
     const FAMILY: &str = "Win.Test.Family-1:0:*:deadbeef00112233";
@@ -3343,7 +3697,7 @@ mod tests {
         at_end.extend_from_slice(&[0x0b, 0xad, 0xc0, 0xde, 0x12, 0x34, 0x56, 0x78]);
         assert_eq!(scan(&set, &at_end), Some("Win.Test.End"));
         // Anchored to the end of a file whose end was not read: no verdict.
-        assert_eq!(set.scan(&at_end, 10_000, true), None);
+        assert_eq!(set.scan(&at_end, 10_000, true).found, None);
     }
 
     /// A PE whose single section starts at file offset 0x400, with its entry point 0x10 bytes in.
@@ -3572,11 +3926,11 @@ mod tests {
             0x88, 0x99,
         ]);
         assert_eq!(
-            set.scan(&text, text.len() as u64, false),
+            set.scan(&text, text.len() as u64, false).found,
             Some("Win.Test.Neg")
         );
         // Only the start was read, so the second piece might be in the part not read.
-        assert_eq!(set.scan(&text, text.len() as u64 + 100, true), None);
+        assert_eq!(set.scan(&text, text.len() as u64 + 100, true).found, None);
     }
 
     #[test]
@@ -4413,14 +4767,26 @@ mod tests {
         truncated: bool,
         split: Split,
     ) -> Option<&'a str> {
-        let (mut hits, mut verified) = (0, 0);
-        set.scan_counting(text, file_size, truncated, split, &mut hits, &mut verified)
+        let scanned = scan_within(set, text, file_size, truncated, split, MAX_SCAN_STEPS);
+        assert!(scanned.complete);
+        scanned.found
+    }
+
+    /// A scan that may spend at most `max_steps`.
+    fn scan_within<'a>(
+        set: &'a PatternSet,
+        text: &[u8],
+        file_size: u64,
+        truncated: bool,
+        split: Split,
+        max_steps: usize,
+    ) -> Scanned<'a> {
+        set.scan_counting(text, file_size, truncated, split, max_steps, &mut (0, 0))
     }
 
     /// What a scan must answer, worked out the plain way: every occurrence of every anchor,
     /// found by comparing it at every position, in order of where its order key starts and then
-    /// by anchor number; each checked against every signature behind it, with one cost count
-    /// for the whole scan.
+    /// by anchor number; each checked against every signature behind it, on its own budget.
     fn reference_scan<'a>(
         set: &'a PatternSet,
         text: &[u8],
@@ -4437,7 +4803,6 @@ mod tests {
             layout: &layout,
         };
         let occurrences = plain_occurrences(set, text, |_| true);
-        let mut steps = 0;
         let mut counts: Vec<u32> = vec![0; set.signatures.len()];
         for (_, group, start) in occurrences {
             for &index in anchors.signatures_of(group) {
@@ -4445,14 +4810,13 @@ mod tests {
                 if !applies[signature.target.index()] || (signature.piece && truncated) {
                     continue;
                 }
-                if verify(signature, &set.pool, &context, start, &mut steps) {
+                // A memo fresh for every candidate: whatever a scan's memo skips, this tries.
+                let mut memo = GapMemo::default();
+                if verify(signature, &set.pool, &context, start, &mut 0, &mut memo) {
                     if !signature.piece {
                         return Some(set.pool.name(signature.name));
                     }
                     counts[index as usize] += 1;
-                }
-                if steps > MAX_SCAN_STEPS {
-                    return None;
                 }
             }
         }
@@ -4500,7 +4864,13 @@ mod tests {
         truncated: bool,
     ) -> Option<&'a str> {
         let expected = reference_scan(set, text, file_size, truncated);
-        assert_eq!(set.scan(text, file_size, truncated), expected);
+        assert_eq!(
+            set.scan(text, file_size, truncated),
+            Scanned {
+                found: expected,
+                complete: true
+            }
+        );
         for split in SPLITS {
             assert_eq!(
                 scan_split(set, text, file_size, truncated, split),
@@ -4703,79 +5073,143 @@ mod tests {
         assert_eq!(agreed(&set, &text, 300, false), Some("Win.Test.One"));
     }
 
+    /// A signature each of whose candidates costs its whole budget in [`costly_filler`]: the `*`
+    /// is tried at every position up to its limit, and what follows it never matches.
+    const COSTLY: &str = "Win.Test.Costly:0:*:5a6b7c8d9eafb0c1*7777777777777777";
+    const COSTLY_ANCHOR: [u8; 8] = [0x5a, 0x6b, 0x7c, 0x8d, 0x9e, 0xaf, 0xb0, 0xc1];
+    const PAIR: &str = "Win.Test.Pair:0:*:0102030405060708{2}1112131415161718";
+    const PAIR_BYTES: [u8; 18] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 0x55, 0x55, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    ];
+
+    /// Runs of seven 0x77 and a zero: a run of eight 0x77 is tried for at every position and
+    /// found at none.
+    fn costly_filler(length: usize) -> Vec<u8> {
+        (0..length)
+            .map(|index| if index % 8 == 7 { 0 } else { 0x77 })
+            .collect()
+    }
+
+    fn plant(text: &mut [u8], at: usize, bytes: &[u8]) {
+        text[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// The most one candidate of the signature named `name` cost in `text`.
+    fn dearest_candidate(set: &PatternSet, text: &[u8], name: &str) -> u64 {
+        set.costliest_signatures(std::iter::once(text), usize::MAX)
+            .into_iter()
+            .find(|(found, ..)| found == name)
+            .map_or(0, |(.., most)| most)
+    }
+
     #[test]
-    fn the_verification_budget_runs_out_at_the_same_place_however_the_text_is_split() {
-        // One candidate of the first costs far more than the budget: a `*` followed to the end
-        // of the text. After it, a signature of more than one part can no longer match.
-        let (set, _) = set(&[
-            "Win.Test.Costly:0:*:5a6b7c8d9eafb0c1*0000000000000001",
-            "Win.Test.Pair:0:*:0102030405060708{2}1112131415161718",
-            "Win.Test.Single:0:*:a1a2a3a4a5a6a7a8",
-        ]);
-        let costly = [0x5a, 0x6b, 0x7c, 0x8d, 0x9e, 0xaf, 0xb0, 0xc1];
-        let pair = [
-            1, 2, 3, 4, 5, 6, 7, 8, 0x55, 0x55, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
-        ];
-        let single = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
-        let text_with = |plants: &[(usize, &[u8])]| {
-            let mut text = vec![0x77u8; 600_000];
-            for (at, bytes) in plants {
-                text[*at..*at + bytes.len()].copy_from_slice(bytes);
+    fn a_costly_candidate_does_not_blind_the_rest_of_the_scan() {
+        // The step budget used to be shared by the whole scan: once costly candidates had spent
+        // it, every signature of more than one part failed for the rest of the file, and a
+        // large program used it up within its first megabyte.
+        let (set, _) = set(&[COSTLY, PAIR]);
+        let mut text = costly_filler(1_500_000);
+        for at in [1000, 5000, 9000] {
+            plant(&mut text, at, &COSTLY_ANCHOR);
+        }
+        assert!(dearest_candidate(&set, &text, "Win.Test.Costly") > MAX_VERIFY_STEPS as u64);
+        plant(&mut text, 1_200_000, &PAIR_BYTES);
+        let size = text.len() as u64;
+        assert_eq!(agreed(&set, &text, size, false), Some("Win.Test.Pair"));
+
+        // Pieces of logical signatures, too.
+        let mut set = PatternSet::default();
+        let mut stats = PatternStats::default();
+        set.ingest(COSTLY, &mut stats);
+        set.ingest_logical(
+            "Win.Test.Logical;Target:0;0&1;a1a2a3a4a5a6a7a8{4}b1b2b3b4;c1c2c3c4c5c6c7c8",
+            &mut stats,
+        );
+        set.build();
+        assert_eq!(stats.loaded, 2);
+        let mut text = costly_filler(1_500_000);
+        for at in [1000, 5000, 9000] {
+            plant(&mut text, at, &COSTLY_ANCHOR);
+        }
+        plant(
+            &mut text,
+            1_100_000,
+            &[0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8],
+        );
+        plant(&mut text, 1_100_012, &[0xb1, 0xb2, 0xb3, 0xb4]);
+        plant(
+            &mut text,
+            1_300_000,
+            &[0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8],
+        );
+        assert_eq!(agreed(&set, &text, size, false), Some("Win.Test.Logical"));
+    }
+
+    #[test]
+    fn a_signature_of_several_parts_deep_in_a_large_file_is_found_on_every_thread() {
+        let (set, _) = set(&[COSTLY, PAIR]);
+        let mut text = costly_filler(PARALLEL_MIN_BYTES * 2);
+        for copy in 0..10 {
+            plant(&mut text, 4096 + copy * 50_000, &COSTLY_ANCHOR);
+        }
+        let deep = text.len() - 100_000;
+        plant(&mut text, deep, &PAIR_BYTES);
+        let size = text.len() as u64;
+        assert_eq!(
+            set.scan(&text, size, false),
+            Scanned {
+                found: Some("Win.Test.Pair"),
+                complete: true
             }
-            text
-        };
+        );
+        assert_eq!(set.scan(&text, size, false), set.scan(&text, size, false));
+    }
+
+    #[test]
+    fn a_file_too_costly_to_check_completely_says_so() {
+        let (set, _) = set(&[COSTLY, "Win.Test.Early:0:*:0102030405060708"]);
+        let mut text = costly_filler(1_200_000);
+        for copy in 0..20 {
+            plant(&mut text, 1000 + copy * 100, &COSTLY_ANCHOR);
+        }
+        let size = text.len() as u64;
+        // Room for about ten costly candidates, and there are twenty.
+        let limit = MAX_VERIFY_STEPS * 10;
         let splits = [
             SPLITS[0],
             Split {
                 chunk_bytes: 50_000,
                 threads: 3,
             },
-            Split {
-                chunk_bytes: 1 << 17,
-                threads: 2,
-            },
         ];
-        let check = |text: &[u8], expected: Option<&str>| {
-            assert_eq!(reference_scan(&set, text, 600_000, false), expected);
-            for split in splits {
-                assert_eq!(scan_split(&set, text, 600_000, false, split), expected);
+        for split in splits {
+            assert_eq!(
+                scan_within(&set, &text, size, false, split, limit),
+                Scanned {
+                    found: None,
+                    complete: false
+                },
+                "{split:?}"
+            );
+            // With room for them all, the same file is checked completely and is clean.
+            assert_eq!(
+                scan_within(&set, &text, size, false, split, MAX_SCAN_STEPS),
+                Scanned {
+                    found: None,
+                    complete: true
+                },
+                "{split:?}"
+            );
+        }
+        // What matched before the scan gave up is still reported.
+        plant(&mut text, 200, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            scan_within(&set, &text, size, false, SPLITS[0], limit),
+            Scanned {
+                found: Some("Win.Test.Early"),
+                complete: true
             }
-        };
-        // The pair before the costly candidate is found; after it, it is not, but a signature
-        // of one part still is.
-        check(
-            &text_with(&[(200, &pair), (1000, &costly), (400_000, &single)]),
-            Some("Win.Test.Pair"),
         );
-        check(
-            &text_with(&[(1000, &costly), (300_000, &pair), (400_000, &single)]),
-            Some("Win.Test.Single"),
-        );
-        check(&text_with(&[(1000, &costly), (300_000, &pair)]), None);
-        check(&text_with(&[(300_000, &pair)]), Some("Win.Test.Pair"));
-    }
-
-    #[test]
-    fn a_chunk_is_taken_as_walked_only_when_its_cost_stays_on_one_side_of_each_limit() {
-        let track = |base: usize, steps: usize| Track {
-            base,
-            steps,
-            limit: usize::MAX,
-            stop: None,
-            pieces: Vec::new(),
-        };
-        // Counting from zero: good while the true count stays within the budget.
-        assert!(track(0, 100).holds_after(0));
-        assert!(track(0, 100).holds_after(MAX_VERIFY_STEPS - 100));
-        assert!(!track(0, 100).holds_after(MAX_VERIFY_STEPS - 99));
-        assert!(!track(0, MAX_VERIFY_STEPS + 1).holds_after(0));
-        assert!(!track(0, 100).holds_after(MAX_VERIFY_STEPS + 1));
-        // Counting from past the budget: good for any true count past it, short of giving up.
-        let spent = MAX_VERIFY_STEPS + 1;
-        assert!(track(spent, spent + 100).holds_after(spent));
-        assert!(track(spent, spent + 100).holds_after(MAX_SCAN_STEPS - 100));
-        assert!(!track(spent, spent + 100).holds_after(MAX_SCAN_STEPS - 99));
-        assert!(!track(spent, spent).holds_after(MAX_VERIFY_STEPS));
     }
 
     #[test]
@@ -5005,5 +5439,266 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A check of `parts` on its own, with nothing known about the text.
+    fn check<'a>(
+        pool: &'a Pool,
+        text: &'a [u8],
+        fold: bool,
+        memo: &'a mut GapMemo,
+    ) -> Check<'a, 'a> {
+        Check {
+            pool,
+            text,
+            fold,
+            steps: 0,
+            memo,
+        }
+    }
+
+    /// [`Check::right`] the plain way: every place a gap could end is tried, and nothing is
+    /// counted.
+    fn plain_right(
+        pool: &Pool,
+        parts: &[Part],
+        text: &[u8],
+        position: usize,
+        fold: bool,
+    ) -> Option<usize> {
+        let Some((first, rest)) = parts.split_first() else {
+            return Some(position);
+        };
+        match *first {
+            Part::Gap { min, max } => {
+                let (min, limit) = gap_limits(min, max);
+                (min..=limit)
+                    .map(|skip| position + skip)
+                    .take_while(|end| *end <= text.len())
+                    .find_map(|end| plain_right(pool, rest, text, end, fold))
+            }
+            _ => {
+                // Everything but a gap is matched as a check matches it, one part at a time.
+                let mut memo = GapMemo::default();
+                let end = check(pool, text, fold, &mut memo).right(&parts[..1], 0, position)?;
+                plain_right(pool, rest, text, end, fold)
+            }
+        }
+    }
+
+    /// [`Check::left`] the plain way.
+    fn plain_left(
+        pool: &Pool,
+        parts: &[Part],
+        text: &[u8],
+        end: usize,
+        fold: bool,
+    ) -> Option<usize> {
+        let Some((last, rest)) = parts.split_last() else {
+            return Some(end);
+        };
+        match *last {
+            Part::Gap { min, max } => {
+                let (min, limit) = gap_limits(min, max);
+                (min..=limit)
+                    .map_while(|skip| end.checked_sub(skip))
+                    .find_map(|stop| plain_left(pool, rest, text, stop, fold))
+            }
+            _ => {
+                let mut memo = GapMemo::default();
+                let start =
+                    check(pool, text, fold, &mut memo).left(&parts[parts.len() - 1..], 0, end)?;
+                plain_left(pool, rest, text, start, fold)
+            }
+        }
+    }
+
+    #[test]
+    fn gaps_found_by_their_probe_byte_match_exactly_what_trying_every_place_matches() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        // A small alphabet, so the bytes after a gap turn up often, whole and in part.
+        let alphabet = b"aAbBcC\x00\x01\xff";
+        let pick = |next: &mut dyn FnMut(u64) -> u64| alphabet[next(9) as usize];
+        let gaps = ["*", "{40-90}", "{-60}", "{33-}", "{0-31}", "{2-5}"];
+        // How many candidates matched, and how many did not.
+        let mut outcomes = [0usize; 2];
+        for round in 0..60 {
+            let mut lines = Vec::new();
+            for number in 0..6 {
+                // An anchor of distinct bytes, then runs of bytes behind gaps on either side.
+                let mut hex = String::new();
+                for run in 0..1 + next(3) {
+                    if run > 0 || next(2) == 0 {
+                        for _ in 0..1 + next(4) {
+                            let byte = pick(&mut next);
+                            match next(6) {
+                                0 => hex.push_str("??"),
+                                1 => hex.push_str(&format!("{:x}?", byte >> 4)),
+                                _ => hex.push_str(&format!("{byte:02x}")),
+                            }
+                        }
+                        hex.push_str(gaps[next(gaps.len() as u64) as usize]);
+                    }
+                }
+                hex.push_str(&format!("d{number}e1f2a3b4c5d6"));
+                for _ in 0..next(3) {
+                    hex.push_str(gaps[next(gaps.len() as u64) as usize]);
+                    for _ in 0..1 + next(4) {
+                        let byte = pick(&mut next);
+                        if next(5) == 0 {
+                            hex.push_str("??");
+                        } else {
+                            hex.push_str(&format!("{byte:02x}"));
+                        }
+                    }
+                }
+                // Sometimes tied to a stretch of places near the start of the text.
+                let offset = match next(3) {
+                    0 => format!("{},{}", next(400), next(400)),
+                    _ => "*".to_owned(),
+                };
+                lines.push(format!("Win.Test.Probe{round}N{number}:0:{offset}:{hex}"));
+            }
+            let mut set = PatternSet::default();
+            let mut stats = PatternStats::default();
+            for line in &lines {
+                set.ingest(line, &mut stats);
+            }
+            // The same, case-insensitive, as pieces of logical signatures.
+            for line in &lines {
+                let (name, rest) = line.split_once(":0:").unwrap();
+                let (offset, hex) = rest.split_once(':').unwrap();
+                let piece = match offset {
+                    "*" => hex.to_owned(),
+                    offset => format!("{offset}:{hex}"),
+                };
+                set.ingest_logical(&format!("{name}L;Target:0;0;{piece}::i"), &mut stats);
+            }
+            set.build();
+            for _ in 0..4 {
+                let mut text: Vec<u8> = (0..next(3000)).map(|_| pick(&mut next)).collect();
+                for _ in 0..1 + next(8) {
+                    let at = next(text.len() as u64 + 1) as usize;
+                    let anchor = format!("d{}e1f2a3b4c5d6", next(6));
+                    text.splice(at..at, hex::decode(anchor).unwrap());
+                }
+                let layout = PeLayout::read(&text);
+                let context = Context {
+                    text: &text,
+                    file_size: text.len() as u64,
+                    truncated: false,
+                    layout: &layout,
+                };
+                let mut shared = GapMemo::default();
+                for (_, group, start) in plain_occurrences(&set, &text, |_| true) {
+                    for &index in set.anchors.as_ref().unwrap().signatures_of(group) {
+                        let signature = &set.signatures[index as usize];
+                        let parts = set.pool.parts(signature.parts);
+                        let anchor_part = usize::from(signature.anchor_part);
+                        let Some(part_start) =
+                            start.checked_sub(usize::from(signature.anchor_start))
+                        else {
+                            continue;
+                        };
+                        let mut memo = GapMemo::default();
+                        let Some(part_end) = check(&set.pool, &text, signature.fold, &mut memo)
+                            .right(&parts[anchor_part..=anchor_part], 0, part_start)
+                        else {
+                            continue;
+                        };
+                        let in_place = |start: usize| match signature.offset.base {
+                            Base::Anywhere => true,
+                            Base::Absolute(first) => {
+                                let first = first as usize;
+                                (first..=first + signature.offset.shift as usize).contains(&start)
+                            }
+                            other => unreachable!("{other:?}"),
+                        };
+                        let plain = plain_left(
+                            &set.pool,
+                            &parts[..anchor_part],
+                            &text,
+                            part_start,
+                            signature.fold,
+                        )
+                        .zip(plain_right(
+                            &set.pool,
+                            &parts[anchor_part + 1..],
+                            &text,
+                            part_end,
+                            signature.fold,
+                        ))
+                        .is_some_and(|(start, _)| in_place(start));
+                        outcomes[usize::from(plain)] += 1;
+                        // Alone, and after every candidate before it in the text, as in a scan.
+                        for memo in [&mut GapMemo::default(), &mut shared] {
+                            assert_eq!(
+                                verify(signature, &set.pool, &context, start, &mut 0, memo),
+                                plain,
+                                "{} at {start}",
+                                set.name_of(index)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(outcomes.iter().all(|count| *count > 200), "{outcomes:?}");
+    }
+
+    #[test]
+    fn what_follows_a_star_is_searched_for_once_however_many_candidates_reach_it() {
+        let (set, _) = set(&["Win.Test.Far:0:*:a0b1c2d3e4f50617*f8e9dacb"]);
+        let mut text = vec![0u8; 3 << 20];
+        let anchor = [0xa0, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5, 0x06, 0x17];
+        for copy in 0..100 {
+            plant(&mut text, copy * 10_000, &anchor);
+        }
+        // Within a `*`'s reach of the later candidates only.
+        let far = 1_500_000;
+        plant(&mut text, far, &[0xf8, 0xe9, 0xda, 0xcb]);
+        let layout = PeLayout::read(&text);
+        let context = Context {
+            text: &text,
+            file_size: text.len() as u64,
+            truncated: false,
+            layout: &layout,
+        };
+        let signature = &set.signatures[0];
+        let mut shared = GapMemo::default();
+        let (mut alone_steps, mut shared_steps) = (0, 0);
+        for copy in 0..100 {
+            let at = copy * 10_000;
+            let alone = verify(
+                signature,
+                &set.pool,
+                &context,
+                at,
+                &mut alone_steps,
+                &mut GapMemo::default(),
+            );
+            let remembered = verify(
+                signature,
+                &set.pool,
+                &context,
+                at,
+                &mut shared_steps,
+                &mut shared,
+            );
+            let reaches = at + anchor.len() + MAX_UNBOUNDED_GAP >= far;
+            assert_eq!((alone, remembered), (reaches, reaches), "{at}");
+        }
+        assert!(
+            shared_steps * 10 < alone_steps,
+            "{shared_steps} steps remembering, {alone_steps} alone"
+        );
+        let size = text.len() as u64;
+        assert_eq!(agreed(&set, &text, size, false), Some("Win.Test.Far"));
     }
 }

@@ -164,6 +164,8 @@ struct CorpusFileResult {
     sha256: Option<String>,
     file_size: u64,
     elapsed_micros: u64,
+    /// How much of the file the analysis covered (`Complete`, `PrefixOnly`, `TimedOut`, ...).
+    completeness: String,
     container_findings: usize,
     /// What scored, for anything not clean: `code (points): description`.
     reasons: Vec<String>,
@@ -224,7 +226,7 @@ fn corpus_evaluation_exit_code() -> Option<i32> {
 fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::path::Path) {
     use std::io::Read;
     const SAMPLE_BYTES: u64 = 64 * 1024 * 1024;
-    let (mut bytes_read, mut files, mut hits) = (0u64, 0usize, 0usize);
+    let (mut bytes_read, mut files, mut hits, mut incomplete) = (0u64, 0usize, 0usize, 0usize);
     let mut elapsed = std::time::Duration::ZERO;
     let files_in = || {
         walkdir::WalkDir::new(root)
@@ -246,13 +248,14 @@ fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::p
             continue;
         };
         let started = std::time::Instant::now();
-        if index
-            .evaluate_patterns(&sample, size, &[0; 32], None)
-            .is_some()
-        {
+        let outcome = index.evaluate_patterns(&sample, size, &[0; 32], None);
+        elapsed += started.elapsed();
+        if outcome.matched.is_some() {
             hits += 1;
         }
-        elapsed += started.elapsed();
+        if !outcome.complete {
+            incomplete += 1;
+        }
         bytes_read += sample.len() as u64;
         files += 1;
     }
@@ -260,7 +263,7 @@ fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::p
     let (anchors, checks) = index.pattern_work();
     let mib = bytes_read as f64 / (1024.0 * 1024.0);
     println!(
-        "Signature matcher alone: {:.1} MiB/s over {files} files ({hits} matched); {:.0} anchor hits and {:.0} full checks per MiB",
+        "Signature matcher alone: {:.1} MiB/s over {files} files ({hits} matched, {incomplete} not checked completely); {:.0} anchor hits and {:.0} full checks per MiB",
         mib / seconds,
         anchors as f64 / mib.max(f64::EPSILON),
         checks as f64 / mib.max(f64::EPSILON)
@@ -271,6 +274,12 @@ fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::p
         files_in().filter_map(|entry| read_sample(entry.path()).map(|(_, sample)| sample));
     for (anchor, occurrences, signatures, name) in index.hottest_anchors(samples, 15) {
         println!("  {occurrences:>9} x {signatures:<4} {anchor:<24} {name}");
+    }
+    println!("Costliest signatures to check (steps, candidates, most steps for one candidate):");
+    let samples =
+        files_in().filter_map(|entry| read_sample(entry.path()).map(|(_, sample)| sample));
+    for (name, candidates, steps, most) in index.costliest_signatures(samples, 15) {
+        println!("  {steps:>12} {candidates:>9} {most:>9}  {name}");
     }
 }
 
@@ -365,6 +374,7 @@ fn evaluate_corpus(
             sha256: report.sha256,
             file_size: report.file_size,
             elapsed_micros: report.elapsed.as_micros().min(u64::MAX as u128) as u64,
+            completeness: format!("{:?}", report.analysis_completeness),
             reasons: if verdict == "clean" {
                 Vec::new()
             } else {

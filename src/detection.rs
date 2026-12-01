@@ -184,35 +184,44 @@ impl DetectionEngine {
     /// The whole file digests are only trustworthy when the static engine hashed the complete
     /// file, so a missing `sha256` (which it omits for truncated reads) skips the lookup entirely
     /// rather than risking a match against a prefix.
+    ///
+    /// Returns the match, and whether the byte patterns were checked completely: see
+    /// [`record_pattern_give_up`].
     fn evaluate_native_index(
         &self,
         sample: &[u8],
         static_report: &ScanReport,
         declared_size: u64,
         whole_file_md5: Option<[u8; 16]>,
-    ) -> Option<IndexMatch> {
-        let sha256: [u8; 32] = static_report
+    ) -> (Option<IndexMatch>, bool) {
+        let Some(sha256) = static_report
             .sha256
             .as_deref()
             .and_then(|value| hex::decode(value).ok())
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())?;
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        else {
+            return (None, true);
+        };
 
         let md5_ref = whole_file_md5.as_ref();
-        self.native_index.read().ok().and_then(|index| {
-            // Section digests only mean anything for a PE, and parsing is skipped otherwise.
-            let sections = if matches!(
-                static_report.content_type,
-                ContentType::Pe32 | ContentType::Pe64 | ContentType::PeUnknown
-            ) {
-                index.section_digests(sample)
-            } else {
-                Vec::new()
-            };
-            index
-                .evaluate(&sha256, md5_ref, Some(declared_size), &sections)
-                // Hashes first, being exact; a byte pattern only when no hash recognised the file.
-                .or_else(|| index.evaluate_patterns(sample, declared_size, &sha256, md5_ref))
-        })
+        let Ok(index) = self.native_index.read() else {
+            return (None, true);
+        };
+        // Section digests only mean anything for a PE, and parsing is skipped otherwise.
+        let sections = if matches!(
+            static_report.content_type,
+            ContentType::Pe32 | ContentType::Pe64 | ContentType::PeUnknown
+        ) {
+            index.section_digests(sample)
+        } else {
+            Vec::new()
+        };
+        // Hashes first, being exact; a byte pattern only when no hash recognised the file.
+        if let Some(matched) = index.evaluate(&sha256, md5_ref, Some(declared_size), &sections) {
+            return (Some(matched), true);
+        }
+        let patterns = index.evaluate_patterns(sample, declared_size, &sha256, md5_ref);
+        (patterns.matched, patterns.complete)
     }
 
     pub fn builtin() -> Result<Self, String> {
@@ -329,10 +338,10 @@ impl DetectionEngine {
         let static_duration = static_start.elapsed();
 
         let native_index_start = Instant::now();
-        let native_index_match = spare_windows_own_files(
-            self.evaluate_native_index(&sample, &static_report, declared_size, digests.md5),
-            || crate::trust::microsoft_signed(file),
-        );
+        let (native_index_match, patterns_complete) =
+            self.evaluate_native_index(&sample, &static_report, declared_size, digests.md5);
+        let native_index_match =
+            spare_windows_own_files(native_index_match, || crate::trust::microsoft_signed(file));
         let native_index_duration = native_index_start.elapsed();
 
         let yara_start = Instant::now();
@@ -365,6 +374,7 @@ impl DetectionEngine {
 
         let mut report = cascade.resolve(started.elapsed());
         record_rule_failure(&mut report, rule_failure);
+        record_pattern_give_up(&mut report, patterns_complete);
         self.record_amsi_failure(&mut report);
         self.with_container_inspection(&sample, report, started, SystemAmsi::Consult)
     }
@@ -433,7 +443,7 @@ impl DetectionEngine {
         let static_duration = static_start.elapsed();
 
         let native_index_start = Instant::now();
-        let native_index_match = self.evaluate_native_index(
+        let (native_index_match, patterns_complete) = self.evaluate_native_index(
             bytes,
             &static_report,
             bytes.len() as u64,
@@ -473,6 +483,7 @@ impl DetectionEngine {
         };
         let mut report = cascade.resolve(started.elapsed());
         record_rule_failure(&mut report, rule_failure);
+        record_pattern_give_up(&mut report, patterns_complete);
         self.record_amsi_failure(&mut report);
         report
     }
@@ -1101,6 +1112,20 @@ fn record_rule_failure(report: &mut DetectionReport, failure: Option<String>) {
     if let Some(failure) = failure {
         report.analysis_completeness = crate::engine::AnalysisCompleteness::TimedOut;
         report.error.get_or_insert(failure);
+    }
+}
+
+/// Marks a report whose byte-pattern scan stopped before it had checked every candidate, because
+/// the file would have cost more than any file is allowed. Such a file was built to be slow, or is
+/// pathological; either way "no signature found" is not a finding, so its verdict is not cached
+/// as clean or taken as a complete analysis, and the next open or scan tries again.
+fn record_pattern_give_up(report: &mut DetectionReport, complete: bool) {
+    if !complete {
+        log::warn!(
+            "The signature scan of a {} byte file gave up before it was complete",
+            report.file_size
+        );
+        report.analysis_completeness = crate::engine::AnalysisCompleteness::TimedOut;
     }
 }
 

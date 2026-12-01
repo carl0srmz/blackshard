@@ -645,6 +645,7 @@ dependencies = [
  "hkdf 0.13.0",
  "log",
  "md-5 0.11.0",
+ "memchr",
  "num-bigint 0.5.1",
  "rand 0.10.3",
  "serde",
