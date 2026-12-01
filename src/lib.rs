@@ -41,6 +41,7 @@ pub mod service;
 pub mod service_log;
 pub mod shards;
 pub mod similarity;
+pub mod single_flight;
 pub mod trust;
 #[cfg(windows)]
 pub mod ui;

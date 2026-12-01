@@ -485,12 +485,27 @@ impl Drop for RealtimeProtection {
 
 pub(crate) struct WorkItem {
     pub port: HANDLE,
+    /// How the verdict is sent: [`reply_status`], but for tests, which have no driver.
+    pub answer: Replier,
     pub message: BlackshardMessage,
     /// Holds on-demand scans back until this request is answered and dropped.
     pub _in_flight: crate::scan_priority::RealtimeRequest,
     /// When the request was taken from the driver, which started waiting a moment before.
     pub received_at: std::time::Instant,
 }
+
+/// Sends a verdict for a request; see [`reply_status`].
+pub(crate) type Replier = fn(HANDLE, u64, DriverVerdict, u32) -> Result<(), i32>;
+
+/// How long a real-time request waits for a scan of the same file that is already running before
+/// it scans the file itself. Only a scan that hangs comes near it.
+const SHARED_SCAN_PATIENCE: Duration = Duration::from_secs(60);
+
+/// The real-time scans running, by the file version and definitions they judge; see
+/// `single_flight`.
+static SCANS_IN_FLIGHT: std::sync::LazyLock<
+    crate::single_flight::SingleFlight<(VerdictCacheKey, u64), DetectionReport>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// How long the driver waits for the verdict on a request of this kind before it lets the request
 /// through (`blackshard_driver.c`).
@@ -528,7 +543,7 @@ pub(crate) fn realtime_worker(
     // Requests come soonest deadline first; see `deadline_queue`.
     while let Some(item) = queue.take() {
         if stop.load(Ordering::Acquire) {
-            let _ = reply(
+            let _ = (item.answer)(
                 item.port,
                 item.message.header.message_id,
                 DriverVerdict::Allow,
@@ -567,7 +582,7 @@ pub(crate) fn realtime_worker(
             .map(|value| value.real_time_active() && !value.is_excluded(&openable_path))
             .unwrap_or(false);
         if !enabled {
-            let _ = reply(
+            let _ = (item.answer)(
                 item.port,
                 item.message.header.message_id,
                 DriverVerdict::Allow,
@@ -664,14 +679,34 @@ pub(crate) fn realtime_worker(
                         cached.to_report()
                     } else {
                         log::debug!("Real-time cache miss for {key:?}");
-                        let report = active_engine.scan_open_file(&file);
-                        // The key was read before the scan, which checks the file did not change
-                        // while it read it. Reading the key again after brackets the scan, so the
-                        // verdict is filed only under the version of the file it describes.
-                        if verdict_cache_key(&file, &identity, &notification) == key {
-                            if let Ok(mut cache) = verdict_cache.write() {
-                                cache.insert(key, CachedVerdict::from_report(&report, current_gen));
-                            }
+                        // Another request for this very version of the file, already being
+                        // scanned, gets that scan's answer rather than a second scan. An error
+                        // is not shared: it may be this handle's alone.
+                        let (report, shared) = SCANS_IN_FLIGHT.run(
+                            &(key.clone(), current_gen),
+                            SHARED_SCAN_PATIENCE,
+                            |report: &DetectionReport| report.verdict != DetectionVerdict::Error,
+                            || {
+                                let report = active_engine.scan_open_file(&file);
+                                // The key was read before the scan, which checks the file did not
+                                // change while it read it. Reading the key again after brackets
+                                // the scan, so the verdict is filed only under the version of the
+                                // file it describes.
+                                if verdict_cache_key(&file, &identity, &notification) == key {
+                                    if let Ok(mut cache) = verdict_cache.write() {
+                                        cache.insert(
+                                            key.clone(),
+                                            CachedVerdict::from_report(&report, current_gen),
+                                        );
+                                    }
+                                }
+                                report
+                            },
+                        );
+                        if shared {
+                            log::debug!(
+                                "Real-time verdict for {key:?} shared with a scan already running"
+                            );
                         }
                         report
                     }
@@ -730,7 +765,7 @@ pub(crate) fn realtime_worker(
             }
         }
         let driver_verdict = execution_driver_verdict(&report);
-        let reply_result = reply_status(
+        let reply_result = (item.answer)(
             item.port,
             item.message.header.message_id,
             driver_verdict,
@@ -2414,6 +2449,7 @@ pub(crate) fn freeze_programs_started_since(since: std::time::SystemTime) -> Fro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::ffi::OsStrExt;
 
     fn policy(image: &str, critical: bool, created_offset_ms: i64) -> Result<(), SpareReason> {
         let observed = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -2636,5 +2672,124 @@ mod tests {
         let mut report = DetectionReport::error("test", Duration::ZERO);
         report.execution_block_eligible = true;
         assert_eq!(execution_driver_verdict(&report), DriverVerdict::Block);
+    }
+
+    fn answered_late(_: HANDLE, _: u64, _: DriverVerdict, _: u32) -> Result<(), i32> {
+        Err(ERROR_FLT_NO_WAITER_FOR_REPLY)
+    }
+
+    fn answered_in_time(_: HANDLE, _: u64, _: DriverVerdict, _: u32) -> Result<(), i32> {
+        Ok(())
+    }
+
+    /// Drives a real-time worker, without a driver, through one open of a file the engine knows
+    /// by its digest, the driver answering as `answer` says. Returns what the worker decided and
+    /// recorded.
+    fn open_known_sample(
+        answer: Replier,
+    ) -> (RealtimeDecision, RealtimeCounters, Vec<SecurityEvent>, bool) {
+        use crate::engine::{ScanConfig, ScanEngine, SignatureDatabase};
+        let root = tempfile::tempdir().unwrap();
+        let sample = root.path().join("sample.bin");
+        let content =
+            b"blackshard real-time test sample, harmless: 8a51c32e9b07f46d13e85ab240991c7e";
+        std::fs::write(&sample, content).unwrap();
+        let digest = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(content))
+        };
+        let mut signatures = SignatureDatabase::empty();
+        signatures
+            .insert_sha256_hex(&digest, "Test.RealtimeSample", None)
+            .unwrap();
+        let engine = DetectionEngine::new(
+            ScanEngine::new(ScanConfig::default(), signatures).unwrap(),
+            crate::rules::RuleEngine::builtin().unwrap(),
+        );
+
+        let file_id = opened_file_identity(&File::open(&sample).unwrap())
+            .unwrap()
+            .file_id;
+        let mut message: BlackshardMessage = unsafe { mem::zeroed() };
+        let path: Vec<u16> = sample.as_os_str().encode_wide().collect();
+        message.notification.file_path[..path.len()].copy_from_slice(&path);
+        message.notification.path_length = path.len() as u32;
+        message.notification.operation = OPERATION_OPEN;
+        message.notification.file_id = file_id;
+        message.notification.content_generation = 1;
+        message.notification.process_id = std::process::id();
+
+        let queue = crate::deadline_queue::DeadlineQueue::new(4);
+        let consumer = queue.consumer();
+        let item = Box::new(WorkItem {
+            port: 0,
+            answer,
+            message,
+            _in_flight: crate::scan_priority::RealtimeRequest::begin(),
+            received_at: std::time::Instant::now(),
+        });
+        let deadline = item.deadline();
+        assert!(queue.try_push(item, deadline).is_ok());
+        queue.close();
+
+        let quarantine = Arc::new(QuarantineStore::new(root.path().join("quarantine")));
+        let history = Arc::new(EventHistory::new(root.path().join("history.jsonl")));
+        let (events, decisions) = mpsc::sync_channel(8);
+        let counters = Arc::new(Mutex::new(RealtimeCounters::default()));
+        let verdict_cache = VerdictCache::new(16);
+        realtime_worker(
+            consumer,
+            new_shared_detection_engine(engine),
+            Arc::clone(&quarantine),
+            Arc::clone(&history),
+            Arc::new(RwLock::new(Settings::default())),
+            events,
+            Arc::clone(&counters),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(RansomwareMonitor::default())),
+            Arc::new(Mutex::new(HashMap::new())),
+            verdict_cache,
+            Arc::new(AtomicU64::new(1)),
+        );
+        let decision = match decisions.try_recv() {
+            Ok(RealtimeEvent::Decision(decision)) => *decision,
+            other => panic!("no decision: {other:?}"),
+        };
+        let counters = counters.lock().unwrap().clone();
+        let recorded = history.recent(16).unwrap();
+        (decision, counters, recorded, sample.exists())
+    }
+
+    #[test]
+    fn a_detection_the_driver_stopped_waiting_for_is_still_quarantined() {
+        let _turn = crate::scan_priority::test_turn();
+        // The driver let the open through after its wait ran out: the reply finds no one waiting.
+        let (decision, counters, recorded, still_there) = open_known_sample(answered_late);
+        assert_eq!(decision.report.verdict, DetectionVerdict::Malicious);
+        assert!(!decision.block_reply_accepted);
+        let record = decision.quarantine.expect("quarantined after all");
+        assert_eq!(record.state, IsolationState::Isolated);
+        assert!(!still_there);
+        assert_eq!((counters.detected, counters.quarantined), (1, 1));
+        assert_eq!(counters.blocked_replies, 0);
+        assert!(recorded
+            .iter()
+            .any(|event| event.kind == EventKind::Quarantined));
+        assert!(recorded.iter().any(|event| {
+            event.kind == EventKind::Detection
+                && event.details.as_deref().is_some_and(|details| {
+                    details.contains("verdict came after the minifilter stopped waiting")
+                })
+        }));
+
+        // In time, the same file is blocked and quarantined, and no lateness is recorded.
+        let (decision, counters, recorded, still_there) = open_known_sample(answered_in_time);
+        assert!(decision.block_reply_accepted);
+        assert!(decision.quarantine.is_some() && !still_there);
+        assert_eq!(counters.blocked_replies, 1);
+        assert!(!recorded.iter().any(|event| event
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains("stopped waiting"))));
     }
 }

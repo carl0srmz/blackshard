@@ -5,11 +5,11 @@ use crate::history::{EventHistory, EventKind, SecurityEvent};
 use crate::quarantine::QuarantineStore;
 use crate::realtime::{
     hresult_text, interruptible_wait, missing_driver_features, notification_path,
-    query_driver_health, realtime_worker, reply, valid_notification, BlackshardMessage,
-    DriverVerdict, FilterConnectCommunicationPort, FilterGetMessage, ProtectionConnection,
-    RealtimeCounters, RealtimeEvent, SharedDetectionEngine, WorkItem, OPERATION_EXECUTE_SECTION,
-    OPERATION_IMAGE_LOAD, OPERATION_PROCESS_CREATE, OPERATION_PROTECTED_METADATA,
-    OPERATION_PROTECTED_WRITE,
+    query_driver_health, realtime_worker, reply, reply_status, valid_notification,
+    BlackshardMessage, DriverVerdict, FilterConnectCommunicationPort, FilterGetMessage,
+    ProtectionConnection, RealtimeCounters, RealtimeEvent, SharedDetectionEngine, WorkItem,
+    OPERATION_EXECUTE_SECTION, OPERATION_IMAGE_LOAD, OPERATION_PROCESS_CREATE,
+    OPERATION_PROTECTED_METADATA, OPERATION_PROTECTED_WRITE,
 };
 use crate::verdict_cache::VerdictCache;
 use std::collections::HashMap;
@@ -306,6 +306,7 @@ pub fn connection_loop(
             }
             let item = Box::new(WorkItem {
                 port: port_handle,
+                answer: reply_status,
                 message,
                 _in_flight: crate::scan_priority::RealtimeRequest::begin(),
                 received_at: Instant::now(),
@@ -398,6 +399,7 @@ mod tests {
         message.notification.operation = operation;
         Box::new(WorkItem {
             port: 0,
+            answer: |_, _, _, _| Ok(()),
             message,
             _in_flight: crate::scan_priority::RealtimeRequest::begin(),
             received_at: Instant::now(),

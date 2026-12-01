@@ -163,6 +163,15 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Requests for a file that is already being scanned wait for that scan's answer instead of
+  scanning it again. Starting a program asks about its file twice almost at once, and a DLL many
+  programs load at sign-in is asked about by each; every request missed the cache while the first
+  scan ran, so on a two-CPU machine both workers could spend themselves on one large file while
+  the requests behind them ran out of time. An answer is shared only for the same version of the
+  file under the same definitions, and a scan error is never shared.
+- The path that acts on a verdict the driver stopped waiting for is now tested end to end: a
+  real-time worker, driven without a driver through an open whose reply finds no one waiting,
+  still quarantines the file, records the detection as late, and counts no block.
 - Real-time requests are answered soonest deadline first instead of first come. The driver waits
   1.5 s for an open but 30 s for a DLL being mapped, and starting a program maps dozens of them,
   so opens queued behind a program start ran out of time while the DLLs had seconds to spare. A
