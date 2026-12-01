@@ -268,6 +268,21 @@ changes are listed here, newest first.
 - The UI opens without a console window.
 
 ### Changed
+- ClamAV body signatures are found 11 times as fast in large files, with identical verdicts:
+  the matcher alone reads 25 files of 18 to 172 MB at 656 MiB/s instead of 58 on a 12-core
+  machine (289 MiB/s on 2 cores, 172 on one), and a whole scan of them at 154 MiB/s instead of
+  51. A 60 MB .NET DLL takes 0.39 s instead of 1.22, a 57 MB Firefox `omni.ja` 0.56 s instead of
+  2.7, and the slowest 1% of those files 0.6 s instead of 2.8. A file of 4 MB or more is searched
+  in 1 MB chunks on every core at once, joined in order so the answer is the one a single pass
+  gives. There is a filter for each kind of file (PE, OLE2, ELF, Mach-O, anything else, each
+  whole or cut short), since nearly all logical signatures are for PEs: a font or an archive is
+  searched for 40,000 anchors, not a million, and a file cut short skips the pieces of logical
+  signatures it is never judged by. Anchors are filed by their bytes as written, not lowercased
+  (`55 8B EC 51`, a function's first instructions, looked rare as `u..q` and had 4,337 anchors
+  filed under it); UTF-16 text is filed by four letters instead of two; a key many anchors share
+  is searched rather than compared entry by entry; and the filter tests three bits per position
+  and looks up a block of positions at once, so their cache misses overlap. Loading takes 0.25 s
+  longer (2.35 s), and 30 MB more at its peak; the loaded index is the same size.
 - The ClamAV database loads in 2.3 s instead of 12 s, and the service needs 460 MB instead of
   770 MB once it has (peak 505 MB instead of 885 MB), with identical verdicts. Database files are
   read in 32 MB batches parsed on every core at once, each merged while the next is parsed; hex,

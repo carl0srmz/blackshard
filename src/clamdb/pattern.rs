@@ -15,9 +15,11 @@
 //! at.
 //!
 //! Matching is two stage. Every signature contributes its least predictable run of fixed bytes,
-//! its anchor, to one cache-sized prefilter that finds candidates in a single pass; only a
-//! candidate is checked against the whole signature. A signature with no fixed run of at least [`MIN_ANCHOR`] bytes, or
-//! fewer than [`MIN_FIXED_BYTES`] fixed bytes in all, is too weak to convict on and is skipped.
+//! its anchor, to a cache-sized prefilter for each kind of file that finds candidates in a single
+//! pass; only a candidate is checked against the whole signature. A long file is cut into chunks
+//! searched on several threads at once, with the same result as one pass. A signature with no
+//! fixed run of at least [`MIN_ANCHOR`] bytes, or fewer than [`MIN_FIXED_BYTES`] fixed bytes in
+//! all, is too weak to convict on and is skipped.
 
 use super::logical::Expr;
 use std::collections::HashMap;
@@ -740,37 +742,119 @@ pub struct PatternSet {
     verifications: AtomicU64,
 }
 
+/// The kinds of file recognised by how they begin: a file is at most one of them, so a signature
+/// for another of them can never apply to it. A filter is built for each, and one for files that
+/// are none of them.
+const KIND_TARGETS: [Target; 4] = [Target::Pe, Target::Ole2, Target::Elf, Target::MachO];
+const KINDS: usize = KIND_TARGETS.len() + 1;
+/// One filter for each kind, whole or truncated: a truncated file is never judged by logical
+/// signatures, so their pieces need not be looked for in it.
+const CLASSES: usize = KINDS * 2;
+
+/// Which of the [`CLASSES`] a file is in, given the targets that apply to it.
+fn class_of(applies: &[bool; Target::ALL.len()], truncated: bool) -> usize {
+    let kind = KIND_TARGETS
+        .iter()
+        .position(|target| applies[target.index()])
+        .map_or(0, |index| index + 1);
+    kind * 2 + usize::from(truncated)
+}
+
+/// A bit for each class whose files `signature` can apply to.
+fn classes_of(signature: &Signature) -> u16 {
+    let mut classes = 0u16;
+    for kind in 0..KINDS {
+        // Any other target (a PDF is recognised by text near the start) can be in any kind of
+        // file.
+        let possible = match KIND_TARGETS
+            .iter()
+            .position(|target| *target == signature.target)
+        {
+            Some(index) => kind == index + 1,
+            None => true,
+        };
+        if possible {
+            classes |= 1 << (kind * 2);
+            if !signature.piece {
+                classes |= 1 << (kind * 2 + 1);
+            }
+        }
+    }
+    classes
+}
+
 /// Every anchor, and which signatures each one belongs to, behind a filter that answers in one
-/// bit read for nearly every position of a file.
+/// word read for nearly every position of a file.
 ///
 /// The Aho-Corasick automaton this replaces held about a million anchors in some 900 MB, and
 /// walking it cost a cache miss for nearly every byte scanned. Instead each anchor is filed under
-/// its least predictable four bytes, and a position's next four bytes, lowercased, are hashed into a
-/// bitmap; only where a bit is set are the anchors filed under those bytes looked up and compared
-/// whole. Anchors are lowercased, and so is the text, a word at a time as it is read, so a scan
-/// copies nothing.
+/// a key, four of its bytes, and a position's next four bytes, lowercased, are hashed into a small
+/// Bloom filter; only where it says yes are the anchors filed under those bytes looked up and
+/// compared whole. Anchors are lowercased, and so is the text, a word at a time as it is read, so a
+/// scan copies nothing. Four bytes of UTF-16 text are only two letters, too common to file
+/// anything under, so an anchor of UTF-16 text is filed under four letters instead, eight bytes
+/// apart, looked for only where the text is UTF-16.
+///
+/// Most signatures are for one kind of file (nearly all logical signatures are for PEs), so there
+/// is a filter for each kind of file, holding only the anchors that can matter in it: a font or an
+/// archive is scanned against some forty thousand anchors rather than a million.
 struct Anchors {
-    /// Every distinct anchor's bytes, lowercased, end to end.
-    bytes: Vec<u8>,
-    /// Where each anchor is in `bytes`: `(start, length)`, by anchor number.
-    spans: Vec<(u32, u32)>,
     /// The signatures behind anchor `n` are `members[member_starts[n]..member_starts[n + 1]]`.
     member_starts: Vec<u32>,
     members: Vec<u32>,
-    /// One bit per hash of a key some anchor is filed under.
-    bitmap: Vec<u64>,
-    bitmap_shift: u32,
-    /// Open-addressed: `(key, first index into by_key, count)`; a count of 0 is an empty slot.
-    table: Vec<(u32, u32, u32)>,
-    table_mask: usize,
-    /// `(anchor number, where the key starts inside the anchor)`, grouped by key.
-    by_key: Vec<(u32, u32)>,
+    /// By [`class_of`].
+    filters: Vec<Filter>,
 }
+
+/// The anchors that matter in one class of file, by narrow and by wide key.
+struct Filter {
+    narrow: Table,
+    wide: Table,
+}
+
+/// Anchors by key.
+struct Table {
+    /// Three bits in one word for each key some anchor is filed under.
+    bloom: Vec<u64>,
+    bloom_shift: u32,
+    /// The anchors whose key hashes to bucket `b` are `entries[starts[b]..starts[b + 1]]`, by
+    /// key.
+    starts: Vec<u32>,
+    bucket_shift: u32,
+    entries: Vec<Entry>,
+}
+
+/// One anchor under its key, with its bytes at hand: finding a candidate costs one bucket and
+/// one entry read, not a chain of them.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(32))]
+struct Entry {
+    /// The anchor, lowercased, zero padded.
+    bytes: [u64; 2],
+    key: u32,
+    /// The anchor's number.
+    group: u32,
+    /// Where the key starts inside the anchor.
+    offset: u8,
+    /// Where the order key starts inside the anchor; see [`Filter::for_each_match`].
+    order: u8,
+    len: u8,
+    /// On the first of a run of entries with one key, offset and length, sorted by their
+    /// bytes: how many there are.
+    run: u16,
+}
+
+/// A run of entries this long is searched rather than compared one by one.
+const SEARCHED_RUN: usize = 8;
 
 /// The four bytes at `text[at..]`, little-endian, with ASCII letters lowercased.
 #[inline(always)]
 fn lowered_prefix(text: &[u8], at: usize) -> u32 {
-    let word = u32::from_le_bytes([text[at], text[at + 1], text[at + 2], text[at + 3]]);
+    let word = u32::from_le_bytes(
+        text[at..at + 4]
+            .try_into()
+            .expect("a slice of four bytes is four bytes"),
+    );
     // Each byte in 'A'..='Z' gets 0x20 added, all four at once.
     let low_bits = word & 0x7f7f_7f7f;
     let at_least_a = low_bits.wrapping_add(0x3f3f_3f3f); // 0x80 - b'A', per byte
@@ -779,133 +863,591 @@ fn lowered_prefix(text: &[u8], at: usize) -> u32 {
     word | (upper >> 2)
 }
 
+/// [`lowered_prefix`] for eight bytes.
 #[inline(always)]
-fn key_hash(key: u32) -> u32 {
-    key.wrapping_mul(0x9e37_79b1)
+fn lowered_u64(word: u64) -> u64 {
+    let low_bits = word & 0x7f7f_7f7f_7f7f_7f7f;
+    let at_least_a = low_bits.wrapping_add(0x3f3f_3f3f_3f3f_3f3f);
+    let past_z = low_bits.wrapping_add(0x2525_2525_2525_2525);
+    let upper = at_least_a & !past_z & !word & 0x8080_8080_8080_8080;
+    word | (upper >> 2)
+}
+
+/// The odd bytes of eight bytes of UTF-16 text, which are zero for ASCII letters.
+const WIDE_ZEROS: u64 = 0xff00_ff00_ff00_ff00;
+
+/// The even bytes of `word`, which as UTF-16 text are its letters.
+#[inline(always)]
+fn wide_key_of(word: u64) -> u32 {
+    (word & 0xff | (word >> 8) & 0xff00 | (word >> 16) & 0xff_0000 | (word >> 24) & 0xff00_0000)
+        as u32
+}
+
+/// The wide key of the eight bytes at `text[at..]`, lowercased: its letters, if it is UTF-16
+/// text, its odd bytes all zero.
+fn wide_key(text: &[u8], at: usize) -> Option<u32> {
+    let word = u64::from_le_bytes(text.get(at..at + 8)?.try_into().ok()?);
+    (word & WIDE_ZEROS == 0).then(|| wide_key_of(lowered_u64(word)))
+}
+
+/// Every bit of the product's upper half depends on every bit of the key.
+#[inline(always)]
+fn key_hash(key: u32) -> u64 {
+    u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The three bits a key sets in its Bloom word. Three let far fewer positions through than one
+/// bit would, and are read with the same single memory access.
+#[inline(always)]
+fn bloom_bits(hash: u64) -> u64 {
+    (1 << ((hash >> 26) & 63)) | (1 << ((hash >> 32) & 63)) | (1 << ((hash >> 38) & 63))
+}
+
+/// Which bytes of each half of an [`Entry`]'s bytes an anchor of each length uses.
+const LENGTH_MASKS: [[u64; 2]; MAX_ANCHOR + 1] = {
+    let mut masks = [[0u64; 2]; MAX_ANCHOR + 1];
+    let mut length = 0;
+    while length <= MAX_ANCHOR {
+        let low = if length >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (length * 8)) - 1
+        };
+        let high = if length >= 16 {
+            u64::MAX
+        } else if length > 8 {
+            (1u64 << ((length - 8) * 8)) - 1
+        } else {
+            0
+        };
+        masks[length] = [low, high];
+        length += 1;
+    }
+    masks
+};
+
+impl Entry {
+    /// Whether the anchor is at `text[start..]`, ignoring ASCII case.
+    #[inline(always)]
+    fn found_at(&self, text: &[u8], start: usize) -> bool {
+        let len = usize::from(self.len);
+        if let Some(window) = text.get(start..start + 16) {
+            let [low_mask, high_mask] = LENGTH_MASKS[len];
+            let low = u64::from_le_bytes(window[..8].try_into().expect("eight bytes"));
+            let high = u64::from_le_bytes(window[8..].try_into().expect("eight bytes"));
+            ((lowered_u64(low) ^ self.bytes[0]) & low_mask)
+                | ((lowered_u64(high) ^ self.bytes[1]) & high_mask)
+                == 0
+        } else {
+            let anchor = self.anchor();
+            text.get(start..start + len)
+                .is_some_and(|window| window.eq_ignore_ascii_case(&anchor[..len]))
+        }
+    }
+
+    /// The anchor's bytes, zero padded to sixteen.
+    fn anchor(&self) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&self.bytes[0].to_le_bytes());
+        bytes[8..].copy_from_slice(&self.bytes[1].to_le_bytes());
+        bytes
+    }
+}
+
+/// How many positions a scan takes at a time; see [`Filter::for_each_match`].
+const SCAN_BLOCK: usize = 64;
+
+/// About this many bits of Bloom filter for each key.
+const BLOOM_BITS_PER_KEY: usize = 16;
+
+/// How far an anchor's key may be from its order key: each is at most eight bytes inside its at
+/// most [`MAX_ANCHOR`] bytes.
+const KEY_SLACK: usize = MAX_ANCHOR - MIN_ANCHOR;
+
+/// Where an anchor is filed: under `key`, narrow or wide, found at `offset` in it; and where its
+/// order key is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Filing {
+    wide: bool,
+    key: u32,
+    group: u32,
+    offset: u8,
+    order: u8,
+}
+
+impl Table {
+    /// `filings` are sorted by key.
+    fn build<'a>(filings: impl Iterator<Item = &'a Filing> + Clone, anchors: &[Entry]) -> Self {
+        let mut keys = 0usize;
+        let mut previous = None;
+        for filing in filings.clone() {
+            if previous != Some(filing.key) {
+                keys += 1;
+                previous = Some(filing.key);
+            }
+        }
+        let bloom_size = (keys * BLOOM_BITS_PER_KEY)
+            .next_power_of_two()
+            .clamp(1 << 12, 1 << 24);
+        let bloom_words = bloom_size / 64;
+        let bloom_shift = 64 - bloom_words.trailing_zeros();
+        let buckets = keys.next_power_of_two().max(16);
+        let bucket_shift = 64 - buckets.trailing_zeros();
+        let mut bloom = vec![0u64; bloom_words];
+        let mut starts = vec![0u32; buckets + 1];
+        for filing in filings.clone() {
+            let hash = key_hash(filing.key);
+            bloom[(hash >> bloom_shift) as usize] |= bloom_bits(hash);
+            starts[(hash >> bucket_shift) as usize + 1] += 1;
+        }
+        for index in 1..starts.len() {
+            starts[index] += starts[index - 1];
+        }
+        // Placed in key order within each bucket, so equal keys stay together.
+        let mut next = starts.clone();
+        let mut entries = vec![Entry::default(); starts[buckets] as usize];
+        for filing in filings {
+            let slot = &mut next[(key_hash(filing.key) >> bucket_shift) as usize];
+            entries[*slot as usize] = Entry {
+                key: filing.key,
+                offset: filing.offset,
+                order: filing.order,
+                ..anchors[filing.group as usize]
+            };
+            *slot += 1;
+        }
+        // Within a bucket, anchors under one key and at one place in it are sorted by their
+        // bytes, so a crowded key is searched rather than compared entry by entry.
+        let sort_key = |entry: &Entry| {
+            (
+                entry.key,
+                entry.offset,
+                entry.len,
+                entry.bytes[1],
+                entry.bytes[0],
+            )
+        };
+        for bucket in 0..buckets {
+            let slice = &mut entries[starts[bucket] as usize..starts[bucket + 1] as usize];
+            slice.sort_unstable_by_key(sort_key);
+            let mut first = 0;
+            while first < slice.len() {
+                let head = &slice[first];
+                let same = slice[first..]
+                    .iter()
+                    .take(usize::from(u16::MAX))
+                    .take_while(|entry| {
+                        (entry.key, entry.offset, entry.len) == (head.key, head.offset, head.len)
+                    })
+                    .count();
+                slice[first].run = same as u16;
+                first += same;
+            }
+        }
+        Self {
+            bloom,
+            bloom_shift,
+            starts,
+            bucket_shift,
+            entries,
+        }
+    }
+
+    /// Whether some key with this [`key_hash`] may be filed here.
+    #[inline(always)]
+    fn may_hold(&self, hash: u64) -> bool {
+        let wanted = bloom_bits(hash);
+        self.bloom[(hash >> self.bloom_shift) as usize] & wanted == wanted
+    }
+
+    /// Where in `entries` the keys with this [`key_hash`] are.
+    #[inline(always)]
+    fn bucket(&self, hash: u64) -> (usize, usize) {
+        let bucket = (hash >> self.bucket_shift) as usize;
+        (
+            self.starts[bucket] as usize,
+            self.starts[bucket + 1] as usize,
+        )
+    }
+
+    /// Adds to `waiting` each anchor filed under `key` among `entries[index..last]`, its bucket,
+    /// that is at `text[at - offset..]` and whose order key is in `positions`.
+    #[inline(never)]
+    fn look_up(
+        &self,
+        key: u32,
+        (mut index, last): (usize, usize),
+        text: &[u8],
+        at: usize,
+        positions: &std::ops::Range<usize>,
+        waiting: &mut Vec<(usize, u32, usize)>,
+    ) {
+        let mut report = |entry: &Entry, start: usize| {
+            let order = start + usize::from(entry.order);
+            if positions.contains(&order) {
+                waiting.push((order, entry.group, start));
+            }
+        };
+        while index < last {
+            let head = &self.entries[index];
+            let run = &self.entries[index..index + usize::from(head.run)];
+            index += run.len();
+            if head.key != key {
+                continue;
+            }
+            let Some(start) = at.checked_sub(usize::from(head.offset)) else {
+                continue;
+            };
+            match text.get(start..start + 16) {
+                Some(window) if run.len() >= SEARCHED_RUN => {
+                    let [low_mask, high_mask] = LENGTH_MASKS[usize::from(head.len)];
+                    let low = u64::from_le_bytes(window[..8].try_into().expect("eight bytes"));
+                    let high = u64::from_le_bytes(window[8..].try_into().expect("eight bytes"));
+                    let wanted = (lowered_u64(high) & high_mask, lowered_u64(low) & low_mask);
+                    let at_or_after =
+                        run.partition_point(|entry| (entry.bytes[1], entry.bytes[0]) < wanted);
+                    if let Some(entry) = run.get(at_or_after) {
+                        if (entry.bytes[1], entry.bytes[0]) == wanted {
+                            report(entry, start);
+                        }
+                    }
+                }
+                _ => {
+                    for entry in run {
+                        if entry.found_at(text, start) {
+                            report(entry, start);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Filter {
+    /// `filings` is where every anchor is filed, sorted; only anchors `keep` says yes to are
+    /// filed here.
+    fn build(filings: &[Filing], anchors: &[Entry], keep: impl Fn(u32) -> bool) -> Self {
+        let keep = &keep;
+        let kept = |wide: bool| {
+            filings
+                .iter()
+                .filter(move |filing| filing.wide == wide && keep(filing.group))
+        };
+        Self {
+            narrow: Table::build(kept(false), anchors),
+            wide: Table::build(kept(true), anchors),
+        }
+    }
+
+    /// Calls `found(anchor number, start)` for every occurrence of every anchor in `text` whose
+    /// order key starts in `positions`, ignoring ASCII case, until it returns `false`. Returns
+    /// whether it ran to the end.
+    ///
+    /// Occurrences are reported by where their order key starts, then by anchor number, whatever
+    /// key they are looked up by. That order decides which signature is reported when several
+    /// match, and which are checked before the verification budget runs out, so it stays what it
+    /// was when each anchor was looked up by its order key. Looked up by another key, an
+    /// occurrence is found up to [`KEY_SLACK`] positions early or late, so it waits until no
+    /// occurrence yet to be found could come before it.
+    #[inline(never)]
+    fn for_each_match<F: FnMut(usize, usize) -> bool>(
+        &self,
+        text: &[u8],
+        positions: std::ops::Range<usize>,
+        mut found: F,
+    ) -> bool {
+        let last = text.len().saturating_sub(MIN_ANCHOR - 1);
+        let end = positions.end.saturating_add(KEY_SLACK).min(last);
+        // `(order key position, anchor number, start)`, not yet reported.
+        let mut waiting: Vec<(usize, u32, usize)> = Vec::new();
+        let mut report = |waiting: &mut Vec<(usize, u32, usize)>, before: usize| -> bool {
+            waiting.sort_unstable();
+            let ready = waiting.partition_point(|&(order, ..)| order < before);
+            for (_, group, start) in waiting.drain(..ready) {
+                if !found(group as usize, start) {
+                    return false;
+                }
+            }
+            true
+        };
+        // Positions are taken a block at a time: first every position the Bloom filters let
+        // through, then the bucket of each, then the anchors in each. A bucket is a cache miss
+        // more often than not, and asked for together, their misses overlap.
+        let mut candidates: Vec<(usize, u32, &Table, (usize, usize))> = Vec::new();
+        let mut block = positions.start.saturating_sub(KEY_SLACK);
+        while block < end {
+            let block_end = (block + SCAN_BLOCK).min(end);
+            candidates.clear();
+            for at in block..block_end {
+                let key = lowered_prefix(text, at);
+                let hash = key_hash(key);
+                if self.narrow.may_hold(hash) {
+                    candidates.push((at, key, &self.narrow, self.narrow.bucket(hash)));
+                }
+                // Its second and fourth bytes zero: perhaps UTF-16 text.
+                if key & 0xff00_ff00 == 0 {
+                    if let Some(key) = wide_key(text, at) {
+                        let hash = key_hash(key);
+                        if self.wide.may_hold(hash) {
+                            candidates.push((at, key, &self.wide, self.wide.bucket(hash)));
+                        }
+                    }
+                }
+            }
+            for &(_, _, table, (first, last)) in &candidates {
+                if first < last {
+                    std::hint::black_box(table.entries[first].key);
+                }
+            }
+            for &(at, key, table, bucket) in &candidates {
+                // Anything found from here on has its order key at `at - KEY_SLACK` or later.
+                if !waiting.is_empty() && !report(&mut waiting, at.saturating_sub(KEY_SLACK)) {
+                    return false;
+                }
+                table.look_up(key, bucket, text, at, &positions, &mut waiting);
+            }
+            block = block_end;
+        }
+        report(&mut waiting, usize::MAX)
+    }
+}
+
+/// `count` values made by `make`, on as many threads as there are cores.
+fn parallel_map<T: Send>(count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let per_thread = count.div_ceil(parallelism()).max(1 << 14);
+    std::thread::scope(|scope| {
+        let make = &make;
+        let running: Vec<_> = (0..count)
+            .step_by(per_thread)
+            .map(|first| {
+                let last = (first + per_thread).min(count);
+                scope.spawn(move || (first..last).map(make).collect::<Vec<_>>())
+            })
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// Hashes a key with one multiplication: the map that counts how many anchors share each key
+/// holds a million of them, and the standard hasher made counting them a slow step of a build.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29);
+    }
+}
+
+/// The first of the best of `candidates`, by `score`.
+fn best_of<T: Copy>(candidates: impl Iterator<Item = T>, score: impl Fn(T) -> f32) -> Option<T> {
+    let mut best: Option<(f32, T)> = None;
+    for candidate in candidates {
+        let score = score(candidate);
+        if best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// A key an anchor could be filed under: narrow at `offset`, or wide, the eight bytes at
+/// `offset` being UTF-16 text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Window {
+    wide: bool,
+    offset: usize,
+}
+
+impl Window {
+    /// Every window of `anchor`, lowercased.
+    fn all(anchor: &[u8]) -> impl Iterator<Item = Self> + '_ {
+        let narrow = (0..=anchor.len() - MIN_ANCHOR).map(|offset| Self {
+            wide: false,
+            offset,
+        });
+        let wide = (0..=anchor.len().saturating_sub(8))
+            .filter(|&offset| wide_key(anchor, offset).is_some())
+            .map(|offset| Self { wide: true, offset });
+        narrow.chain(wide)
+    }
+
+    fn key(self, lowered: &[u8]) -> u32 {
+        if self.wide {
+            wide_key(lowered, self.offset).expect("a wide window is UTF-16")
+        } else {
+            lowered_prefix(lowered, self.offset)
+        }
+    }
+
+    /// How unlikely the window is to turn up in a file, as `original` spells it.
+    fn score(self, original: &[u8]) -> f32 {
+        let width = if self.wide { 8 } else { MIN_ANCHOR };
+        window_score(&original[self.offset..self.offset + width])
+    }
 }
 
 impl Anchors {
     /// `None` when there are no anchors. Signature `n`'s anchor, lowercased, is
-    /// `text[spans[n].0..][..spans[n].1]`.
-    fn build(text: &[u8], spans_by_signature: &[(u32, u32)]) -> Option<Self> {
-        let slice = |(start, length): (u32, u32)| &text[start as usize..(start + length) as usize];
+    /// `lowered[spans[n].0..][..spans[n].1]`, as the signature spells it `original(n)`, and
+    /// `classes[n]` says which classes of file it can apply to.
+    fn build<'a>(
+        lowered: &[u8],
+        spans_by_signature: &[(u32, u32)],
+        classes: &[u16],
+        original: impl Fn(usize) -> &'a [u8] + Sync,
+    ) -> Option<Self> {
+        let range = |(start, length): (u32, u32)| start as usize..(start + length) as usize;
         // Several signatures may share one anchor; it is searched for once. Anchors are numbered
         // in the order their first signature comes.
         let mut seen: HashMap<&[u8], u32> = HashMap::with_capacity(spans_by_signature.len());
-        let mut bytes = Vec::new();
-        let mut spans: Vec<(u32, u32)> = Vec::new();
+        let mut anchors: Vec<Entry> = Vec::new();
+        // Each anchor's first signature, and where its anchor is in `lowered`.
+        let mut firsts: Vec<(usize, (u32, u32))> = Vec::new();
+        let mut group_classes: Vec<u16> = Vec::new();
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(spans_by_signature.len());
         for (signature, &span) in spans_by_signature.iter().enumerate() {
             if (span.1 as usize) < MIN_ANCHOR {
                 continue;
             }
-            let anchor = slice(span);
+            let anchor = &lowered[range(span)];
             let group = *seen.entry(anchor).or_insert_with(|| {
-                spans.push((bytes.len() as u32, anchor.len() as u32));
-                bytes.extend_from_slice(anchor);
-                spans.len() as u32 - 1
+                let mut bytes = [0u8; 16];
+                bytes[..anchor.len()].copy_from_slice(anchor);
+                anchors.push(Entry {
+                    bytes: [
+                        u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes")),
+                        u64::from_le_bytes(bytes[8..].try_into().expect("eight bytes")),
+                    ],
+                    group: anchors.len() as u32,
+                    len: anchor.len() as u8,
+                    ..Entry::default()
+                });
+                firsts.push((signature, span));
+                group_classes.push(0);
+                anchors.len() as u32 - 1
             });
+            group_classes[group as usize] |= classes[signature];
             pairs.push((group, signature as u32));
         }
         drop(seen);
-        if spans.is_empty() {
+        if anchors.is_empty() {
             return None;
         }
         // Signatures are visited in order, so each group's members are already ascending.
         pairs.sort_by_key(|&(group, _)| group);
-        let mut member_starts = vec![0u32; spans.len() + 1];
+        let mut member_starts = vec![0u32; anchors.len() + 1];
         for &(group, _) in &pairs {
             member_starts[group as usize + 1] += 1;
         }
         for index in 1..member_starts.len() {
             member_starts[index] += member_starts[index - 1];
         }
-        let members = pairs.into_iter().map(|(_, signature)| signature).collect();
+        let members: Vec<u32> = pairs.into_iter().map(|(_, signature)| signature).collect();
 
-        // Each anchor is filed under its least predictable four bytes, not its first four:
-        // thousands of anchors begin alike (the start of a UTF-16 word), and every position
-        // showing that beginning would have compared all of them. Scoring every window of a
-        // million anchors is the slowest part of a build, so it is spread over the cores.
-        let key_of = |group: usize| {
-            let (start, length) = spans[group];
-            let anchor = &bytes[start as usize..(start + length) as usize];
-            let mut best = (f32::NEG_INFINITY, 0);
-            for offset in 0..=anchor.len() - MIN_ANCHOR {
-                let score = window_score(&anchor[offset..offset + MIN_ANCHOR]);
-                // The first of equally unpredictable windows.
-                if score > best.0 {
-                    best = (score, offset);
-                }
-            }
-            (lowered_prefix(anchor, best.1), group as u32, best.1 as u32)
+        // Each anchor is filed under one key. Thousands of anchors begin alike (the start of a
+        // UTF-16 word, a function prologue), and every position showing a key costs a comparison
+        // with every anchor filed under it, so the key is the window least likely to turn up in
+        // a file, as its first signature spells it, and among windows about as unlikely, the one
+        // fewest other anchors share. Scoring every window of a million anchors is the slowest
+        // part of a build, so it is spread over the cores.
+        let lowered_of = |group: usize| &lowered[range(firsts[group].1)];
+        let original_of = |group: usize| original(firsts[group].0);
+        let first_choice = parallel_map(anchors.len(), |group| {
+            best_of(Window::all(lowered_of(group)), |window| {
+                window.score(original_of(group))
+            })
+            .expect("an anchor has a window")
+        });
+        let tag = |window: Window, group: usize| {
+            (u64::from(window.wide) << 32) | u64::from(window.key(lowered_of(group)))
         };
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let per_thread = spans.len().div_ceil(cores).max(1 << 14);
-        let mut keyed: Vec<(u32, u32, u32)> = std::thread::scope(|scope| {
-            let key_of = &key_of;
-            let running: Vec<_> = (0..spans.len())
-                .step_by(per_thread)
-                .map(|first| {
-                    let last = (first + per_thread).min(spans.len());
-                    scope.spawn(move || (first..last).map(key_of).collect::<Vec<_>>())
+        // How many anchors chose each key.
+        let mut crowds: HashMap<u64, u32, std::hash::BuildHasherDefault<KeyHasher>> =
+            HashMap::with_capacity_and_hasher(anchors.len(), Default::default());
+        for (group, &window) in first_choice.iter().enumerate() {
+            *crowds.entry(tag(window, group)).or_default() += 1;
+        }
+        let crowd = |tag: u64| crowds.get(&tag).copied().unwrap_or(0);
+        let mut filings = parallel_map(anchors.len(), |group| {
+            let chosen = first_choice[group];
+            let mine = tag(chosen, group);
+            let window = if crowd(mine) > 1 {
+                // How many comparisons a window would cost, in bits: how likely it is to turn
+                // up, and how many anchors would then be compared.
+                best_of(Window::all(lowered_of(group)), |window| {
+                    let tag = tag(window, group);
+                    let others = crowd(tag) - u32::from(tag == mine);
+                    window.score(original_of(group)) - (others as f32 + 1.0).log2()
+                })
+                .expect("an anchor has a window")
+            } else {
+                chosen
+            };
+            // Occurrences are reported in the order of the key the anchor was once filed under:
+            // the least predictable four bytes of its lowercased bytes.
+            let anchor = lowered_of(group);
+            let order = best_of(0..=anchor.len() - MIN_ANCHOR, |offset| {
+                window_score(&anchor[offset..offset + MIN_ANCHOR])
+            })
+            .expect("an anchor has a window");
+            Filing {
+                wide: window.wide,
+                key: window.key(anchor),
+                group: group as u32,
+                offset: window.offset as u8,
+                order: order as u8,
+            }
+        });
+        filings.sort_unstable();
+        // The filters are built side by side; what chose the keys is not needed for that.
+        drop(crowds);
+        drop(first_choice);
+        let filters: Vec<Filter> = std::thread::scope(|scope| {
+            let (filings, anchors, group_classes) = (&filings, &anchors, &group_classes);
+            let running: Vec<_> = (0..CLASSES)
+                .map(|class| {
+                    scope.spawn(move || {
+                        Filter::build(filings, anchors, |group| {
+                            group_classes[group as usize] & (1 << class) != 0
+                        })
+                    })
                 })
                 .collect();
             running
                 .into_iter()
-                .flat_map(|thread| {
+                .map(|thread| {
                     thread
                         .join()
                         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                 })
                 .collect()
         });
-        keyed.sort_unstable();
-        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
-        for (index, &(key, ..)) in keyed.iter().enumerate() {
-            match runs.last_mut() {
-                Some(run) if run.0 == key => run.2 += 1,
-                _ => runs.push((key, index as u32, 1)),
-            }
-        }
-        // About 1 bit in 16 set, so few positions get past the bitmap.
-        let bitmap_bits = (runs.len() * 16)
-            .next_power_of_two()
-            .clamp(1 << 16, 1 << 24);
-        let bitmap_shift = 32 - bitmap_bits.trailing_zeros();
-        let mut bitmap = vec![0u64; bitmap_bits / 64];
-        let slots = (runs.len() * 2).next_power_of_two();
-        let mut table = vec![(0u32, 0u32, 0u32); slots];
-        let table_mask = slots - 1;
-        for &(key, first, count) in &runs {
-            let hash = key_hash(key);
-            let bit = (hash >> bitmap_shift) as usize;
-            bitmap[bit / 64] |= 1 << (bit % 64);
-            let mut slot = hash as usize & table_mask;
-            while table[slot].2 != 0 {
-                slot = (slot + 1) & table_mask;
-            }
-            table[slot] = (key, first, count);
-        }
-        let by_key = keyed
-            .into_iter()
-            .map(|(_, group, offset)| (group, offset))
-            .collect();
         Some(Self {
-            bytes,
-            spans,
             member_starts,
             members,
-            bitmap,
-            bitmap_shift,
-            table,
-            table_mask,
-            by_key,
+            filters,
         })
-    }
-
-    fn anchor(&self, group: usize) -> &[u8] {
-        let (start, length) = self.spans[group];
-        &self.bytes[start as usize..(start + length) as usize]
     }
 
     /// The signatures behind anchor `group`.
@@ -914,44 +1456,7 @@ impl Anchors {
     }
 
     fn groups(&self) -> usize {
-        self.spans.len()
-    }
-
-    /// Calls `found(group, start)` for every occurrence of every anchor in `text`, ignoring ASCII
-    /// case, until it returns `false`.
-    fn for_each_match<F: FnMut(usize, usize) -> bool>(&self, text: &[u8], mut found: F) {
-        if text.len() < MIN_ANCHOR {
-            return;
-        }
-        for at in 0..=text.len() - MIN_ANCHOR {
-            let key = lowered_prefix(text, at);
-            let hash = key_hash(key);
-            let bit = (hash >> self.bitmap_shift) as usize;
-            if self.bitmap[bit / 64] & (1 << (bit % 64)) == 0 {
-                continue;
-            }
-            let mut slot = hash as usize & self.table_mask;
-            let (first, count) = loop {
-                let (stored, first, count) = self.table[slot];
-                if count == 0 || stored == key {
-                    break (first, count);
-                }
-                slot = (slot + 1) & self.table_mask;
-            };
-            for &(group, offset) in &self.by_key[first as usize..(first + count) as usize] {
-                let anchor = self.anchor(group as usize);
-                let Some(start) = at.checked_sub(offset as usize) else {
-                    continue;
-                };
-                let end = start + anchor.len();
-                if end <= text.len()
-                    && text[start..end].eq_ignore_ascii_case(anchor)
-                    && !found(group as usize, start)
-                {
-                    return;
-                }
-            }
-        }
+        self.member_starts.len() - 1
     }
 }
 
@@ -1107,7 +1612,11 @@ impl PatternSet {
                 (start as u32, (text.len() - start) as u32)
             })
             .collect();
-        self.anchors = Anchors::build(&text, &spans);
+        let classes: Vec<u16> = self.signatures.iter().map(classes_of).collect();
+        let (pool, signatures) = (&self.pool, &self.signatures);
+        self.anchors = Anchors::build(&text, &spans, &classes, |signature| {
+            pool.anchor(&signatures[signature])
+        });
 
         // Which logical signatures use each piece.
         let mut starts = vec![0u32; self.signatures.len() + 1];
@@ -1136,7 +1645,8 @@ impl PatternSet {
     /// signature, whose expression may depend on something not being there.
     pub fn scan(&self, text: &[u8], file_size: u64, truncated: bool) -> Option<&str> {
         let (mut hits, mut verified) = (0u64, 0u64);
-        let found = self.scan_counting(text, file_size, truncated, &mut hits, &mut verified);
+        let split = Split::for_text(text.len());
+        let found = self.scan_counting(text, file_size, truncated, split, &mut hits, &mut verified);
         self.anchor_hits.fetch_add(hits, Ordering::Relaxed);
         self.verifications.fetch_add(verified, Ordering::Relaxed);
         found
@@ -1155,10 +1665,16 @@ impl PatternSet {
         };
         let mut counts = vec![0u64; anchors.groups()];
         for text in texts {
-            anchors.for_each_match(text.as_ref(), |group, _| {
-                counts[group] += 1;
-                true
-            });
+            let text = text.as_ref();
+            let applies = Target::ALL.map(|target| target.applies_to(text));
+            anchors.filters[class_of(&applies, false)].for_each_match(
+                text,
+                0..text.len(),
+                |group, _| {
+                    counts[group] += 1;
+                    true
+                },
+            );
         }
         let mut order: Vec<usize> = (0..counts.len()).filter(|&g| counts[g] > 0).collect();
         order.sort_unstable_by_key(|&group| {
@@ -1204,99 +1720,371 @@ impl PatternSet {
         text: &[u8],
         file_size: u64,
         truncated: bool,
+        split: Split,
         hits: &mut u64,
         verified: &mut u64,
     ) -> Option<&str> {
         let anchors = self.anchors.as_ref()?;
-        let mut steps = 0usize;
-        let mut layout: Option<PeLayout> = None;
         // Which kinds of file this is, decided once rather than at every hit.
         let applies = Target::ALL.map(|target| target.applies_to(text));
+        let layout = PeLayout::read(text);
+        let walker = Walker {
+            set: self,
+            anchors,
+            filter: &anchors.filters[class_of(&applies, truncated)],
+            applies,
+            context: Context {
+                text,
+                file_size,
+                truncated,
+                layout: &layout,
+            },
+        };
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.prepare(self.signatures.len(), self.logicals.len());
             let scratch = &mut *scratch;
-            // Set when a body signature matches, or the scan gives up.
-            let mut verdict: Option<Option<&str>> = None;
-            anchors.for_each_match(text, |group, start| {
-                for &index in anchors.signatures_of(group) {
-                    let index = index as usize;
+            match walker.find(scratch, split, hits, verified) {
+                Some(Stop::Body(index)) => {
+                    scratch.clear();
+                    return Some(self.pool.name(self.signatures[index as usize].name));
+                }
+                // One adversarial file must not be allowed to cost minutes.
+                Some(Stop::GaveUp | Stop::OverBudget) => {
+                    scratch.clear();
+                    return None;
+                }
+                None => {}
+            }
+            self.judge(scratch, file_size)
+        })
+    }
+
+    /// The first logical signature the pieces counted in `scratch` satisfy, given the file's
+    /// size. Leaves `scratch` clear.
+    fn judge(&self, scratch: &mut Scratch, file_size: u64) -> Option<&str> {
+        // Judge, once, each logical signature that has a piece in this file.
+        for piece in 0..scratch.touched.len() {
+            for &user in self.users.of(scratch.touched[piece] as usize) {
+                if !scratch.marked[user as usize] {
+                    scratch.marked[user as usize] = true;
+                    scratch.candidates.push(user);
+                }
+            }
+        }
+        // The lowest index that holds, so the answer does not depend on hit order.
+        let mut found: Option<u32> = None;
+        for &candidate in &scratch.candidates {
+            if found.is_some_and(|best| best < candidate) {
+                continue;
+            }
+            let logical = &self.logicals[candidate as usize];
+            if !logical
+                .file_size
+                .is_none_or(|(least, most)| (least..=most).contains(&file_size))
+            {
+                continue;
+            }
+            scratch.gathered.clear();
+            scratch.gathered.resize(usize::from(logical.slots), 0);
+            let (pieces, slots) = self.pieces_of(logical);
+            for (piece, slot) in pieces.iter().zip(slots) {
+                let seen = scratch.counts[*piece as usize];
+                let total = &mut scratch.gathered[*slot as usize];
+                *total = total.saturating_add(seen);
+            }
+            if logical.expression.holds(&scratch.gathered) {
+                found = Some(candidate);
+            }
+        }
+        scratch.clear();
+        found.map(|logical| self.pool.name(self.logicals[logical as usize].name))
+    }
+}
+
+/// A text this long or longer has its anchors looked for on several threads at once.
+const PARALLEL_MIN_BYTES: usize = 4 << 20;
+/// How many positions one thread takes at a time.
+const CHUNK_BYTES: usize = 1 << 20;
+
+/// How a scan shares out the text: in chunks of `chunk_bytes` positions, over `threads` threads.
+#[derive(Debug, Clone, Copy)]
+struct Split {
+    chunk_bytes: usize,
+    threads: usize,
+}
+
+impl Split {
+    fn for_text(length: usize) -> Self {
+        Self {
+            chunk_bytes: CHUNK_BYTES,
+            threads: if length < PARALLEL_MIN_BYTES {
+                1
+            } else {
+                parallelism()
+            },
+        }
+    }
+}
+
+/// Why a walk over the text ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// This body signature matched.
+    Body(u32),
+    /// Checking candidates cost more than any file is allowed.
+    GaveUp,
+    /// Checking candidates cost more than a speculative walk may spend; see [`Walker::find`].
+    OverBudget,
+}
+
+/// The most a whole scan may spend checking candidates before it gives up.
+const MAX_SCAN_STEPS: usize = MAX_VERIFY_STEPS * 16;
+
+/// One way of walking a chunk: from a cost count of `base`, ending at the first body signature
+/// that matches or when the count passes `limit`. See [`Walker::find`].
+struct Track {
+    base: usize,
+    steps: usize,
+    limit: usize,
+    stop: Option<Stop>,
+    /// Pieces matched, in order, as `(piece, times in a row)`.
+    pieces: Vec<(u32, u32)>,
+}
+
+impl Track {
+    fn new(base: usize, limit: usize) -> Self {
+        Self {
+            base,
+            steps: base,
+            limit,
+            stop: None,
+            pieces: Vec::new(),
+        }
+    }
+
+    /// Whether the walk this track made is exactly what a walk arriving with a cost count of
+    /// `before` would have made: [`verify`] and the walk only ever ask whether the count has
+    /// passed [`MAX_VERIFY_STEPS`] or [`MAX_SCAN_STEPS`], so the two walks agree if every count
+    /// either saw is on the same side of both.
+    fn holds_after(&self, before: usize) -> bool {
+        let real_end = before.saturating_add(self.steps - self.base);
+        // Counts only grow, so both walks are on one side of a limit throughout if they start
+        // past it, or end short of it.
+        let same_side = |limit: usize| {
+            (self.base > limit && before > limit) || (self.steps <= limit && real_end <= limit)
+        };
+        same_side(MAX_VERIFY_STEPS) && same_side(MAX_SCAN_STEPS)
+    }
+}
+
+/// What the walks of one chunk found, for joining with the other chunks in order.
+struct Findings {
+    /// Arriving within the verification budget, and arriving past it.
+    fresh: Track,
+    spent: Track,
+    hits: u64,
+    verified: u64,
+}
+
+/// One scan's view of the set: the text, what applies to it, and the filter for its class.
+struct Walker<'a> {
+    set: &'a PatternSet,
+    anchors: &'a Anchors,
+    filter: &'a Filter,
+    applies: [bool; Target::ALL.len()],
+    context: Context<'a>,
+}
+
+impl Walker<'_> {
+    /// Checks every candidate whose anchor key starts in `positions`, in order, against its whole
+    /// signature, each track counting the cost as [`verify`] does from its own count. Each track
+    /// stops at the first body signature that matches for it, or when its count passes
+    /// [`MAX_SCAN_STEPS`] or its limit; the walk ends when every track has stopped.
+    fn walk(
+        &self,
+        positions: std::ops::Range<usize>,
+        tracks: &mut [Track],
+        hits: &mut u64,
+        verified: &mut u64,
+    ) {
+        let (set, truncated) = (self.set, self.context.truncated);
+        self.filter
+            .for_each_match(self.context.text, positions, |group, start| {
+                for &index in self.anchors.signatures_of(group) {
                     *hits += 1;
-                    let signature = &self.signatures[index];
-                    if !applies[signature.target.index()] || (signature.piece && truncated) {
+                    let signature = &set.signatures[index as usize];
+                    if !self.applies[signature.target.index()] || (signature.piece && truncated) {
                         continue;
                     }
-                    // Read once per file, and only when a signature is a candidate.
-                    let layout = &*layout.get_or_insert_with(|| PeLayout::read(text));
-                    let context = Context {
-                        text,
-                        file_size,
-                        truncated,
-                        layout,
-                    };
                     *verified += 1;
-                    if verify(signature, &self.pool, &context, start, &mut steps) {
-                        if !signature.piece {
-                            verdict = Some(Some(self.pool.name(signature.name)));
-                            return false;
+                    let mut running = false;
+                    for track in tracks.iter_mut().filter(|track| track.stop.is_none()) {
+                        if verify(signature, &set.pool, &self.context, start, &mut track.steps) {
+                            if !signature.piece {
+                                track.stop = Some(Stop::Body(index));
+                                continue;
+                            }
+                            match track.pieces.last_mut() {
+                                Some((last, times)) if *last == index => {
+                                    *times = times.saturating_add(1)
+                                }
+                                _ => track.pieces.push((index, 1)),
+                            }
                         }
-                        let counter = &mut scratch.counts[index];
-                        if *counter == 0 {
-                            scratch.touched.push(index as u32);
+                        if track.steps > MAX_SCAN_STEPS {
+                            // One adversarial file must not be allowed to cost minutes.
+                            track.stop = Some(Stop::GaveUp);
+                        } else if track.steps > track.limit {
+                            track.stop = Some(Stop::OverBudget);
+                        } else {
+                            running = true;
                         }
-                        *counter = counter.saturating_add(1);
                     }
-                    if steps > MAX_VERIFY_STEPS * 16 {
-                        // One adversarial file must not be allowed to cost minutes.
-                        verdict = Some(None);
+                    if !running {
                         return false;
                     }
                 }
                 true
             });
-            if let Some(verdict) = verdict {
-                scratch.clear();
-                return verdict;
-            }
-
-            // Judge, once, each logical signature that has a piece in this file.
-            for piece in 0..scratch.touched.len() {
-                for &user in self.users.of(scratch.touched[piece] as usize) {
-                    if !scratch.marked[user as usize] {
-                        scratch.marked[user as usize] = true;
-                        scratch.candidates.push(user);
-                    }
-                }
-            }
-            // The lowest index that holds, so the answer does not depend on hit order.
-            let mut found: Option<u32> = None;
-            for &candidate in &scratch.candidates {
-                if found.is_some_and(|best| best < candidate) {
-                    continue;
-                }
-                let logical = &self.logicals[candidate as usize];
-                if !logical
-                    .file_size
-                    .is_none_or(|(least, most)| (least..=most).contains(&file_size))
-                {
-                    continue;
-                }
-                scratch.gathered.clear();
-                scratch.gathered.resize(usize::from(logical.slots), 0);
-                let (pieces, slots) = self.pieces_of(logical);
-                for (piece, slot) in pieces.iter().zip(slots) {
-                    let seen = scratch.counts[*piece as usize];
-                    let total = &mut scratch.gathered[*slot as usize];
-                    *total = total.saturating_add(seen);
-                }
-                if logical.expression.holds(&scratch.gathered) {
-                    found = Some(candidate);
-                }
-            }
-            scratch.clear();
-            found.map(|logical| self.pool.name(self.logicals[logical as usize].name))
-        })
     }
+
+    /// Walks `positions` exactly, arriving with a cost count of `steps`, counting pieces in
+    /// `scratch`. Returns why it stopped, if it did.
+    fn walk_exactly(
+        &self,
+        positions: std::ops::Range<usize>,
+        steps: &mut usize,
+        scratch: &mut Scratch,
+        hits: &mut u64,
+        verified: &mut u64,
+    ) -> Option<Stop> {
+        let mut track = [Track::new(*steps, usize::MAX)];
+        self.walk(positions, &mut track, hits, verified);
+        let [track] = track;
+        *steps = track.steps;
+        for (piece, times) in track.pieces {
+            scratch.count(piece, times);
+        }
+        track.stop
+    }
+
+    /// Walks the whole text, counting pieces in `scratch`, and returns the first body signature
+    /// that matches, exactly as one walk from start to end would.
+    ///
+    /// A long text is cut into chunks walked on several threads at once. What a candidate check
+    /// finds depends on nothing but the text and one number: [`verify`] counts its cost across
+    /// the whole scan, and once the count passes [`MAX_VERIFY_STEPS`] fails at once every
+    /// signature that is more than one run of bytes. A chunk does not know the count it will
+    /// arrive with, but whether it is past that budget is all that matters, so it is walked both
+    /// ways at once (a check past the budget costs next to nothing): counting from zero, and
+    /// counting from just past the budget. The chunks are then joined in order, each taking the
+    /// walk that matches the count it really arrives with. The one chunk in which the budget runs
+    /// out matches neither, and is walked again, alone, with the true count.
+    fn find(
+        &self,
+        scratch: &mut Scratch,
+        split: Split,
+        hits: &mut u64,
+        verified: &mut u64,
+    ) -> Option<Stop> {
+        let text = self.context.text;
+        let chunk_bytes = split.chunk_bytes.max(1);
+        let chunks = text.len().div_ceil(chunk_bytes);
+        let threads = split.threads.min(chunks);
+        if threads < 2 {
+            return self.walk_exactly(0..text.len(), &mut 0, scratch, hits, verified);
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        // The first chunk in which a body signature matches however it is walked: chunks after
+        // it need not be walked at all.
+        let first_stop = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        let mut parts: Vec<Option<Findings>> =
+            std::iter::repeat_with(|| None).take(chunks).collect();
+        std::thread::scope(|scope| {
+            let running: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let chunk = next.fetch_add(1, Ordering::Relaxed);
+                            if chunk >= chunks || chunk > first_stop.load(Ordering::Relaxed) {
+                                return done;
+                            }
+                            let mut tracks = [
+                                Track::new(0, MAX_VERIFY_STEPS),
+                                Track::new(MAX_VERIFY_STEPS + 1, usize::MAX),
+                            ];
+                            let (mut hits, mut verified) = (0, 0);
+                            let positions = chunk * chunk_bytes..(chunk + 1) * chunk_bytes;
+                            self.walk(positions, &mut tracks, &mut hits, &mut verified);
+                            let [fresh, spent] = tracks;
+                            if matches!(fresh.stop, Some(Stop::Body(_)))
+                                && matches!(spent.stop, Some(Stop::Body(_)))
+                            {
+                                first_stop.fetch_min(chunk, Ordering::Relaxed);
+                            }
+                            done.push((
+                                chunk,
+                                Findings {
+                                    fresh,
+                                    spent,
+                                    hits,
+                                    verified,
+                                },
+                            ));
+                        }
+                    })
+                })
+                .collect();
+            for thread in running {
+                let done = thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                for (chunk, part) in done {
+                    parts[chunk] = Some(part);
+                }
+            }
+        });
+        let mut steps = 0usize;
+        for (chunk, part) in parts.into_iter().enumerate() {
+            // Chunks after one that stopped either way were left; that one was walked again
+            // and did not stop after all, so the rest of the text is walked here.
+            let Some(part) = part else {
+                let rest = chunk * chunk_bytes..text.len();
+                return self.walk_exactly(rest, &mut steps, scratch, hits, verified);
+            };
+            *hits += part.hits;
+            *verified += part.verified;
+            let track = if steps > MAX_VERIFY_STEPS {
+                part.spent
+            } else {
+                part.fresh
+            };
+            if !track.holds_after(steps) {
+                let positions = chunk * chunk_bytes..(chunk + 1) * chunk_bytes;
+                let stop = self.walk_exactly(positions, &mut steps, scratch, hits, verified);
+                if stop.is_some() {
+                    return stop;
+                }
+                continue;
+            }
+            steps += track.steps - track.base;
+            for (piece, times) in track.pieces {
+                scratch.count(piece, times);
+            }
+            if track.stop.is_some() {
+                return track.stop;
+            }
+        }
+        None
+    }
+}
+
+/// How many threads a scan may use.
+fn parallelism() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
 /// Per-thread counters for the pieces one scan finds, kept between scans so a scan allocates
@@ -1316,6 +2104,15 @@ struct Scratch {
 }
 
 impl Scratch {
+    /// Counts `times` more matches of `piece`.
+    fn count(&mut self, piece: u32, times: u32) {
+        let counter = &mut self.counts[piece as usize];
+        if *counter == 0 {
+            self.touched.push(piece);
+        }
+        *counter = counter.saturating_add(times);
+    }
+
     fn clear(&mut self) {
         for piece in self.touched.drain(..) {
             if let Some(count) = self.counts.get_mut(piece as usize) {
@@ -3605,6 +4402,608 @@ mod tests {
             let file = [&magic[..], &[0; 12], &body].concat();
             assert_eq!(scan(&set, &file), None);
             assert_eq!(scan(&logical, &file), None);
+        }
+    }
+
+    /// A scan with the text shared out as `split` says, however long it is.
+    fn scan_split<'a>(
+        set: &'a PatternSet,
+        text: &[u8],
+        file_size: u64,
+        truncated: bool,
+        split: Split,
+    ) -> Option<&'a str> {
+        let (mut hits, mut verified) = (0, 0);
+        set.scan_counting(text, file_size, truncated, split, &mut hits, &mut verified)
+    }
+
+    /// What a scan must answer, worked out the plain way: every occurrence of every anchor,
+    /// found by comparing it at every position, in order of where its order key starts and then
+    /// by anchor number; each checked against every signature behind it, with one cost count
+    /// for the whole scan.
+    fn reference_scan<'a>(
+        set: &'a PatternSet,
+        text: &[u8],
+        file_size: u64,
+        truncated: bool,
+    ) -> Option<&'a str> {
+        let anchors = set.anchors.as_ref()?;
+        let applies = Target::ALL.map(|target| target.applies_to(text));
+        let layout = PeLayout::read(text);
+        let context = Context {
+            text,
+            file_size,
+            truncated,
+            layout: &layout,
+        };
+        let occurrences = plain_occurrences(set, text, |_| true);
+        let mut steps = 0;
+        let mut counts: Vec<u32> = vec![0; set.signatures.len()];
+        for (_, group, start) in occurrences {
+            for &index in anchors.signatures_of(group) {
+                let signature = &set.signatures[index as usize];
+                if !applies[signature.target.index()] || (signature.piece && truncated) {
+                    continue;
+                }
+                if verify(signature, &set.pool, &context, start, &mut steps) {
+                    if !signature.piece {
+                        return Some(set.pool.name(signature.name));
+                    }
+                    counts[index as usize] += 1;
+                }
+                if steps > MAX_SCAN_STEPS {
+                    return None;
+                }
+            }
+        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.prepare(set.signatures.len(), set.logicals.len());
+            for (piece, &times) in counts.iter().enumerate() {
+                if times > 0 {
+                    scratch.count(piece as u32, times);
+                }
+            }
+            set.judge(&mut scratch, file_size)
+        })
+    }
+
+    /// Ways to share out a text, from one walk to many small chunks on several threads.
+    const SPLITS: [Split; 5] = [
+        Split {
+            chunk_bytes: CHUNK_BYTES,
+            threads: 1,
+        },
+        Split {
+            chunk_bytes: 5,
+            threads: 2,
+        },
+        Split {
+            chunk_bytes: 37,
+            threads: 3,
+        },
+        Split {
+            chunk_bytes: 256,
+            threads: 4,
+        },
+        Split {
+            chunk_bytes: 1000,
+            threads: 2,
+        },
+    ];
+
+    /// Asserts every way of scanning `text` gives what [`reference_scan`] gives, and returns it.
+    fn agreed<'a>(
+        set: &'a PatternSet,
+        text: &[u8],
+        file_size: u64,
+        truncated: bool,
+    ) -> Option<&'a str> {
+        let expected = reference_scan(set, text, file_size, truncated);
+        assert_eq!(set.scan(text, file_size, truncated), expected);
+        for split in SPLITS {
+            assert_eq!(
+                scan_split(set, text, file_size, truncated, split),
+                expected,
+                "{split:?}"
+            );
+        }
+        expected
+    }
+
+    #[test]
+    fn every_way_of_scanning_finds_what_the_plain_way_finds() {
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        // Signatures of binary bytes, text and UTF-16 text, with wildcards, nibbles,
+        // alternatives and gaps; many share bytes, so anchors crowd under one key and several
+        // signatures match one text. Each comes with bytes it matches.
+        let alphabet = |next: &mut dyn FnMut(u64) -> u64, kind: u64| -> u8 {
+            match kind {
+                0 => next(256) as u8,
+                1 => [0x00, 0xff, 0x8b, 0x55, 0x08][next(5) as usize],
+                2 => b"AbCdEeFgHiJk"[next(12) as usize],
+                _ => b'a' + next(26) as u8,
+            }
+        };
+        let make = |next: &mut dyn FnMut(u64) -> u64| -> (String, Vec<u8>) {
+            let kind = next(4);
+            let wide = next(3) == 0;
+            let (mut hex, mut planted) = (String::new(), Vec::new());
+            for run in 0..1 + next(3) {
+                if run > 0 {
+                    match next(3) {
+                        0 => {
+                            let gap = next(4);
+                            hex.push_str(&format!("{{{gap}}}"));
+                            planted.extend((0..gap).map(|_| next(256) as u8));
+                        }
+                        1 => {
+                            let gap = next(3);
+                            hex.push_str(&format!("{{{gap}-{}}}", gap + 2));
+                            planted.extend((0..gap + next(3)).map(|_| next(256) as u8));
+                        }
+                        _ => {
+                            hex.push('*');
+                            planted.extend((0..next(6)).map(|_| next(256) as u8));
+                        }
+                    }
+                }
+                for _ in 0..6 + next(10) {
+                    let byte = alphabet(next, kind);
+                    match next(12) {
+                        0 => {
+                            hex.push_str("??");
+                            planted.push(next(256) as u8);
+                        }
+                        1 => {
+                            hex.push_str(&format!("{:x}?", byte >> 4));
+                            planted.push(byte);
+                        }
+                        2 => {
+                            let other = alphabet(next, kind);
+                            hex.push_str(&format!("({byte:02x}|{other:02x}{other:02x})"));
+                            planted.push(byte);
+                        }
+                        _ => {
+                            hex.push_str(&format!("{byte:02x}"));
+                            planted.push(byte);
+                        }
+                    }
+                    if wide {
+                        hex.push_str("00");
+                        planted.push(0);
+                    }
+                }
+            }
+            (hex, planted)
+        };
+        for round in 0..40 {
+            let mut body = Vec::new();
+            let mut logical = Vec::new();
+            let mut plants = Vec::new();
+            for number in 0..8 + next(12) {
+                let (hex, planted) = make(&mut next);
+                let offset = match next(10) {
+                    0 => "0".to_owned(),
+                    1 => format!("{},{}", next(40), next(60)),
+                    2 => format!("EOF-{}", 20 + next(200)),
+                    _ => "*".to_owned(),
+                };
+                let target = ["0", "0", "0", "1", "6", "9", "10"][next(7) as usize];
+                body.push(format!(
+                    "Win.Test.R{round}N{number}:{target}:{offset}:{hex}"
+                ));
+                plants.push(planted);
+            }
+            for number in 0..next(6) {
+                let (first, first_planted) = make(&mut next);
+                let (second, second_planted) = make(&mut next);
+                let expression = ["0&1", "0|1", "0>1&1", "0=2&1", "0&1=0"][next(5) as usize];
+                logical.push(format!(
+                    "Win.Test.R{round}L{number};Target:0;{expression};{first}::i;{second}"
+                ));
+                plants.push(first_planted);
+                plants.push(second_planted);
+            }
+            let mut set = PatternSet::default();
+            let mut stats = PatternStats::default();
+            for line in &body {
+                set.ingest(line, &mut stats);
+            }
+            for line in &logical {
+                set.ingest_logical(line, &mut stats);
+            }
+            set.build();
+            for _ in 0..6 {
+                let mut text: Vec<u8> = match next(5) {
+                    0 => b"MZ".to_vec(),
+                    1 => b"\x7fELF".to_vec(),
+                    2 => b"%PDF-1.7 ".to_vec(),
+                    3 => vec![0xcf, 0xfa, 0xed, 0xfe],
+                    _ => Vec::new(),
+                };
+                for _ in 0..next(2500) {
+                    let kind = next(4);
+                    text.push(alphabet(&mut next, kind));
+                }
+                for _ in 0..next(6) {
+                    let planted = &plants[next(plants.len() as u64) as usize];
+                    let at = next(text.len() as u64 + 1) as usize;
+                    // In either case, sometimes.
+                    let planted: Vec<u8> = if next(3) == 0 {
+                        planted.to_ascii_uppercase()
+                    } else {
+                        planted.clone()
+                    };
+                    text.splice(at..at, planted);
+                }
+                let size = text.len() as u64;
+                agreed(&set, &text, size, false);
+                agreed(&set, &text, size + 1000, true);
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_across_a_chunk_edge_is_counted_once() {
+        // Exactly three of the first piece: one found twice, or not at all, is a miss.
+        let (set, _) =
+            logical_set(&["Win.Test.Three;Target:0;0=3&1;a1b2c3d4e5f60718;deadbeefcafe0102"]);
+        let piece = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18];
+        for at in [0usize, 1, 3, 30, 33, 36, 37, 38, 40, 70] {
+            let mut text = vec![0x41u8; 200];
+            for copy in 0..3 {
+                text[at + copy * 40..at + copy * 40 + 8].copy_from_slice(&piece);
+            }
+            text[170..178].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 1, 2]);
+            assert_eq!(
+                agreed(&set, &text, 200, false),
+                Some("Win.Test.Three"),
+                "{at}"
+            );
+            // A fourth copy is one too many.
+            text[185..193].copy_from_slice(&piece);
+            assert_eq!(agreed(&set, &text, 200, false), None, "{at}");
+        }
+    }
+
+    #[test]
+    fn the_first_match_wins_however_the_text_is_split() {
+        let (set, _) = set(&[
+            "Win.Test.Late:0:*:0102030405060708",
+            "Win.Test.Early:0:*:1112131415161718",
+        ]);
+        let late = [1, 2, 3, 4, 5, 6, 7, 8];
+        let early = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
+        for (first, second) in [(10, 900), (900, 10), (35, 50), (50, 35), (100, 108)] {
+            let mut text = vec![0u8; 1200];
+            text[first..first + 8].copy_from_slice(&early);
+            text[second..second + 8].copy_from_slice(&late);
+            let expected = if first < second {
+                "Win.Test.Early"
+            } else {
+                "Win.Test.Late"
+            };
+            assert_eq!(agreed(&set, &text, 1200, false), Some(expected));
+        }
+        // Two anchors at one place: the signature loaded first.
+        let (set, _) = set_of(&[
+            "Win.Test.One:0:*:a0a1a2a3a4a5a6a7",
+            "Win.Test.Two:0:*:a0a1a2a3a4a5a6a7??b0",
+        ]);
+        let mut text = vec![0u8; 300];
+        text[100..108].copy_from_slice(&[0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7]);
+        text[109] = 0xb0;
+        assert_eq!(agreed(&set, &text, 300, false), Some("Win.Test.One"));
+    }
+
+    #[test]
+    fn the_verification_budget_runs_out_at_the_same_place_however_the_text_is_split() {
+        // One candidate of the first costs far more than the budget: a `*` followed to the end
+        // of the text. After it, a signature of more than one part can no longer match.
+        let (set, _) = set(&[
+            "Win.Test.Costly:0:*:5a6b7c8d9eafb0c1*0000000000000001",
+            "Win.Test.Pair:0:*:0102030405060708{2}1112131415161718",
+            "Win.Test.Single:0:*:a1a2a3a4a5a6a7a8",
+        ]);
+        let costly = [0x5a, 0x6b, 0x7c, 0x8d, 0x9e, 0xaf, 0xb0, 0xc1];
+        let pair = [
+            1, 2, 3, 4, 5, 6, 7, 8, 0x55, 0x55, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        ];
+        let single = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
+        let text_with = |plants: &[(usize, &[u8])]| {
+            let mut text = vec![0x77u8; 600_000];
+            for (at, bytes) in plants {
+                text[*at..*at + bytes.len()].copy_from_slice(bytes);
+            }
+            text
+        };
+        let splits = [
+            SPLITS[0],
+            Split {
+                chunk_bytes: 50_000,
+                threads: 3,
+            },
+            Split {
+                chunk_bytes: 1 << 17,
+                threads: 2,
+            },
+        ];
+        let check = |text: &[u8], expected: Option<&str>| {
+            assert_eq!(reference_scan(&set, text, 600_000, false), expected);
+            for split in splits {
+                assert_eq!(scan_split(&set, text, 600_000, false, split), expected);
+            }
+        };
+        // The pair before the costly candidate is found; after it, it is not, but a signature
+        // of one part still is.
+        check(
+            &text_with(&[(200, &pair), (1000, &costly), (400_000, &single)]),
+            Some("Win.Test.Pair"),
+        );
+        check(
+            &text_with(&[(1000, &costly), (300_000, &pair), (400_000, &single)]),
+            Some("Win.Test.Single"),
+        );
+        check(&text_with(&[(1000, &costly), (300_000, &pair)]), None);
+        check(&text_with(&[(300_000, &pair)]), Some("Win.Test.Pair"));
+    }
+
+    #[test]
+    fn a_chunk_is_taken_as_walked_only_when_its_cost_stays_on_one_side_of_each_limit() {
+        let track = |base: usize, steps: usize| Track {
+            base,
+            steps,
+            limit: usize::MAX,
+            stop: None,
+            pieces: Vec::new(),
+        };
+        // Counting from zero: good while the true count stays within the budget.
+        assert!(track(0, 100).holds_after(0));
+        assert!(track(0, 100).holds_after(MAX_VERIFY_STEPS - 100));
+        assert!(!track(0, 100).holds_after(MAX_VERIFY_STEPS - 99));
+        assert!(!track(0, MAX_VERIFY_STEPS + 1).holds_after(0));
+        assert!(!track(0, 100).holds_after(MAX_VERIFY_STEPS + 1));
+        // Counting from past the budget: good for any true count past it, short of giving up.
+        let spent = MAX_VERIFY_STEPS + 1;
+        assert!(track(spent, spent + 100).holds_after(spent));
+        assert!(track(spent, spent + 100).holds_after(MAX_SCAN_STEPS - 100));
+        assert!(!track(spent, spent + 100).holds_after(MAX_SCAN_STEPS - 99));
+        assert!(!track(spent, spent).holds_after(MAX_VERIFY_STEPS));
+    }
+
+    #[test]
+    fn a_long_text_scanned_on_several_threads_finds_the_same() {
+        let (set, _) = set(&[
+            "Win.Test.Deep:0:*:c0c1c2c3c4c5c6c7{4-8}d0d1d2d3",
+            "Win.Test.Shallow:0:*:e0e1e2e3e4e5e6e7",
+        ]);
+        let mut text: Vec<u8> = (0..PARALLEL_MIN_BYTES + 12345)
+            .map(|index| (index * 7 % 251) as u8)
+            .collect();
+        let deep = [
+            0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 9, 9, 9, 9, 9, 0xd0, 0xd1, 0xd2, 0xd3,
+        ];
+        let at = CHUNK_BYTES * 3 - 6;
+        text[at..at + deep.len()].copy_from_slice(&deep);
+        let at = CHUNK_BYTES * 4 - 2;
+        text[at..at + 8].copy_from_slice(&[0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7]);
+        let size = text.len() as u64;
+        assert_eq!(scan(&set, &text), Some("Win.Test.Deep"));
+        let split = Split {
+            chunk_bytes: CHUNK_BYTES,
+            threads: 4,
+        };
+        assert_eq!(
+            scan_split(&set, &text, size, false, split),
+            Some("Win.Test.Deep")
+        );
+    }
+
+    #[test]
+    fn utf16_text_and_crowded_keys_are_found_exactly() {
+        let wide =
+            |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x}00")).collect() };
+        // Text anchors, filed under four letters, and many anchors that differ in one byte,
+        // filed under one shared key and searched.
+        let mut lines = vec![
+            format!("Win.Test.Wide:0:*:{}", wide("Invoke-Expression")),
+            format!("Win.Test.Wider:0:*:{}", wide("DownloadString")),
+        ];
+        for last in 0..40 {
+            lines.push(format!(
+                "Win.Test.Crowd{last}:0:*:f0300000ffffff0800000001000000{last:02x}"
+            ));
+        }
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (set, stats) = set_of(&refs);
+        assert_eq!(stats.loaded, 42);
+        let utf16 = |text: &str| -> Vec<u8> { text.bytes().flat_map(|byte| [byte, 0]).collect() };
+        let around = |middle: &[u8]| {
+            let mut text = utf16("some text before, ");
+            text.extend_from_slice(middle);
+            text.extend(utf16(" and after"));
+            text
+        };
+        let text = around(&utf16("Invoke-Expression"));
+        assert_eq!(
+            agreed(&set, &text, text.len() as u64, false),
+            Some("Win.Test.Wide")
+        );
+        // The anchor is found in any case, but the signature is held to its own.
+        let text = around(&utf16("iNVOKE-expression"));
+        assert_eq!(agreed(&set, &text, text.len() as u64, false), None);
+        let text = around(&utf16("Invoke-Expressio"));
+        assert_eq!(agreed(&set, &text, text.len() as u64, false), None);
+        for last in [0u8, 17, 39] {
+            let mut middle = vec![
+                0xf0, 0x30, 0, 0, 0xff, 0xff, 0xff, 0x08, 0, 0, 0, 1, 0, 0, 0,
+            ];
+            middle.push(last);
+            let text = around(&middle);
+            let name = format!("Win.Test.Crowd{last}");
+            assert_eq!(
+                agreed(&set, &text, text.len() as u64, false),
+                Some(name.as_str())
+            );
+        }
+        let text = around(&[
+            0xf0, 0x30, 0, 0, 0xff, 0xff, 0xff, 0x08, 0, 0, 0, 1, 0, 0, 0, 40,
+        ]);
+        assert_eq!(agreed(&set, &text, text.len() as u64, false), None);
+    }
+
+    #[test]
+    fn each_kind_of_file_is_scanned_for_its_own_signatures() {
+        let (set, _) = set(&[
+            "Win.Test.Pe:1:*:a0b1c2d3e4f50617",
+            "Doc.Test.Ole:2:*:a0b1c2d3e4f50617",
+            "Unix.Test.Elf:6:*:a0b1c2d3e4f50617",
+            "Osx.Test.Macho:9:*:a0b1c2d3e4f50617",
+            "Pdf.Test.Pdf:10:*:a0b1c2d3e4f50617",
+            "Any.Test.Any:0:*:9988776655443322",
+        ]);
+        let body = [0xa0, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5, 0x06, 0x17];
+        let file = |magic: &[u8]| [magic, &[0u8; 20], &body].concat();
+        assert_eq!(agreed(&set, &file(b"MZ"), 31, false), Some("Win.Test.Pe"));
+        let ole = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        assert_eq!(agreed(&set, &file(&ole), 37, false), Some("Doc.Test.Ole"));
+        assert_eq!(
+            agreed(&set, &file(b"\x7fELF"), 33, false),
+            Some("Unix.Test.Elf")
+        );
+        let macho = [0xcf, 0xfa, 0xed, 0xfe];
+        assert_eq!(
+            agreed(&set, &file(&macho), 33, false),
+            Some("Osx.Test.Macho")
+        );
+        assert_eq!(
+            agreed(&set, &file(b"%PDF"), 33, false),
+            Some("Pdf.Test.Pdf")
+        );
+        // A PE that holds a PDF's marker near its start is both.
+        assert_eq!(
+            agreed(&set, &file(b"MZ%PDF"), 35, false),
+            Some("Win.Test.Pe")
+        );
+        assert_eq!(agreed(&set, &file(b"plain"), 33, false), None);
+        let plain = [
+            &b"plain"[..],
+            &[0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22],
+        ]
+        .concat();
+        assert_eq!(agreed(&set, &plain, 13, false), Some("Any.Test.Any"));
+        let pe = [&b"MZ"[..], &plain].concat();
+        assert_eq!(agreed(&set, &pe, 15, false), Some("Any.Test.Any"));
+        // Truncated, or not: a body signature is looked for either way.
+        assert_eq!(
+            agreed(&set, &file(b"\x7fELF"), 5000, true),
+            Some("Unix.Test.Elf")
+        );
+    }
+
+    /// Every occurrence of every anchor `keep` says yes to, as `(order key position, anchor
+    /// number, start)` in the order a scan must report them, found by comparing each anchor at
+    /// every position.
+    fn plain_occurrences(
+        set: &PatternSet,
+        text: &[u8],
+        keep: impl Fn(usize) -> bool,
+    ) -> Vec<(usize, usize, usize)> {
+        let anchors = set.anchors.as_ref().unwrap();
+        let mut occurrences = Vec::new();
+        for group in (0..anchors.groups()).filter(|&group| keep(group)) {
+            let first = anchors.signatures_of(group)[0];
+            let anchor = set
+                .pool
+                .anchor(&set.signatures[first as usize])
+                .to_ascii_lowercase();
+            let order = best_of(0..=anchor.len() - MIN_ANCHOR, |offset| {
+                window_score(&anchor[offset..offset + MIN_ANCHOR])
+            })
+            .unwrap();
+            for start in 0..(text.len() + 1).saturating_sub(anchor.len()) {
+                if text[start..start + anchor.len()].eq_ignore_ascii_case(&anchor) {
+                    occurrences.push((start + order, group, start));
+                }
+            }
+        }
+        occurrences.sort_unstable();
+        occurrences
+    }
+
+    #[test]
+    fn occurrences_are_reported_in_order_whatever_key_finds_them() {
+        let mut state = 0xbb67_ae85_84ca_a73bu64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        // Signatures and texts made of the same few pieces, so anchors overlap, crowd under
+        // shared keys, and are filed under keys other than their order keys: function prologues
+        // whose capitals lowercase to rare bytes, .NET table rows, UTF-16 words.
+        let tokens: [&[u8]; 10] = [
+            b"\x55\x8b\xec\x51",
+            b"\x55\x8b\xec\x83\xec",
+            b"\xff\xff\xff\x08",
+            b"\xf0\x30\x00\x00",
+            b"\x00\x00\x00\x01",
+            b"I\x00n\x00v\x00o\x00k\x00e\x00",
+            b"R\x00u\x00n\x00",
+            b"QZpX",
+            b"\x9a\x1b\xc7",
+            b"Deflate",
+        ];
+        for _ in 0..30 {
+            let mut lines = Vec::new();
+            for number in 0..30 {
+                let mut bytes = Vec::new();
+                while bytes.len() < 10 {
+                    bytes.extend_from_slice(tokens[next(tokens.len() as u64) as usize]);
+                }
+                bytes.truncate(10 + next(10) as usize);
+                lines.push(format!("Win.Test.T{number}:0:*:{}", hex::encode(&bytes)));
+            }
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let (set, _) = set_of(&refs);
+            let anchors = set.anchors.as_ref().unwrap();
+            let filter = &anchors.filters[class_of(&[false; Target::ALL.len()], false)];
+            for _ in 0..5 {
+                let mut text = Vec::new();
+                while text.len() < 1500 {
+                    let token = tokens[next(tokens.len() as u64) as usize];
+                    if next(4) == 0 {
+                        text.extend(token.to_ascii_uppercase());
+                    } else {
+                        text.extend_from_slice(token);
+                    }
+                }
+                let expected = plain_occurrences(&set, &text, |_| true);
+                assert!(expected.len() > 20, "{} occurrences", expected.len());
+                let expected: Vec<(usize, usize)> = expected
+                    .into_iter()
+                    .map(|(_, group, start)| (group, start))
+                    .collect();
+                // Whole, and as the chunks of a split scan report them, joined in order.
+                for chunk in [text.len(), 1, 7, 100] {
+                    let mut found = Vec::new();
+                    for first in (0..text.len()).step_by(chunk) {
+                        filter.for_each_match(&text, first..first + chunk, |group, start| {
+                            found.push((group, start));
+                            true
+                        });
+                    }
+                    assert_eq!(found, expected, "chunks of {chunk}");
+                }
+            }
         }
     }
 }
