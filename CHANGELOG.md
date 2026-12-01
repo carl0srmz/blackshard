@@ -80,6 +80,14 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- 2,268 more ClamAV signatures are loaded (403,493 in all): those written for text as ClamAV
+  normalizes it (target type 7: script droppers, batch and PowerShell trojans, miners), for
+  images (type 5) and for Java classes (type 12). Text is normalized exactly as ClamAV does it
+  (`textnorm.c`: letters lowercased, each run of whitespace one space, control and non-ASCII bytes
+  dropped), and only for the files ClamAV normalizes: text by its first kilobyte, or UTF-16 text,
+  of at most 5 MB, that ClamAV's own file type magic (`daily.ftm`, now loaded) does not make mail,
+  HTML or anything else. The normalized text is matched against these signatures and those for any
+  file, as ClamAV matches it.
 - ClamAV signatures with alternatives (`(aa|bbcc|d?)`, negated `!(aa|bb)`), nibble wildcards
   (`a?`, `?a`), byte-count ranges (`aa[n-m]`, `[n-m]aa`) and short exact gaps at either end, and
   those for Mach-O files, now load: 2,018 more signatures (401,225 of the 414,000 in the live

@@ -49,16 +49,25 @@ enum Target {
     Pdf,
     /// A Mach-O program or library for one architecture, 32 or 64-bit, either byte order.
     MachO,
+    /// An image: BMP, GIF, PNG, JPEG, JPEG 2000 or TIFF, as ClamAV's file type magic tells them.
+    Graphics,
+    /// A compiled Java class.
+    Java,
+    /// Text as ClamAV normalizes it (see `textnorm`): never a file's own bytes.
+    Text,
 }
 
 impl Target {
-    const ALL: [Target; 6] = [
+    const ALL: [Target; 9] = [
         Self::Any,
         Self::Pe,
         Self::Ole2,
         Self::Elf,
         Self::Pdf,
         Self::MachO,
+        Self::Graphics,
+        Self::Java,
+        Self::Text,
     ];
 
     fn index(self) -> usize {
@@ -69,7 +78,26 @@ impl Target {
             Self::Elf => 3,
             Self::Pdf => 4,
             Self::MachO => 5,
+            Self::Graphics => 6,
+            Self::Java => 7,
+            Self::Text => 8,
         }
+    }
+
+    /// A target by its number in a signature line, where this matcher understands it.
+    fn from_number(number: &str) -> Option<Self> {
+        Some(match number {
+            "0" => Self::Any,
+            "1" => Self::Pe,
+            "2" => Self::Ole2,
+            "5" => Self::Graphics,
+            "6" => Self::Elf,
+            "7" => Self::Text,
+            "9" => Self::MachO,
+            "10" => Self::Pdf,
+            "12" => Self::Java,
+            _ => return None,
+        })
     }
 
     fn applies_to(self, text: &[u8]) -> bool {
@@ -87,6 +115,26 @@ impl Target {
                     [0xfe, 0xed, 0xfa, 0xce | 0xcf] | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
                 )
             }),
+            // The magic of ClamAV's file types for images (daily.ftm), which its graphics
+            // signatures are matched against.
+            Self::Graphics => [
+                &b"BM"[..],
+                b"GIF",
+                b"\x89PNG",
+                b"\xff\xd8\xff",
+                b"II*\0",
+                b"MM",
+                b"\0\0\0\x0cjP  \r\n\x87\n",
+            ]
+            .iter()
+            .any(|magic| text.starts_with(magic)),
+            // A Mach-O universal binary begins the same way, with a small count of
+            // architectures where a class has its version.
+            Self::Java => text.get(..8).is_some_and(|head| {
+                head.starts_with(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0])
+                    && matches!(head[7], 0x20..=0x3f)
+            }),
+            Self::Text => false,
         }
     }
 }
@@ -777,13 +825,21 @@ fn class_of(applies: &[bool; Target::ALL.len()], truncated: bool) -> usize {
 fn classes_of(signature: &Signature) -> u16 {
     let mut classes = 0u16;
     for kind in 0..KINDS {
-        // Any other target (a PDF is recognised by text near the start) can be in any kind of
-        // file.
         let possible = match KIND_TARGETS
             .iter()
             .position(|target| *target == signature.target)
         {
             Some(index) => kind == index + 1,
+            // Images and Java classes are recognised by how they begin too, so they are none of
+            // the kinds, and normalized text is scanned as a file of no kind.
+            None if matches!(
+                signature.target,
+                Target::Graphics | Target::Java | Target::Text
+            ) =>
+            {
+                kind == 0
+            }
+            // A PDF is recognised by text near the start, and can be any kind of file.
             None => true,
         };
         if possible {
@@ -1525,6 +1581,26 @@ impl PatternSet {
         kept
     }
 
+    /// Reads one line in `.ndb` form held only to [`MIN_ANCHOR`] fixed bytes; see
+    /// `filetypes`.
+    pub(crate) fn ingest_weak(&mut self, line: &str, stats: &mut PatternStats) -> bool {
+        let mut parsed = ParsedLines::default();
+        let kept = match parse_line_with(line, MIN_ANCHOR) {
+            Parsed::Kept(draft) => {
+                let signature = parsed.pool.store(&draft);
+                parsed.signatures.push(signature);
+                parsed.stats.loaded += 1;
+                true
+            }
+            other => {
+                parsed.stats.reject(other);
+                false
+            }
+        };
+        stats.merge(self.add(parsed));
+        kept
+    }
+
     /// Reads one `.ldb` line; see [`ParsedLines::read_logical`].
     pub fn ingest_logical(&mut self, line: &str, stats: &mut PatternStats) -> bool {
         let mut parsed = ParsedLines::default();
@@ -1657,11 +1733,29 @@ impl PatternSet {
     /// signatures anchored to the end of the file cannot be judged, and neither can a logical
     /// signature, whose expression may depend on something not being there.
     pub fn scan(&self, text: &[u8], file_size: u64, truncated: bool) -> Scanned<'_> {
+        self.scan_as(text, View::of(text, file_size, truncated))
+    }
+
+    /// [`PatternSet::scan`] for text ClamAV has normalized (see `textnorm`): matched against the
+    /// signatures for normalized text and those for any file, as a whole file of its own.
+    pub fn scan_normalized_text(&self, normalized: &[u8]) -> Scanned<'_> {
+        let mut applies = [false; Target::ALL.len()];
+        applies[Target::Any.index()] = true;
+        applies[Target::Text.index()] = true;
+        let view = View {
+            file_size: normalized.len() as u64,
+            truncated: false,
+            applies,
+        };
+        self.scan_as(normalized, view)
+    }
+
+    fn scan_as(&self, text: &[u8], view: View) -> Scanned<'_> {
         let mut work = (0u64, 0u64);
         let split = Split::for_text(text.len());
         // A deep analysis (see `scan_budget`) may spend more before it gives up.
         let max_steps = MAX_SCAN_STEPS.saturating_mul(crate::scan_budget::factor() as usize);
-        let scanned = self.scan_counting(text, file_size, truncated, split, max_steps, &mut work);
+        let scanned = self.scan_counting(text, view, split, max_steps, &mut work);
         let (hits, verified) = work;
         self.anchor_hits.fetch_add(hits, Ordering::Relaxed);
         self.verifications.fetch_add(verified, Ordering::Relaxed);
@@ -1797,8 +1891,7 @@ impl PatternSet {
     fn scan_counting(
         &self,
         text: &[u8],
-        file_size: u64,
-        truncated: bool,
+        view: View,
         split: Split,
         max_steps: usize,
         work: &mut (u64, u64),
@@ -1809,8 +1902,11 @@ impl PatternSet {
                 complete: true,
             };
         };
-        // Which kinds of file this is, decided once rather than at every hit.
-        let applies = Target::ALL.map(|target| target.applies_to(text));
+        let View {
+            file_size,
+            truncated,
+            applies,
+        } = view;
         let layout = PeLayout::read(text);
         let walker = Walker {
             set: self,
@@ -1894,6 +1990,26 @@ impl PatternSet {
         }
         scratch.clear();
         found.map(|logical| self.pool.name(self.logicals[logical as usize].name))
+    }
+}
+
+/// How a scan sees its text: the size of the whole file, whether the text is only its start, and
+/// which targets apply to it, decided once rather than at every hit.
+#[derive(Debug, Clone, Copy)]
+struct View {
+    file_size: u64,
+    truncated: bool,
+    applies: [bool; Target::ALL.len()],
+}
+
+impl View {
+    /// A file's own bytes, `text` being all of it or (`truncated`) its start.
+    fn of(text: &[u8], file_size: u64, truncated: bool) -> Self {
+        Self {
+            file_size,
+            truncated,
+            applies: Target::ALL.map(|target| target.applies_to(text)),
+        }
     }
 }
 
@@ -2248,6 +2364,11 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
 }
 
 fn parse_line(line: &str) -> Parsed {
+    parse_line_with(line, MIN_FIXED_BYTES)
+}
+
+/// An `.ndb` line, kept if it has at least `min_fixed` fixed bytes.
+fn parse_line_with(line: &str, min_fixed: usize) -> Parsed {
     let fields: Vec<&str> = line.trim().split(':').collect();
     if fields.len() < 4 {
         return Parsed::Unsupported("ndb: malformed line");
@@ -2256,14 +2377,8 @@ fn parse_line(line: &str) -> Parsed {
     if name.is_empty() {
         return Parsed::Unsupported("ndb: malformed line");
     }
-    let target = match fields[1].trim() {
-        "0" => Target::Any,
-        "1" => Target::Pe,
-        "2" => Target::Ole2,
-        "6" => Target::Elf,
-        "9" => Target::MachO,
-        "10" => Target::Pdf,
-        _ => return Parsed::Unsupported("ndb: target type (text, mail, graphics, ...)"),
+    let Some(target) = Target::from_number(fields[1].trim()) else {
+        return Parsed::Unsupported("ndb: target type (HTML, mail, Flash, ...)");
     };
     let Some(offset) = parse_offset(fields[2].trim()) else {
         return Parsed::Unsupported("ndb: offset form");
@@ -2272,7 +2387,7 @@ fn parse_line(line: &str) -> Parsed {
     if matches!(offset.base, Base::EntryPoint(_) | Base::Section { .. }) && target != Target::Pe {
         return Parsed::Unsupported("ndb: PE offset on a non-PE target");
     }
-    build_signature(name, target, offset, fields[3].trim(), MIN_FIXED_BYTES)
+    build_signature(name, target, offset, fields[3].trim(), min_fixed)
 }
 
 /// A signature from its parts, kept only if it has at least `min_fixed` fixed bytes and a fixed
@@ -2466,17 +2581,7 @@ fn parse_target_block(text: &str) -> Option<(Target, Option<(u64, u64)>)> {
     for entry in text.split(',') {
         let (key, value) = entry.split_once(':')?;
         match key.trim() {
-            "Target" => {
-                target = Some(match value.trim() {
-                    "0" => Target::Any,
-                    "1" => Target::Pe,
-                    "2" => Target::Ole2,
-                    "6" => Target::Elf,
-                    "9" => Target::MachO,
-                    "10" => Target::Pdf,
-                    _ => return None,
-                });
-            }
+            "Target" => target = Some(Target::from_number(value.trim())?),
             "FileSize" => {
                 let (least, most) = value.trim().split_once('-')?;
                 file_size = Some((least.parse().ok()?, most.parse().ok()?));
@@ -3777,7 +3882,7 @@ mod tests {
             "Unsupported.Nested:0:*:(aa|(bb|cc))11223344556677889900",
             "Unsupported.Offset:1:VI:11223344556677889900",
             "Unsupported.EpOutsidePe:0:EP+0:11223344556677889900",
-            "Unsupported.Text:7:*:11223344556677889900",
+            "Unsupported.Html:3:*:11223344556677889900",
             "garbage",
             "",
         ]);
@@ -4782,7 +4887,8 @@ mod tests {
         split: Split,
         max_steps: usize,
     ) -> Scanned<'a> {
-        set.scan_counting(text, file_size, truncated, split, max_steps, &mut (0, 0))
+        let view = View::of(text, file_size, truncated);
+        set.scan_counting(text, view, split, max_steps, &mut (0, 0))
     }
 
     /// What a scan must answer, worked out the plain way: every occurrence of every anchor,
@@ -5701,5 +5807,47 @@ mod tests {
         );
         let size = text.len() as u64;
         assert_eq!(agreed(&set, &text, size, false), Some("Win.Test.Far"));
+    }
+
+    #[test]
+    fn image_and_java_class_signatures_apply_to_those_files_only() {
+        let (set, stats) = set(&[
+            "Img.Test.Image:5:*:deadbeefcafef00d",
+            "Java.Test.Class:12:*:0102030405060708",
+        ]);
+        assert_eq!(stats.loaded, 2);
+        let image_body = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xf0, 0x0d];
+        let magics: [&[u8]; 5] = [
+            b"\x89PNG\r\n",
+            b"GIF89a",
+            b"\xff\xd8\xff\xe0",
+            b"BM",
+            b"II*\0",
+        ];
+        for magic in magics {
+            let image = [magic, &image_body].concat();
+            assert_eq!(scan(&set, &image), Some("Img.Test.Image"), "{magic:?}");
+        }
+        assert_eq!(
+            scan(&set, &[b"text ".as_slice(), &image_body].concat()),
+            None
+        );
+        let class_body = [1, 2, 3, 4, 5, 6, 7, 8];
+        let class = [&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34][..], &class_body].concat();
+        assert_eq!(scan(&set, &class), Some("Java.Test.Class"));
+        // A Mach-O universal binary with two architectures begins the same way.
+        let universal = [&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2][..], &class_body].concat();
+        assert_eq!(scan(&set, &universal), None);
+    }
+
+    #[test]
+    fn normalized_text_signatures_never_apply_to_raw_bytes() {
+        let (set, stats) = set(&["Txt.Test.Script:7:*:6e6f726d616c697a6564"]);
+        assert_eq!(stats.loaded, 1);
+        assert_eq!(scan(&set, b"normalized"), None);
+        assert_eq!(
+            set.scan_normalized_text(b"normalized").found,
+            Some("Txt.Test.Script")
+        );
     }
 }
