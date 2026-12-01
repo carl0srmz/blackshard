@@ -14,6 +14,11 @@ const MAX_ENTRY_NAME_CHARS: usize = 512;
 const MAX_FINDINGS: usize = 32;
 const MAX_INSPECTION_TIME: Duration = Duration::from_millis(750);
 
+/// [`MAX_INSPECTION_TIME`], or more in a deep analysis (see `scan_budget`).
+fn inspection_time() -> Duration {
+    MAX_INSPECTION_TIME * crate::scan_budget::factor()
+}
+
 #[derive(Debug, Clone)]
 pub struct EmbeddedFinding {
     pub path: String,
@@ -133,7 +138,7 @@ where
     }
     let started = Instant::now();
     for (path, size, name) in entries.into_iter().take(MAX_ARCHIVE_ENTRIES) {
-        if started.elapsed() > MAX_INSPECTION_TIME {
+        if started.elapsed() > inspection_time() {
             report.incomplete = true;
             break;
         }
@@ -273,7 +278,7 @@ fn walk_zip<F>(
         state.report.limit_triggered = true;
         return;
     }
-    if state.started.elapsed() > MAX_INSPECTION_TIME {
+    if state.started.elapsed() > inspection_time() {
         state.report.incomplete = true;
         return;
     }
@@ -290,7 +295,7 @@ fn walk_zip<F>(
 
     for index in 0..archive.len() {
         if state.report.scanned_entries >= MAX_ARCHIVE_ENTRIES
-            || state.started.elapsed() > MAX_INSPECTION_TIME
+            || state.started.elapsed() > inspection_time()
         {
             state.report.incomplete = true;
             break;

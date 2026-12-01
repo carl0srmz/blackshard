@@ -34,6 +34,7 @@ pub mod repair;
 pub mod rollback;
 pub mod rootkit_scan;
 pub mod rules;
+pub mod scan_budget;
 pub mod scan_manager;
 pub mod scan_priority;
 pub mod self_test;

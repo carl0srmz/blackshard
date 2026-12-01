@@ -220,7 +220,7 @@ impl RuleEngine {
 
     fn scan_with(&self, scanner: &mut Scanner<'_>, bytes: &[u8]) -> Result<Vec<RuleMatch>, String> {
         scanner
-            .set_timeout(Duration::from_millis(250))
+            .set_timeout(Duration::from_millis(250) * crate::scan_budget::factor())
             .max_matches_per_pattern(32)
             .fast_scan(true);
         let results = scanner

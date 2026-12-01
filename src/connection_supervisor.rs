@@ -4,11 +4,11 @@ use crate::deadline_queue::{DeadlineQueue, Refused};
 use crate::history::{EventHistory, EventKind, SecurityEvent};
 use crate::quarantine::QuarantineStore;
 use crate::realtime::{
-    hresult_text, interruptible_wait, missing_driver_features, notification_path,
+    follow_up_worker, hresult_text, interruptible_wait, missing_driver_features, notification_path,
     query_driver_health, realtime_worker, reply, reply_status, valid_notification,
-    BlackshardMessage, DriverVerdict, FilterConnectCommunicationPort, FilterGetMessage,
+    BlackshardMessage, DriverVerdict, FilterConnectCommunicationPort, FilterGetMessage, FollowUp,
     ProtectionConnection, RealtimeCounters, RealtimeEvent, SharedDetectionEngine, WorkItem,
-    OPERATION_EXECUTE_SECTION, OPERATION_IMAGE_LOAD, OPERATION_PROCESS_CREATE,
+    FOLLOW_UP_QUEUE, OPERATION_EXECUTE_SECTION, OPERATION_IMAGE_LOAD, OPERATION_PROCESS_CREATE,
     OPERATION_PROTECTED_METADATA, OPERATION_PROTECTED_WRITE,
 };
 use crate::verdict_cache::VerdictCache;
@@ -231,6 +231,36 @@ pub fn connection_loop(
         // Requests are about 6 KB each (a path and a command line), so the queue holds boxes:
         // handing one over moves a pointer.
         let queue = DeadlineQueue::<Box<WorkItem>>::new(worker_count * 32);
+        let follow_ups = DeadlineQueue::<FollowUp>::new(FOLLOW_UP_QUEUE);
+        let follow_up_thread = {
+            let consumer = follow_ups.consumer();
+            let engine = Arc::clone(&engine);
+            let quarantine = Arc::clone(&quarantine);
+            let history = Arc::clone(&history);
+            let settings = Arc::clone(&settings);
+            let events = events.clone();
+            let counters = Arc::clone(&counters);
+            let stop = Arc::clone(&stop);
+            let verdict_cache = Arc::clone(&verdict_cache);
+            let definition_generation = Arc::clone(&definition_generation);
+            thread::Builder::new()
+                .name("realtime-follow-up".to_owned())
+                .spawn(move || {
+                    follow_up_worker(
+                        consumer,
+                        engine,
+                        quarantine,
+                        history,
+                        settings,
+                        events,
+                        counters,
+                        stop,
+                        verdict_cache,
+                        definition_generation,
+                    )
+                })
+                .expect("failed to spawn the real-time follow-up thread")
+        };
         let mut scan_workers = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
             let consumer = queue.consumer();
@@ -245,6 +275,7 @@ pub fn connection_loop(
             let process_trust_cache = Arc::clone(&process_trust_cache);
             let worker_verdict_cache = Arc::clone(&verdict_cache);
             let worker_definition_generation = Arc::clone(&definition_generation);
+            let worker_follow_ups = Arc::clone(&follow_ups);
             // Named, so a panic in the service log says which thread it took down.
             let spawned = thread::Builder::new()
                 .name(format!("realtime-worker-{index}"))
@@ -262,6 +293,7 @@ pub fn connection_loop(
                         process_trust_cache,
                         worker_verdict_cache,
                         worker_definition_generation,
+                        worker_follow_ups,
                     )
                 });
             scan_workers.push(spawned.expect("failed to spawn a real-time worker thread"));
@@ -358,6 +390,8 @@ pub fn connection_loop(
         for worker in scan_workers {
             let _ = worker.join();
         }
+        follow_ups.close();
+        let _ = follow_up_thread.join();
 
         log::warn!(
             "Disconnected. Reason: {}. Uptime: {}s. Generation: {}. Workers: {}.",

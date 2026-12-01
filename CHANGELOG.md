@@ -163,6 +163,14 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- A file a real-time scan could not analyse completely is analysed again in the background, so
+  one built to be slow is still convicted. A scan with the driver waiting keeps its budgets tight
+  (a quarter second for the YARA rules, three quarters for an archive, about a second of byte
+  patterns), and a file that ran out of one was let through with an incomplete verdict, never
+  cached: every later open scanned it again for the same incomplete answer. Such a file is now
+  queued, once per version, for a thread below normal priority that analyses it with every budget
+  sixteen times as large, caches that verdict, and quarantines and reports a detection as a
+  real-time one ("detected on a deeper look").
 - Requests for a file that is already being scanned wait for that scan's answer instead of
   scanning it again. Starting a program asks about its file twice almost at once, and a DLL many
   programs load at sign-in is asked about by each; every request missed the cache while the first

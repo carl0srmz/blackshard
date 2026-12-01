@@ -1149,7 +1149,8 @@ fn container_completeness(
     entry_gave_up: bool,
 ) -> crate::engine::AnalysisCompleteness {
     use crate::engine::AnalysisCompleteness;
-    if entry_gave_up || (incomplete && elapsed >= ARCHIVE_INSPECTION_TIME_BUDGET) {
+    let budget = ARCHIVE_INSPECTION_TIME_BUDGET * crate::scan_budget::factor();
+    if entry_gave_up || (incomplete && elapsed >= budget) {
         AnalysisCompleteness::TimedOut
     } else if incomplete && current == AnalysisCompleteness::Complete {
         // Part of the container went unread, so a clean result says less than it seems to.

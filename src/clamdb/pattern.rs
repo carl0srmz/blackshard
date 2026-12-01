@@ -1659,8 +1659,9 @@ impl PatternSet {
     pub fn scan(&self, text: &[u8], file_size: u64, truncated: bool) -> Scanned<'_> {
         let mut work = (0u64, 0u64);
         let split = Split::for_text(text.len());
-        let scanned =
-            self.scan_counting(text, file_size, truncated, split, MAX_SCAN_STEPS, &mut work);
+        // A deep analysis (see `scan_budget`) may spend more before it gives up.
+        let max_steps = MAX_SCAN_STEPS.saturating_mul(crate::scan_budget::factor() as usize);
+        let scanned = self.scan_counting(text, file_size, truncated, split, max_steps, &mut work);
         let (hits, verified) = work;
         self.anchor_hits.fetch_add(hits, Ordering::Relaxed);
         self.verifications.fetch_add(verified, Ordering::Relaxed);

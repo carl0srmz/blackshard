@@ -1,5 +1,6 @@
 use crate::behavior::{ProcessTrust, RansomwareMonitor};
 use crate::config::Settings;
+use crate::deadline_queue::DeadlineQueue;
 use crate::detection::{
     open_candidate_file, opened_change_time, opened_file_identity, DetectionEngine,
     DetectionReport, DetectionVerdict,
@@ -539,6 +540,7 @@ pub(crate) fn realtime_worker(
     process_trust_cache: Arc<Mutex<HashMap<(u32, u64), ProcessTrust>>>,
     verdict_cache: Arc<RwLock<VerdictCache>>,
     definition_generation: Arc<AtomicU64>,
+    follow_ups: Arc<DeadlineQueue<FollowUp>>,
 ) {
     // Requests come soonest deadline first; see `deadline_queue`.
     while let Some(item) = queue.take() {
@@ -664,12 +666,15 @@ pub(crate) fn realtime_worker(
                             Duration::ZERO,
                         ),
                         kernel_path.clone(),
+                        None,
                     )
                 }
             };
+            let mut scanned_key = None;
             let report = match opened_file_identity(&file) {
                 Ok(identity) if identity.file_id == notification.file_id => {
                     let key = verdict_cache_key(&file, &identity, &notification);
+                    scanned_key = Some(key.clone());
                     let cached = verdict_cache
                         .write()
                         .ok()
@@ -730,16 +735,16 @@ pub(crate) fn realtime_worker(
             } else {
                 kernel_path.clone()
             };
-            (report, path)
+            (report, path, scanned_key)
         };
-        let (mut report, mut path) = scan();
+        let (mut report, mut path, mut scanned_key) = scan();
         // An execution that could not be judged: the file changed underneath the scan, was swapped
         // for another, or could not be opened. Those are the tricks a launcher plays to get an
         // image past the scan, so it is tried once more and then refused unless it is signed.
         if notification.operation == OPERATION_EXECUTE_SECTION
             && report.verdict == DetectionVerdict::Error
         {
-            (report, path) = scan();
+            (report, path, scanned_key) = scan();
             if report.verdict == DetectionVerdict::Error
                 && !trust::verify_file_cached(&path).is_trusted()
             {
@@ -812,74 +817,30 @@ pub(crate) fn realtime_worker(
         // For an execution, denying the image section already stops the program, and the process
         // that requested the section is the one launching it, not the program itself.
 
-        let mut quarantine_record = None;
-        let mut action_error = None;
-        if report.should_quarantine() {
-            let threat_name = report.threat_name.as_deref().unwrap_or("Known.Malware");
-            let should_quarantine = settings
-                .read()
-                .map(|value| value.automatic_quarantine)
-                .unwrap_or(true);
-            if should_quarantine {
-                let quarantine_result = match report.sha256.as_deref() {
-                    Some(hash) => quarantine.quarantine_verified(
-                        &openable_path,
-                        threat_name,
-                        report.risk_score,
-                        hash,
-                        report.file_size,
-                        Some(notification.file_id).filter(|id| *id != 0),
-                    ),
-                    None => Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "the complete file was not hashed; automatic quarantine was withheld",
-                    )),
-                };
-                match quarantine_result {
-                    Ok(record) => {
-                        let isolated = record.state == IsolationState::Isolated;
-                        if isolated {
-                            if let Ok(mut value) = counters.lock() {
-                                value.quarantined += 1;
-                            }
-                        } else {
-                            action_error = Some(
-                                "the source remained after creating a neutralized copy".to_owned(),
-                            );
-                        }
-                        let mut event = SecurityEvent::new(
-                            if isolated {
-                                EventKind::Quarantined
-                            } else {
-                                EventKind::QuarantineFailed
-                            },
-                            if isolated {
-                                "Real-time threat moved to quarantine"
-                            } else {
-                                "Real-time threat blocked; original could not be removed"
-                            },
-                        );
-                        event.path = Some(path.clone());
-                        event.threat_name = Some(threat_name.to_owned());
-                        event.risk_score = Some(report.risk_score);
-                        event.details = record.cleanup_summary();
-                        let _ = history.append(&event);
-                        quarantine_record = Some(record);
-                    }
-                    Err(error) => {
-                        action_error = Some(error.to_string());
-                        let mut event = SecurityEvent::new(
-                            EventKind::QuarantineFailed,
-                            "Real-time threat blocked; quarantine failed",
-                        );
-                        event.path = Some(path.clone());
-                        event.threat_name = Some(threat_name.to_owned());
-                        event.risk_score = Some(report.risk_score);
-                        event.details = action_error.clone();
-                        let _ = history.append(&event);
-                    }
-                }
-            }
+        let (quarantine_record, action_error) = quarantine_detection(
+            &report,
+            (&openable_path, &path),
+            notification.file_id,
+            &settings,
+            &quarantine,
+            &history,
+            &counters,
+        );
+
+        // A file this scan could not analyse completely (it ran out of a budget the driver's wait
+        // imposes) is analysed again in the background with deeper budgets, so one built to be
+        // slow is still convicted, and the verdict is cached for its next open.
+        if let Some(key) = scanned_key.filter(|_| needs_follow_up(&report)) {
+            queue_follow_up(
+                &follow_ups,
+                FollowUp {
+                    path: openable_path.clone(),
+                    reported_path: path.clone(),
+                    file_id: notification.file_id,
+                    key,
+                    process_id: notification.process_id,
+                },
+            );
         }
 
         // "Accepted" alone only means the driver received the reply. A suspicious verdict is an
@@ -952,6 +913,249 @@ pub(crate) fn realtime_worker(
                 action_error,
             })));
         }
+    }
+}
+
+/// Moves a detected file to quarantine, if it may be and the settings say so, and records what
+/// happened. `paths` are where the file is opened and how it is shown. Returns the record, and
+/// what went wrong if the file was not isolated.
+fn quarantine_detection(
+    report: &DetectionReport,
+    (openable_path, path): (&Path, &Path),
+    file_id: u64,
+    settings: &RwLock<Settings>,
+    quarantine: &QuarantineStore,
+    history: &EventHistory,
+    counters: &Mutex<RealtimeCounters>,
+) -> (Option<QuarantineRecord>, Option<String>) {
+    let should_quarantine = settings
+        .read()
+        .map(|value| value.automatic_quarantine)
+        .unwrap_or(true);
+    if !report.should_quarantine() || !should_quarantine {
+        return (None, None);
+    }
+    let threat_name = report.threat_name.as_deref().unwrap_or("Known.Malware");
+    let quarantine_result = match report.sha256.as_deref() {
+        Some(hash) => quarantine.quarantine_verified(
+            openable_path,
+            threat_name,
+            report.risk_score,
+            hash,
+            report.file_size,
+            Some(file_id).filter(|id| *id != 0),
+        ),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the complete file was not hashed; automatic quarantine was withheld",
+        )),
+    };
+    match quarantine_result {
+        Ok(record) => {
+            let isolated = record.state == IsolationState::Isolated;
+            let mut action_error = None;
+            if isolated {
+                if let Ok(mut value) = counters.lock() {
+                    value.quarantined += 1;
+                }
+            } else {
+                action_error =
+                    Some("the source remained after creating a neutralized copy".to_owned());
+            }
+            let mut event = SecurityEvent::new(
+                if isolated {
+                    EventKind::Quarantined
+                } else {
+                    EventKind::QuarantineFailed
+                },
+                if isolated {
+                    "Real-time threat moved to quarantine"
+                } else {
+                    "Real-time threat blocked; original could not be removed"
+                },
+            );
+            event.path = Some(path.to_path_buf());
+            event.threat_name = Some(threat_name.to_owned());
+            event.risk_score = Some(report.risk_score);
+            event.details = record.cleanup_summary();
+            let _ = history.append(&event);
+            (Some(record), action_error)
+        }
+        Err(error) => {
+            let action_error = Some(error.to_string());
+            let mut event = SecurityEvent::new(
+                EventKind::QuarantineFailed,
+                "Real-time threat blocked; quarantine failed",
+            );
+            event.path = Some(path.to_path_buf());
+            event.threat_name = Some(threat_name.to_owned());
+            event.risk_score = Some(report.risk_score);
+            event.details = action_error.clone();
+            let _ = history.append(&event);
+            (None, action_error)
+        }
+    }
+}
+
+/// A file a real-time scan could not analyse completely, to be analysed again.
+pub(crate) struct FollowUp {
+    /// Where it is opened.
+    path: PathBuf,
+    /// How it is shown.
+    reported_path: PathBuf,
+    file_id: u64,
+    /// The version of the file that was scanned; another version is left to its own next open.
+    key: VerdictCacheKey,
+    process_id: u32,
+}
+
+/// How many files may wait to be analysed again. More are dropped: an incomplete verdict is never
+/// cached, so the file is scanned again at its next open and queued again then.
+pub(crate) const FOLLOW_UP_QUEUE: usize = 64;
+
+/// The file versions queued or analysed again already, so one opened over and over is analysed
+/// again once, not on every open. Emptied when it grows past a few thousand.
+static FOLLOWED_UP: std::sync::LazyLock<Mutex<std::collections::HashSet<VerdictCacheKey>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether a real-time scan's report calls for a deeper analysis: it was not cut short for a
+/// reason a rescan repeats (see `verdict_cache::repeats_on_rescan`), and it neither convicted the
+/// file nor failed to scan it.
+fn needs_follow_up(report: &DetectionReport) -> bool {
+    !report.from_cache
+        && matches!(
+            report.verdict,
+            DetectionVerdict::Clean | DetectionVerdict::Suspicious
+        )
+        && !crate::verdict_cache::repeats_on_rescan(report.analysis_completeness)
+}
+
+fn queue_follow_up(queue: &DeadlineQueue<FollowUp>, follow_up: FollowUp) {
+    {
+        let mut followed = FOLLOWED_UP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if followed.len() > 4096 {
+            followed.clear();
+        }
+        if !followed.insert(follow_up.key.clone()) {
+            return;
+        }
+    }
+    let path = follow_up.reported_path.clone();
+    // Deadlines do not order follow-ups; already past, they are taken in the order they came.
+    if queue
+        .try_push(follow_up, std::time::Instant::now())
+        .is_err()
+    {
+        log::warn!("Too many files wait to be analysed again; {path:?} will be at its next open");
+    } else {
+        log::info!(
+            "{path:?} was not analysed completely in time; analysing it again in the background"
+        );
+    }
+}
+
+/// Analyses again, one at a time and below normal priority, the files real-time scans could not
+/// analyse completely, with every budget [`crate::scan_budget::DEEP_FACTOR`] times as large. The
+/// verdict is cached, and a detection is quarantined and reported as any real-time one is.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn follow_up_worker(
+    queue: crate::deadline_queue::Consumer<FollowUp>,
+    engine: SharedDetectionEngine,
+    quarantine: Arc<QuarantineStore>,
+    history: Arc<EventHistory>,
+    settings: Arc<RwLock<Settings>>,
+    events: mpsc::SyncSender<RealtimeEvent>,
+    counters: Arc<Mutex<RealtimeCounters>>,
+    stop: Arc<AtomicBool>,
+    verdict_cache: Arc<RwLock<VerdictCache>>,
+    definition_generation: Arc<AtomicU64>,
+) {
+    crate::scan_priority::lower_current_thread_priority();
+    while let Some(follow_up) = queue.take() {
+        if stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let enabled = settings
+            .read()
+            .map(|value| value.real_time_active() && !value.is_excluded(&follow_up.path))
+            .unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        let Ok(file) = open_candidate_file(&follow_up.path) else {
+            continue;
+        };
+        let Ok(identity) = opened_file_identity(&file) else {
+            continue;
+        };
+        let content_generation = follow_up.key.content_generation;
+        if identity.file_id != follow_up.file_id
+            || cache_key(&file, &identity, content_generation) != follow_up.key
+        {
+            // Changed since; its next open scans the new version.
+            continue;
+        }
+        let generation = definition_generation.load(Ordering::Acquire);
+        let active = Arc::clone(
+            &engine
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let report = crate::scan_budget::deep(|| active.scan_open_file(&file));
+        if cache_key(&file, &identity, content_generation) == follow_up.key {
+            if let Ok(mut cache) = verdict_cache.write() {
+                cache.insert(
+                    follow_up.key.clone(),
+                    CachedVerdict::from_report(&report, generation),
+                );
+            }
+        }
+        // Held open, the file could not be moved to quarantine.
+        drop(file);
+        log::info!(
+            "Analysed {:?} again with deeper budgets in {} ms: {:?} ({:?})",
+            follow_up.reported_path,
+            report.elapsed.as_millis(),
+            report.verdict,
+            report.analysis_completeness
+        );
+        if report.verdict != DetectionVerdict::Malicious {
+            continue;
+        }
+        if let Ok(mut value) = counters.lock() {
+            value.detected += 1;
+        }
+        let (quarantine_record, action_error) = quarantine_detection(
+            &report,
+            (&follow_up.path, &follow_up.reported_path),
+            follow_up.file_id,
+            &settings,
+            &quarantine,
+            &history,
+            &counters,
+        );
+        let mut event = SecurityEvent::new(
+            EventKind::Detection,
+            "Real-time malicious file detected on a deeper look",
+        );
+        event.path = Some(follow_up.reported_path.clone());
+        event.threat_name = report.threat_name.clone();
+        event.risk_score = Some(report.risk_score);
+        event.details = Some(format!(
+            "block_reply_accepted=false; found when analysed again after the real-time scan ran out of time; pid={}",
+            follow_up.process_id
+        ));
+        let _ = history.append(&event);
+        let _ = events.try_send(RealtimeEvent::Decision(Box::new(RealtimeDecision {
+            process_id: follow_up.process_id,
+            path: follow_up.reported_path,
+            report,
+            block_reply_accepted: false,
+            quarantine: quarantine_record,
+            action_error,
+        })));
     }
 }
 
@@ -1322,11 +1526,19 @@ fn verdict_cache_key(
     identity: &crate::detection::OpenedFileIdentity,
     notification: &BlackshardNotification,
 ) -> VerdictCacheKey {
+    cache_key(file, identity, notification.content_generation)
+}
+
+fn cache_key(
+    file: &File,
+    identity: &crate::detection::OpenedFileIdentity,
+    content_generation: u64,
+) -> VerdictCacheKey {
     VerdictCacheKey {
         volume_serial: identity.volume_serial_number as u64,
         file_id: identity.file_id,
         file_size: file.metadata().map(|m| m.len()).unwrap_or(0),
-        content_generation: notification.content_generation,
+        content_generation,
         change_time: opened_change_time(file).unwrap_or(0),
     }
 }
@@ -2685,9 +2897,8 @@ mod tests {
     /// Drives a real-time worker, without a driver, through one open of a file the engine knows
     /// by its digest, the driver answering as `answer` says. Returns what the worker decided and
     /// recorded.
-    fn open_known_sample(
-        answer: Replier,
-    ) -> (RealtimeDecision, RealtimeCounters, Vec<SecurityEvent>, bool) {
+    /// A harmless file in a new folder, and an engine that knows it by its digest.
+    fn known_sample() -> (tempfile::TempDir, PathBuf, DetectionEngine) {
         use crate::engine::{ScanConfig, ScanEngine, SignatureDatabase};
         let root = tempfile::tempdir().unwrap();
         let sample = root.path().join("sample.bin");
@@ -2706,7 +2917,13 @@ mod tests {
             ScanEngine::new(ScanConfig::default(), signatures).unwrap(),
             crate::rules::RuleEngine::builtin().unwrap(),
         );
+        (root, sample, engine)
+    }
 
+    fn open_known_sample(
+        answer: Replier,
+    ) -> (RealtimeDecision, RealtimeCounters, Vec<SecurityEvent>, bool) {
+        let (root, sample, engine) = known_sample();
         let file_id = opened_file_identity(&File::open(&sample).unwrap())
             .unwrap()
             .file_id;
@@ -2750,6 +2967,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             verdict_cache,
             Arc::new(AtomicU64::new(1)),
+            crate::deadline_queue::DeadlineQueue::new(FOLLOW_UP_QUEUE),
         );
         let decision = match decisions.try_recv() {
             Ok(RealtimeEvent::Decision(decision)) => *decision,
@@ -2791,5 +3009,116 @@ mod tests {
             .details
             .as_deref()
             .is_some_and(|details| details.contains("stopped waiting"))));
+    }
+
+    #[test]
+    fn only_a_fresh_incomplete_verdict_that_lets_the_file_through_is_followed_up() {
+        use crate::engine::AnalysisCompleteness;
+        let report = |verdict, completeness, from_cache| {
+            let mut report = DetectionReport::error("", Duration::ZERO);
+            report.verdict = verdict;
+            report.analysis_completeness = completeness;
+            report.from_cache = from_cache;
+            report
+        };
+        use DetectionVerdict::{Clean, Error, Malicious, Suspicious};
+        assert!(needs_follow_up(&report(
+            Clean,
+            AnalysisCompleteness::TimedOut,
+            false
+        )));
+        assert!(needs_follow_up(&report(
+            Suspicious,
+            AnalysisCompleteness::TimedOut,
+            false
+        )));
+        // Complete, or cut short where a rescan stops too: nothing more to learn.
+        assert!(!needs_follow_up(&report(
+            Clean,
+            AnalysisCompleteness::Complete,
+            false
+        )));
+        assert!(!needs_follow_up(&report(
+            Clean,
+            AnalysisCompleteness::PrefixOnly,
+            false
+        )));
+        // Already convicted, not scanned at all, or answered from the cache.
+        assert!(!needs_follow_up(&report(
+            Malicious,
+            AnalysisCompleteness::TimedOut,
+            false
+        )));
+        assert!(!needs_follow_up(&report(
+            Error,
+            AnalysisCompleteness::TimedOut,
+            false
+        )));
+        assert!(!needs_follow_up(&report(
+            Clean,
+            AnalysisCompleteness::TimedOut,
+            true
+        )));
+    }
+
+    #[test]
+    fn a_file_analysed_again_and_convicted_is_quarantined_cached_and_reported() {
+        let _turn = crate::scan_priority::test_turn();
+        let (root, sample, engine) = known_sample();
+        let file = File::open(&sample).unwrap();
+        let identity = opened_file_identity(&file).unwrap();
+        let key = cache_key(&file, &identity, 7);
+        drop(file);
+        let queue = DeadlineQueue::new(FOLLOW_UP_QUEUE);
+        let consumer = queue.consumer();
+        let follow_up = || FollowUp {
+            path: sample.clone(),
+            reported_path: sample.clone(),
+            file_id: identity.file_id,
+            key: key.clone(),
+            process_id: 42,
+        };
+        // Asked twice for one version of the file, it is analysed again once.
+        queue_follow_up(&queue, follow_up());
+        queue_follow_up(&queue, follow_up());
+        assert_eq!(queue.len(), 1);
+        queue.close();
+
+        let quarantine = Arc::new(QuarantineStore::new(root.path().join("quarantine")));
+        let history = Arc::new(EventHistory::new(root.path().join("history.jsonl")));
+        let (events, decisions) = mpsc::sync_channel(8);
+        let counters = Arc::new(Mutex::new(RealtimeCounters::default()));
+        let verdict_cache = VerdictCache::new(16);
+        follow_up_worker(
+            consumer,
+            new_shared_detection_engine(engine),
+            quarantine,
+            Arc::clone(&history),
+            Arc::new(RwLock::new(Settings::default())),
+            events,
+            Arc::clone(&counters),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&verdict_cache),
+            Arc::new(AtomicU64::new(3)),
+        );
+        let decision = match decisions.try_recv() {
+            Ok(RealtimeEvent::Decision(decision)) => *decision,
+            other => panic!("no decision: {other:?}"),
+        };
+        assert_eq!(decision.report.verdict, DetectionVerdict::Malicious);
+        assert!(!decision.block_reply_accepted);
+        assert!(decision.quarantine.is_some());
+        assert!(!sample.exists());
+        let counters = counters.lock().unwrap().clone();
+        assert_eq!((counters.detected, counters.quarantined), (1, 1));
+        // The next open of that version is answered at once.
+        let cached = verdict_cache.write().unwrap().get(&key, 3).expect("cached");
+        assert_eq!(
+            cached.verdict,
+            crate::verdict_cache::CacheVerdict::Malicious
+        );
+        assert!(history.recent(16).unwrap().iter().any(|event| {
+            event.kind == EventKind::Detection && event.summary.contains("deeper look")
+        }));
     }
 }
