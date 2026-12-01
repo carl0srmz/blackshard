@@ -492,9 +492,27 @@ pub(crate) struct WorkItem {
     pub received_at: std::time::Instant,
 }
 
+/// How long the driver waits for the verdict on a request of this kind before it lets the request
+/// through (`blackshard_driver.c`).
+pub(crate) fn driver_wait(operation: u32) -> Duration {
+    Duration::from_millis(match operation {
+        OPERATION_EXECUTE_SECTION => 30_000,
+        OPERATION_PROCESS_CREATE => 10_000,
+        OPERATION_PROTECTED_WRITE | OPERATION_PROTECTED_METADATA => 5_000,
+        _ => 1_500,
+    })
+}
+
+impl WorkItem {
+    /// When the driver stops waiting for this request's verdict.
+    pub(crate) fn deadline(&self) -> std::time::Instant {
+        self.received_at + driver_wait(self.message.notification.operation)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn realtime_worker(
-    receiver: Arc<Mutex<mpsc::Receiver<Box<WorkItem>>>>,
+    queue: crate::deadline_queue::Consumer<Box<WorkItem>>,
     engine: SharedDetectionEngine,
     quarantine: Arc<QuarantineStore>,
     history: Arc<EventHistory>,
@@ -507,17 +525,8 @@ pub(crate) fn realtime_worker(
     verdict_cache: Arc<RwLock<VerdictCache>>,
     definition_generation: Arc<AtomicU64>,
 ) {
-    loop {
-        let item = {
-            let receiver = match receiver.lock() {
-                Ok(receiver) => receiver,
-                Err(_) => return,
-            };
-            match receiver.recv() {
-                Ok(item) => item,
-                Err(_) => return,
-            }
-        };
+    // Requests come soonest deadline first; see `deadline_queue`.
+    while let Some(item) = queue.take() {
         if stop.load(Ordering::Acquire) {
             let _ = reply(
                 item.port,

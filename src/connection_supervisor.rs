@@ -1,5 +1,6 @@
 use crate::behavior::RansomwareMonitor;
 use crate::config::Settings;
+use crate::deadline_queue::{DeadlineQueue, Refused};
 use crate::history::{EventHistory, EventKind, SecurityEvent};
 use crate::quarantine::QuarantineStore;
 use crate::realtime::{
@@ -56,15 +57,16 @@ fn queue_wait_budget(operation: u32) -> Duration {
 /// Queues `item` for a worker, waiting up to its [`queue_wait_budget`] for room. Gives the item
 /// back if the queue stayed full, or if the workers are gone.
 fn queue_for_worker(
-    sender: &mpsc::SyncSender<Box<WorkItem>>,
+    queue: &DeadlineQueue<Box<WorkItem>>,
     mut item: Box<WorkItem>,
     stop: &AtomicBool,
-) -> Result<(), mpsc::TrySendError<Box<WorkItem>>> {
-    let deadline = Instant::now() + queue_wait_budget(item.message.notification.operation);
+) -> Result<(), Refused<Box<WorkItem>>> {
+    let give_up = Instant::now() + queue_wait_budget(item.message.notification.operation);
     loop {
-        match sender.try_send(item) {
-            Err(mpsc::TrySendError::Full(full))
-                if Instant::now() < deadline && !stop.load(Ordering::Acquire) =>
+        let deadline = item.deadline();
+        match queue.try_push(item, deadline) {
+            Err(Refused::Full(full))
+                if Instant::now() < give_up && !stop.load(Ordering::Acquire) =>
             {
                 item = full;
                 thread::sleep(Duration::from_millis(1));
@@ -227,12 +229,11 @@ pub fn connection_loop(
 
         log::info!("Spawning {} realtime workers", worker_count);
         // Requests are about 6 KB each (a path and a command line), so the queue holds boxes:
-        // handing one over moves a pointer, and the queue's slots cost 8 bytes each.
-        let (sender, receiver) = mpsc::sync_channel::<Box<WorkItem>>(worker_count * 32);
-        let receiver = Arc::new(Mutex::new(receiver));
+        // handing one over moves a pointer.
+        let queue = DeadlineQueue::<Box<WorkItem>>::new(worker_count * 32);
         let mut scan_workers = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
-            let receiver = Arc::clone(&receiver);
+            let consumer = queue.consumer();
             let engine = Arc::clone(&engine);
             let quarantine = Arc::clone(&quarantine);
             let history = Arc::clone(&history);
@@ -249,7 +250,7 @@ pub fn connection_loop(
                 .name(format!("realtime-worker-{index}"))
                 .spawn(move || {
                     realtime_worker(
-                        receiver,
+                        consumer,
                         engine,
                         quarantine,
                         history,
@@ -309,9 +310,9 @@ pub fn connection_loop(
                 _in_flight: crate::scan_priority::RealtimeRequest::begin(),
                 received_at: Instant::now(),
             });
-            match queue_for_worker(&sender, item, &stop) {
+            match queue_for_worker(&queue, item, &stop) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full(item)) => {
+                Err(Refused::Full(item)) => {
                     let overload_verdict = if item.message.notification.must_enforce != 0 {
                         DriverVerdict::Block
                     } else {
@@ -332,7 +333,7 @@ pub fn connection_loop(
                         path,
                     });
                 }
-                Err(mpsc::TrySendError::Disconnected(item)) => {
+                Err(Refused::Closed(item)) => {
                     let disconnected_verdict = if item.message.notification.must_enforce != 0 {
                         DriverVerdict::Block
                     } else {
@@ -352,7 +353,7 @@ pub fn connection_loop(
         let uptime = uptime_start.elapsed();
         unsafe { CloseHandle(receive_event) };
 
-        drop(sender);
+        queue.close();
         for worker in scan_workers {
             let _ = worker.join();
         }
@@ -406,21 +407,22 @@ mod tests {
     #[test]
     fn a_full_queue_is_waited_out_rather_than_skipped() {
         let _turn = crate::scan_priority::test_turn();
-        let (sender, receiver) = mpsc::sync_channel::<Box<WorkItem>>(1);
+        let queue = DeadlineQueue::new(1);
+        let consumer = queue.consumer();
         let stop = AtomicBool::new(false);
-        queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();
+        queue_for_worker(&queue, item(OPERATION_OPEN), &stop).unwrap();
         // A worker frees a slot after 50 ms, well within an open's budget.
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
-            let first = receiver.recv().unwrap();
-            let second = receiver.recv().unwrap();
+            let first = consumer.take().unwrap();
+            let second = consumer.take().unwrap();
             (
                 first.message.notification.operation,
                 second.message.notification.operation,
             )
         });
         let started = Instant::now();
-        queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();
+        queue_for_worker(&queue, item(OPERATION_OPEN), &stop).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(40));
         assert_eq!(worker.join().unwrap(), (OPERATION_OPEN, OPERATION_OPEN));
     }
@@ -428,12 +430,13 @@ mod tests {
     #[test]
     fn a_queue_that_stays_full_gives_the_request_back_after_its_budget() {
         let _turn = crate::scan_priority::test_turn();
-        let (sender, _receiver) = mpsc::sync_channel::<Box<WorkItem>>(1);
+        let queue = DeadlineQueue::new(1);
+        let _consumer = queue.consumer();
         let stop = AtomicBool::new(false);
-        queue_for_worker(&sender, item(OPERATION_OPEN), &stop).unwrap();
+        queue_for_worker(&queue, item(OPERATION_OPEN), &stop).unwrap();
         let started = Instant::now();
-        let refused = queue_for_worker(&sender, item(OPERATION_OPEN), &stop);
-        assert!(matches!(refused, Err(mpsc::TrySendError::Full(_))));
+        let refused = queue_for_worker(&queue, item(OPERATION_OPEN), &stop);
+        assert!(matches!(refused, Err(Refused::Full(_))));
         let waited = started.elapsed();
         assert!(waited >= queue_wait_budget(OPERATION_OPEN), "{waited:?}");
         assert!(waited < Duration::from_secs(1), "{waited:?}");

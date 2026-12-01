@@ -163,6 +163,14 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Real-time requests are answered soonest deadline first instead of first come. The driver waits
+  1.5 s for an open but 30 s for a DLL being mapped, and starting a program maps dozens of them,
+  so opens queued behind a program start ran out of time while the DLLs had seconds to spare. A
+  request the driver has already let through is still scanned, so its verdict is cached and a
+  detection is acted on, but after those that can still be answered in time; answering the stale
+  ones first made the fresh ones late as well. Played through two workers: 40 opens arriving
+  behind 40 DLL maps went from 40 late to none, and an overload of 150 opens followed by three
+  seconds of steady traffic from 200 late answers to 52.
 - ClamAV signatures of more than one part are found anywhere in a large file again. The matcher's
   step budget, meant to bound the check of one candidate, was shared by the whole scan, and in a
   large program ran out within the first megabyte; from there on every signature with a gap or a

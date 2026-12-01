@@ -9,6 +9,7 @@ pub mod behavior;
 pub mod boot_scan;
 pub mod canary;
 pub mod config;
+pub mod deadline_queue;
 pub mod definitions;
 pub mod detection;
 pub mod driver_installer;
