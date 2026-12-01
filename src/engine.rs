@@ -58,6 +58,10 @@ pub enum ContentType {
     Unknown,
 }
 
+/// How much of a file the analysis covered, and why it stopped where it did. Whether a rescan
+/// would repeat it, which decides what the real-time verdict cache may keep, is
+/// `verdict_cache::repeats_on_rescan`: `TimedOut` covers every load-dependent give-up (a rule
+/// timeout, the archive time budget, a failed AMSI call), the rest are fixed by the bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisCompleteness {
     Complete,

@@ -155,6 +155,22 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Files over 64 MB (Firefox's 172 MB xul.dll, for one) and archives past their entry limits are
+  no longer rescanned on every open. Their clean verdicts were never cached because the analysis
+  covered only part of them, though a rescan of the unchanged file under the same definitions
+  covers exactly the same part and comes to the same answer; each open took seconds, often past
+  the driver's 1.5 s wait. The cache now keeps a verdict whenever a rescan would repeat it, and
+  still refuses one that might not: a rule that timed out, an archive inspection cut short by its
+  time budget rather than its size limits, a failed AMSI call, or a timeout inside an archive
+  entry (until now that last one was cached as clean). A verdict from such an analysis is kept
+  only if it blocks.
+- A definitions update could no longer file the old engine's clean verdict under the new
+  definitions, and a verdict is cached only if the file was unchanged before and after its scan.
+- A verdict that reaches the driver after it stopped waiting is logged with how long the request
+  queued and scanned, and a detection recorded that way says so. It was, and is, still acted on:
+  quarantined, recorded and cached, so the next open is blocked at once.
+- The verdict cache takes about a quarter less memory per entry and no longer reserves room for
+  all 100,000 entries at start, and a clean open no longer resolves the file's drive-letter path.
 - The status page no longer flashes "ClamAV definition download failed" for a few seconds. With
   definitions loaded, a failed download (no network, a mirror down) is recorded in the activity
   list but is no longer the error the page shows. One driver health query that times out under

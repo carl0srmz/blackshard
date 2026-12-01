@@ -307,6 +307,7 @@ pub fn connection_loop(
                 port: port_handle,
                 message,
                 _in_flight: crate::scan_priority::RealtimeRequest::begin(),
+                received_at: Instant::now(),
             });
             match queue_for_worker(&sender, item, &stop) {
                 Ok(()) => {}
@@ -398,6 +399,7 @@ mod tests {
             port: 0,
             message,
             _in_flight: crate::scan_priority::RealtimeRequest::begin(),
+            received_at: Instant::now(),
         })
     }
 

@@ -7,7 +7,7 @@ use crate::detection::{
 use crate::history::{EventHistory, EventKind, SecurityEvent};
 use crate::quarantine::{IsolationState, QuarantineRecord, QuarantineStore};
 use crate::trust;
-use crate::verdict_cache::{CacheVerdict, CachedVerdict, VerdictCache, VerdictCacheKey};
+use crate::verdict_cache::{CachedVerdict, VerdictCache, VerdictCacheKey};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -488,6 +488,8 @@ pub(crate) struct WorkItem {
     pub message: BlackshardMessage,
     /// Holds on-demand scans back until this request is answered and dropped.
     pub _in_flight: crate::scan_priority::RealtimeRequest,
+    /// When the request was taken from the driver, which started waiting a moment before.
+    pub received_at: std::time::Instant,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,120 +609,82 @@ pub(crate) fn realtime_worker(
         // a removable drive unscanned on the strength of a clean verdict cached for C:. Opening
         // the file yields its full identity, and the exact-key lookup below still avoids a rescan.
         // Restoring a pre-open fast path needs the volume serial added to the driver notification.
+        //
+        // The final path is asked of the open handle only when something will use it: a program
+        // start (judged by where it lives and who signed it) or a verdict that is recorded. A clean
+        // open, nearly every request, never shows its path, and resolving it asks the mount
+        // manager for the drive letter on every open.
+        let needs_final_path = matches!(
+            notification.operation,
+            OPERATION_EXECUTE_SECTION | OPERATION_PROCESS_CREATE
+        );
         let scan = || {
-            let candidate = open_candidate_file(&openable_path);
-            let path = candidate
-                .as_ref()
-                .ok()
-                .and_then(|file| opened_final_path(file).ok())
-                .unwrap_or_else(|| kernel_path.clone());
-
+            // The definition generation is read before the engine is taken. A definitions update
+            // replaces the engine first and moves the generation after, so this order can pair
+            // the old engine only with the old generation. Read the other way round, a worker
+            // could take the old engine just before an update and the new generation just after
+            // it, and file the old engine's clean verdict under the new definitions for a day.
+            let current_gen = definition_generation.load(Ordering::Acquire);
             let active_engine = {
                 let active = engine
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 Arc::clone(&active)
             };
-            let report = match candidate {
-                Ok(file) => match opened_file_identity(&file) {
-                    Ok(identity) if identity.file_id == notification.file_id => {
-                        let key = VerdictCacheKey {
-                            volume_serial: identity.volume_serial_number as u64,
-                            file_id: identity.file_id,
-                            file_size: file.metadata().map(|m| m.len()).unwrap_or(0),
-                            content_generation: notification.content_generation,
-                            change_time: opened_change_time(&file).unwrap_or(0),
-                        };
-                        let current_gen = definition_generation.load(Ordering::Acquire);
-
-                        let mut cached_result = None;
-                        if let Ok(mut cache) = verdict_cache.write() {
-                            cached_result = cache.get(&key, current_gen);
-                        }
-
-                        if let Some(cached) = cached_result {
-                            log::debug!("Real-time cache hit for {:?}", key);
-                            DetectionReport {
-                                verdict: match cached.verdict {
-                                    CacheVerdict::Clean => DetectionVerdict::Clean,
-                                    CacheVerdict::Malicious => DetectionVerdict::Malicious,
-                                    CacheVerdict::Suspicious => DetectionVerdict::Suspicious,
-                                    CacheVerdict::ScanError => DetectionVerdict::Error,
-                                },
-                                risk_score: cached.risk_score as u8,
-                                confidence: cached.confidence,
-                                threat_name: cached.threat_name.clone(),
-                                sha256: cached.sha256.clone(),
-                                file_size: cached.file_size,
-                                bytes_scanned: cached.bytes_scanned,
-                                truncated: cached.truncated,
-                                analysis_completeness: cached.analysis_completeness,
-                                static_report: None,
-                                rule_matches: Vec::new(),
-                                similarity_matches: Vec::new(),
-                                container_inspection: None,
-                                amsi_report: None,
-                                amsi_error: None,
-                                elapsed: std::time::Duration::ZERO,
-                                from_cache: true,
-                                error: None,
-                                automatic_quarantine_eligible: cached.automatic_quarantine_eligible,
-                                execution_block_eligible: cached.execution_block_eligible,
-                            }
-                        } else {
-                            log::debug!("Real-time cache miss for {:?}", key);
-                            let scan_result = active_engine.scan_open_file(&file);
-
-                            if let Ok(mut cache) = verdict_cache.write() {
-                                cache.insert(
-                                    key,
-                                    CachedVerdict {
-                                        verdict: match scan_result.verdict {
-                                            DetectionVerdict::Clean => CacheVerdict::Clean,
-                                            DetectionVerdict::Malicious => CacheVerdict::Malicious,
-                                            DetectionVerdict::Suspicious => {
-                                                CacheVerdict::Suspicious
-                                            }
-                                            DetectionVerdict::Error => CacheVerdict::ScanError,
-                                        },
-                                        risk_score: scan_result.risk_score as u32,
-                                        confidence: scan_result.confidence,
-                                        threat_name: scan_result.threat_name.clone(),
-                                        sha256: scan_result.sha256.clone(),
-                                        file_size: scan_result.file_size,
-                                        bytes_scanned: scan_result.bytes_scanned,
-                                        truncated: scan_result.truncated,
-                                        definition_generation: current_gen,
-                                        scanned_at: chrono::Utc::now(),
-                                        analysis_completeness: scan_result.analysis_completeness,
-                                        automatic_quarantine_eligible: scan_result
-                                            .automatic_quarantine_eligible,
-                                        execution_block_eligible: scan_result
-                                            .execution_block_eligible,
-                                    },
-                                );
-                            }
-                            scan_result
-                        }
-                    }
-                    // A process start the driver had no file identity for: scanned, uncached.
-                    Ok(_) if notification.file_id == 0 => active_engine.scan_open_file(&file),
-                    Ok(identity) => DetectionReport::error(
-                        format!(
-                            "kernel/user file identity mismatch (expected {:016x}, opened {:016x})",
-                            notification.file_id, identity.file_id
+            let file = match open_candidate_file(&openable_path) {
+                Ok(file) => file,
+                Err(error) => {
+                    return (
+                        DetectionReport::error(
+                            format!("could not open the exact candidate for analysis: {error}"),
+                            Duration::ZERO,
                         ),
-                        Duration::ZERO,
+                        kernel_path.clone(),
+                    )
+                }
+            };
+            let report = match opened_file_identity(&file) {
+                Ok(identity) if identity.file_id == notification.file_id => {
+                    let key = verdict_cache_key(&file, &identity, &notification);
+                    let cached = verdict_cache
+                        .write()
+                        .ok()
+                        .and_then(|mut cache| cache.get(&key, current_gen));
+                    if let Some(cached) = cached {
+                        log::debug!("Real-time cache hit for {key:?}");
+                        cached.to_report()
+                    } else {
+                        log::debug!("Real-time cache miss for {key:?}");
+                        let report = active_engine.scan_open_file(&file);
+                        // The key was read before the scan, which checks the file did not change
+                        // while it read it. Reading the key again after brackets the scan, so the
+                        // verdict is filed only under the version of the file it describes.
+                        if verdict_cache_key(&file, &identity, &notification) == key {
+                            if let Ok(mut cache) = verdict_cache.write() {
+                                cache.insert(key, CachedVerdict::from_report(&report, current_gen));
+                            }
+                        }
+                        report
+                    }
+                }
+                // A process start the driver had no file identity for: scanned, uncached.
+                Ok(_) if notification.file_id == 0 => active_engine.scan_open_file(&file),
+                Ok(identity) => DetectionReport::error(
+                    format!(
+                        "kernel/user file identity mismatch (expected {:016x}, opened {:016x})",
+                        notification.file_id, identity.file_id
                     ),
-                    Err(error) => DetectionReport::error(
-                        format!("could not verify the opened file identity: {error}"),
-                        Duration::ZERO,
-                    ),
-                },
-                Err(error) => DetectionReport::error(
-                    format!("could not open the exact candidate for analysis: {error}"),
                     Duration::ZERO,
                 ),
+                Err(error) => DetectionReport::error(
+                    format!("could not verify the opened file identity: {error}"),
+                    Duration::ZERO,
+                ),
+            };
+            let path = if needs_final_path || report.verdict != DetectionVerdict::Clean {
+                opened_final_path(&file).unwrap_or_else(|_| kernel_path.clone())
+            } else {
+                kernel_path.clone()
             };
             (report, path)
         };
@@ -757,12 +721,36 @@ pub(crate) fn realtime_worker(
             }
         }
         let driver_verdict = execution_driver_verdict(&report);
-        let reply_accepted = reply(
+        let reply_result = reply_status(
             item.port,
             item.message.header.message_id,
             driver_verdict,
             report.risk_score as u32,
         );
+        let reply_accepted = reply_result.is_ok();
+        // The driver stopped waiting and let the request through unjudged; it counted a timeout.
+        // Everything below still happens: a detection is quarantined, recorded and shown (as not
+        // blocked), and its verdict is already cached, so the next open is blocked at once.
+        let late = reply_result == Err(ERROR_FLT_NO_WAITER_FOR_REPLY);
+        if late {
+            let message = format!(
+                "Real-time verdict on {path:?} came after the minifilter stopped waiting, {} ms after \
+                 the request ({} ms of it scanning{}); it was let through unjudged",
+                item.received_at.elapsed().as_millis(),
+                report.elapsed.as_millis(),
+                if report.from_cache { ", from the cache" } else { "" },
+            );
+            if report.verdict == DetectionVerdict::Clean {
+                log::info!("{message}");
+            } else {
+                log::warn!("{message}; acting on the {:?} verdict now", report.verdict);
+            }
+        } else if let Err(status) = reply_result {
+            log::warn!(
+                "The minifilter refused the verdict on {path:?}: {}",
+                hresult_text(status)
+            );
+        }
 
         // blackshard's own harmless test file, opened by the service's start-up self-test and the
         // "run the harmless protection test" button. The block just sent is the test; nothing
@@ -891,7 +879,12 @@ pub(crate) fn realtime_worker(
             event.threat_name = report.threat_name.clone();
             event.risk_score = Some(report.risk_score);
             event.details = Some(format!(
-                "block_reply_accepted={blocked}; pid={}{}",
+                "block_reply_accepted={blocked}; {}pid={}{}",
+                if late {
+                    "verdict came after the minifilter stopped waiting; "
+                } else {
+                    ""
+                },
                 item.message.notification.process_id,
                 if notification.operation == OPERATION_PROCESS_CREATE {
                     format!(
@@ -1274,12 +1267,44 @@ pub(crate) fn process_image_path(process_id: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
 }
 
+/// What `FilterReplyMessage` returns when the driver is no longer waiting for this reply: its
+/// `FltSendMessage` timed out and the request went ahead unjudged.
+const ERROR_FLT_NO_WAITER_FOR_REPLY: i32 = 0x801F_0020_u32 as i32;
+
+/// The cache key for the opened file: its identity, size and change time from the handle, and the
+/// write generation the driver reported with the request.
+fn verdict_cache_key(
+    file: &File,
+    identity: &crate::detection::OpenedFileIdentity,
+    notification: &BlackshardNotification,
+) -> VerdictCacheKey {
+    VerdictCacheKey {
+        volume_serial: identity.volume_serial_number as u64,
+        file_id: identity.file_id,
+        file_size: file.metadata().map(|m| m.len()).unwrap_or(0),
+        content_generation: notification.content_generation,
+        change_time: opened_change_time(file).unwrap_or(0),
+    }
+}
+
+/// Sends a verdict; whether the driver took it.
 pub(crate) fn reply(
     port: HANDLE,
     message_id: u64,
     verdict: DriverVerdict,
     risk_score: u32,
 ) -> bool {
+    reply_status(port, message_id, verdict, risk_score).is_ok()
+}
+
+/// Sends a verdict. The error is `FilterReplyMessage`'s HRESULT, and
+/// [`ERROR_FLT_NO_WAITER_FOR_REPLY`] means the driver had already given up waiting.
+pub(crate) fn reply_status(
+    port: HANDLE,
+    message_id: u64,
+    verdict: DriverVerdict,
+    risk_score: u32,
+) -> Result<(), i32> {
     let mut reply = BlackshardReplyMessage {
         header: FilterReplyHeader {
             status: 0,
@@ -1292,12 +1317,17 @@ pub(crate) fn reply(
         verdict,
         risk_score,
     };
-    unsafe {
+    let status = unsafe {
         FilterReplyMessage(
             port,
             &mut reply as *mut _ as *mut c_void,
             mem::size_of::<BlackshardReplyMessage>() as u32,
-        ) == S_OK
+        )
+    };
+    if status == S_OK {
+        Ok(())
+    } else {
+        Err(status)
     }
 }
 

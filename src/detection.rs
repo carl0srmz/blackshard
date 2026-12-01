@@ -365,6 +365,7 @@ impl DetectionEngine {
 
         let mut report = cascade.resolve(started.elapsed());
         record_rule_failure(&mut report, rule_failure);
+        self.record_amsi_failure(&mut report);
         self.with_container_inspection(&sample, report, started, SystemAmsi::Consult)
     }
 
@@ -472,7 +473,19 @@ impl DetectionEngine {
         };
         let mut report = cascade.resolve(started.elapsed());
         record_rule_failure(&mut report, rule_failure);
+        self.record_amsi_failure(&mut report);
         report
+    }
+
+    /// Marks a report whose system AMSI scan failed as not repeatable. AMSI was asked because the
+    /// content is a script, an Office document or matched a rule, and its answer could have
+    /// convicted it, so a clean result without that answer is not cached: the next open asks
+    /// again. An AMSI that never initialised is not a failure of this scan; it is missing for the
+    /// life of the service, and every scan comes to the same result without it.
+    fn record_amsi_failure(&self, report: &mut DetectionReport) {
+        if report.amsi_error.is_some() && self.amsi.is_some() {
+            report.analysis_completeness = crate::engine::AnalysisCompleteness::TimedOut;
+        }
     }
 
     /// Runs the YARA rules. A failure, usually the per-scan timeout on a large file, yields no rule
@@ -518,18 +531,24 @@ impl DetectionEngine {
             return report;
         }
 
+        // Whether any entry's own analysis gave up for a reason a rescan might not repeat (a rule
+        // timed out on it, AMSI failed). Its finding then says less than it seems to, and so does
+        // the container's verdict.
+        let mut entry_gave_up = false;
+        let mut scan_entry = |entry: &[u8]| {
+            let entry_report = self.scan_leaf_bytes_with(entry, system_amsi);
+            entry_gave_up |=
+                !crate::verdict_cache::repeats_on_rescan(entry_report.analysis_completeness);
+            entry_report
+        };
+        let inspection_started = Instant::now();
         let inspection = match content_type {
-            Some(ContentType::Zip) => {
-                inspect_zip(bytes, |entry| self.scan_leaf_bytes_with(entry, system_amsi))
-            }
-            Some(ContentType::OleCompound) => {
-                inspect_ole(bytes, |entry| self.scan_leaf_bytes_with(entry, system_amsi))
-            }
-            Some(ContentType::Gzip) => {
-                inspect_gzip(bytes, |entry| self.scan_leaf_bytes_with(entry, system_amsi))
-            }
+            Some(ContentType::Zip) => inspect_zip(bytes, &mut scan_entry),
+            Some(ContentType::OleCompound) => inspect_ole(bytes, &mut scan_entry),
+            Some(ContentType::Gzip) => inspect_gzip(bytes, &mut scan_entry),
             _ => unreachable!("container type was checked above"),
         };
+        let inspection_elapsed = inspection_started.elapsed();
         let strongest = inspection
             .findings
             .iter()
@@ -575,13 +594,12 @@ impl DetectionEngine {
                 "Office.MacroWithExternalContent".to_owned()
             });
         }
-        if inspection.incomplete
-            && report.analysis_completeness == crate::engine::AnalysisCompleteness::Complete
-        {
-            // Part of the container went unread, so a clean result says less than it seems to.
-            report.analysis_completeness =
-                crate::engine::AnalysisCompleteness::ResourceLimitReached;
-        }
+        report.analysis_completeness = container_completeness(
+            report.analysis_completeness,
+            inspection.incomplete,
+            inspection_elapsed,
+            entry_gave_up,
+        );
         report.container_inspection = Some(inspection);
         report.elapsed = started.elapsed();
         report
@@ -1086,6 +1104,36 @@ fn record_rule_failure(report: &mut DetectionReport, failure: Option<String>) {
     }
 }
 
+/// The time budget archive.rs gives one container inspection (`MAX_INSPECTION_TIME` there).
+/// It must not be longer than that budget; a test reads archive.rs to make sure.
+const ARCHIVE_INSPECTION_TIME_BUDGET: Duration = Duration::from_millis(750);
+
+/// How complete a container's analysis was, given how its inspection went.
+///
+/// An inspection stops early for one of two kinds of reason. Its entry, size and expansion limits
+/// count entries and bytes, so the same container always stops at the same place: that is
+/// `ResourceLimitReached`, and a rescan would repeat it. Its time budget depends on how busy the
+/// machine is: a rescan may read further and find what this one did not, so that is `TimedOut`.
+/// The inspection does not say which stopped it, but it only checks the time budget against its
+/// own clock, started after `elapsed` began, so an inspection that took no longer than the budget
+/// cannot have run out of time.
+fn container_completeness(
+    current: crate::engine::AnalysisCompleteness,
+    incomplete: bool,
+    elapsed: Duration,
+    entry_gave_up: bool,
+) -> crate::engine::AnalysisCompleteness {
+    use crate::engine::AnalysisCompleteness;
+    if entry_gave_up || (incomplete && elapsed >= ARCHIVE_INSPECTION_TIME_BUDGET) {
+        AnalysisCompleteness::TimedOut
+    } else if incomplete && current == AnalysisCompleteness::Complete {
+        // Part of the container went unread, so a clean result says less than it seems to.
+        AnalysisCompleteness::ResourceLimitReached
+    } else {
+        current
+    }
+}
+
 fn learned_shard(static_report: &ScanReport) -> Option<String> {
     static_report
         .sha256
@@ -1459,6 +1507,121 @@ mod tests {
         assert_eq!(
             report.analysis_completeness,
             crate::engine::AnalysisCompleteness::TimedOut
+        );
+        // The conviction stands, so it is remembered even though the rules did not finish.
+        assert!(crate::verdict_cache::CachedVerdict::from_report(&report, 1).is_cacheable());
+    }
+
+    #[test]
+    fn a_file_past_the_analysis_limit_gets_the_same_cacheable_verdict_every_time() {
+        use crate::engine::AnalysisCompleteness;
+        let engine = DetectionEngine::new(
+            ScanEngine::new(
+                crate::engine::ScanConfig {
+                    max_read_bytes: 64,
+                    ..Default::default()
+                },
+                crate::engine::SignatureDatabase::default(),
+            )
+            .unwrap(),
+            RuleEngine::builtin().unwrap(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("large.txt");
+        fs::write(&path, "an ordinary line of text\n".repeat(400)).unwrap();
+
+        let first = engine.scan_path(&path);
+        let second = engine.scan_path(&path);
+        assert_eq!(first.verdict, DetectionVerdict::Clean, "{first:?}");
+        assert!(first.truncated);
+        assert_eq!(
+            first.analysis_completeness,
+            AnalysisCompleteness::PrefixAndTargetedRegions
+        );
+        assert!(first.sha256.is_some());
+        // The same bytes under the same engine: the same analysis.
+        assert_eq!(first.verdict, second.verdict);
+        assert_eq!(first.risk_score, second.risk_score);
+        assert_eq!(first.sha256, second.sha256);
+        assert_eq!(first.bytes_scanned, second.bytes_scanned);
+        assert_eq!(first.analysis_completeness, second.analysis_completeness);
+
+        assert!(crate::verdict_cache::CachedVerdict::from_report(&first, 1).is_cacheable());
+    }
+
+    #[test]
+    fn a_rule_timeout_inside_an_archive_entry_makes_the_archive_uncacheable() {
+        // Slow only on content that is not itself a zip, so the archive's own rule scan finishes
+        // and only the entry's times out.
+        let rules = RuleEngine::compile(&[crate::rules::RuleBundle {
+            namespace: "slow".to_owned(),
+            source: r#"rule slow_entry { condition: uint16(0) != 0x4B50 and for all i in (0..400000000) : (uint8(i % filesize) != 7) }"#
+                .to_owned(),
+            policies: Vec::new(),
+        }])
+        .unwrap();
+        let engine = DetectionEngine::new(ScanEngine::default(), rules);
+        let archive = zip_of(&[("notes.txt", b"nothing to see here")]);
+
+        let report = engine.scan_bytes(&archive);
+        assert_eq!(report.verdict, DetectionVerdict::Clean, "{report:?}");
+        assert_eq!(
+            report.analysis_completeness,
+            crate::engine::AnalysisCompleteness::TimedOut,
+            "{:?}",
+            report.error
+        );
+        assert!(!crate::verdict_cache::CachedVerdict::from_report(&report, 1).is_cacheable());
+    }
+
+    #[test]
+    fn an_archive_cut_short_by_the_clock_is_not_repeatable_but_one_cut_by_its_limits_is() {
+        use crate::engine::AnalysisCompleteness;
+        let fast = ARCHIVE_INSPECTION_TIME_BUDGET / 4;
+        let slow = ARCHIVE_INSPECTION_TIME_BUDGET;
+        let complete = AnalysisCompleteness::Complete;
+
+        assert_eq!(
+            container_completeness(complete, false, slow, false),
+            complete
+        );
+        assert_eq!(
+            container_completeness(complete, true, fast, false),
+            AnalysisCompleteness::ResourceLimitReached
+        );
+        assert_eq!(
+            container_completeness(complete, true, slow, false),
+            AnalysisCompleteness::TimedOut
+        );
+        assert_eq!(
+            container_completeness(complete, false, fast, true),
+            AnalysisCompleteness::TimedOut
+        );
+        // Never upgraded: a report whose rules already gave up stays given up on.
+        assert_eq!(
+            container_completeness(AnalysisCompleteness::TimedOut, true, fast, false),
+            AnalysisCompleteness::TimedOut
+        );
+    }
+
+    #[test]
+    fn the_archive_time_budget_is_not_shorter_than_assumed() {
+        // `container_completeness` reasons that an inspection that took less than this cannot
+        // have run out of time. That holds only while archive.rs allows it at least as long.
+        let source = include_str!("archive.rs");
+        let declaration = source
+            .lines()
+            .find(|line| line.trim_start().starts_with("const MAX_INSPECTION_TIME"))
+            .expect("archive.rs declares MAX_INSPECTION_TIME");
+        let millis: u64 = declaration
+            .split("from_millis(")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|value| value.trim().replace('_', "").parse().ok())
+            .unwrap_or_else(|| panic!("MAX_INSPECTION_TIME is not in milliseconds: {declaration}"));
+        assert!(
+            ARCHIVE_INSPECTION_TIME_BUDGET <= Duration::from_millis(millis),
+            "archive.rs stops inspections after {millis} ms; lower ARCHIVE_INSPECTION_TIME_BUDGET to match"
         );
     }
 }
