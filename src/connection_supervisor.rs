@@ -54,13 +54,14 @@ fn queue_wait_budget(operation: u32) -> Duration {
     })
 }
 
-/// Queues `item` for a worker, waiting up to its [`queue_wait_budget`] for room. Gives the item
-/// back if the queue stayed full, or if the workers are gone.
+/// Queues `item` for a worker, waiting up to its [`queue_wait_budget`] for room. Returns a request
+/// the driver had already stopped waiting for, dropped to make room (see `deadline_queue`). Gives
+/// the item back if the queue stayed full, or if the workers are gone.
 fn queue_for_worker(
     queue: &DeadlineQueue<Box<WorkItem>>,
     mut item: Box<WorkItem>,
     stop: &AtomicBool,
-) -> Result<(), Refused<Box<WorkItem>>> {
+) -> Result<Option<Box<WorkItem>>, Refused<Box<WorkItem>>> {
     let give_up = Instant::now() + queue_wait_budget(item.message.notification.operation);
     loop {
         let deadline = item.deadline();
@@ -344,7 +345,23 @@ pub fn connection_loop(
                 received_at: Instant::now(),
             });
             match queue_for_worker(&queue, item, &stop) {
-                Ok(()) => {}
+                Ok(None) => {}
+                Ok(Some(stale)) => {
+                    // Already let through by the driver; its file is scanned at its next open.
+                    let dropped = counters
+                        .lock()
+                        .map(|mut value| {
+                            value.dropped_after_deadline += 1;
+                            value.dropped_after_deadline
+                        })
+                        .unwrap_or(0);
+                    if dropped == 1 || dropped.is_multiple_of(100) {
+                        log::warn!(
+                            "Dropped {dropped} real-time requests in all that the driver had already let through, to make room for ones it still waits on; the last for {:?}",
+                            notification_path(&stale.message.notification)
+                        );
+                    }
+                }
                 Err(Refused::Full(item)) => {
                     let overload_verdict = if item.message.notification.must_enforce != 0 {
                         DriverVerdict::Block
@@ -478,5 +495,29 @@ mod tests {
         assert!(waited < Duration::from_secs(1), "{waited:?}");
         // Program starts get longer than opens; the driver waits longer for them too.
         assert!(queue_wait_budget(OPERATION_PROCESS_CREATE) > queue_wait_budget(OPERATION_OPEN));
+    }
+
+    #[test]
+    fn a_request_the_driver_still_waits_on_displaces_one_it_let_through() {
+        let _turn = crate::scan_priority::test_turn();
+        let queue = DeadlineQueue::new(1);
+        let _consumer = queue.consumer();
+        let stop = AtomicBool::new(false);
+        // Received long enough ago that the driver stopped waiting for it.
+        let mut stale = item(OPERATION_OPEN);
+        stale.received_at = Instant::now() - Duration::from_secs(5);
+        assert!(queue_for_worker(&queue, stale, &stop).unwrap().is_none());
+        assert_eq!(crate::scan_priority::realtime_in_flight(), 1);
+        let started = Instant::now();
+        let dropped = queue_for_worker(&queue, item(OPERATION_OPEN), &stop)
+            .unwrap()
+            .expect("the stale request makes room");
+        // At once, without waiting for a worker.
+        assert!(started.elapsed() < queue_wait_budget(OPERATION_OPEN));
+        assert_eq!(crate::scan_priority::realtime_in_flight(), 2);
+        drop(dropped);
+        // Dropped, it no longer holds on-demand scans back.
+        assert_eq!(crate::scan_priority::realtime_in_flight(), 1);
+        assert_eq!(queue.len(), 1);
     }
 }

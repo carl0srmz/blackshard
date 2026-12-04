@@ -202,6 +202,11 @@ changes are listed here, newest first.
   ones first made the fresh ones late as well. Played through two workers: 40 opens arriving
   behind 40 DLL maps went from 40 late to none, and an overload of 150 opens followed by three
   seconds of steady traffic from 200 late answers to 52.
+- A full real-time queue makes room for a request the driver is still waiting on by dropping the
+  one longest past its deadline, instead of turning the fresh one away. In a flood, requests the
+  driver had already let through filled the queue, and new ones it could still have blocked were
+  let through unscanned. A dropped request costs only its scan: its verdict was never cached, so
+  the file is scanned at its next open. Drops are counted and logged.
 - ClamAV signatures of more than one part are found anywhere in a large file again. The matcher's
   step budget, meant to bound the check of one candidate, was shared by the whole scan, and in a
   large program ran out within the first megabyte; from there on every signature with a gap or a

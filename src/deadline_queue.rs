@@ -9,7 +9,12 @@
 //! A request whose deadline has passed is still answered, because its verdict is cached and a
 //! detection is acted on, but only after every request that can still be answered in time. Under
 //! load, earliest deadline first would otherwise spend the workers on requests the driver has
-//! already let through, and every request behind them would miss its deadline as well.
+//! already let through, and every request behind them would miss its deadline as well. For the
+//! same reason a full queue makes room for a request that can still be answered in time by
+//! dropping the one longest past its deadline: in a flood, stale requests would otherwise fill the
+//! queue and turn away the fresh ones, which the driver is still waiting on. A dropped request
+//! costs only its scan: the driver let it through already, its verdict was never cached, so the
+//! file is scanned at its next open.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -84,8 +89,8 @@ impl<T> State<T> {
         self.live.len() + self.expired.len()
     }
 
-    /// The live item with the soonest deadline, or else the one longest expired.
-    fn take(&mut self, now: Instant) -> Option<T> {
+    /// Moves the items whose deadline has passed by `now` to the expired ones, soonest first.
+    fn expire(&mut self, now: Instant) {
         while let Some(Reverse(soonest)) = self.live.peek() {
             if soonest.deadline > now {
                 break;
@@ -95,10 +100,46 @@ impl<T> State<T> {
             };
             self.expired.push_back(gone.item);
         }
+    }
+
+    /// The live item with the soonest deadline, or else the one longest expired.
+    fn take(&mut self, now: Instant) -> Option<T> {
+        self.expire(now);
         match self.live.pop() {
             Some(Reverse(soonest)) => Some(soonest.item),
             None => self.expired.pop_front(),
         }
+    }
+
+    /// Queues `item`, making room if the queue holds `capacity` items already by dropping the one
+    /// longest expired, but only for an item that is itself still live. Returns what was dropped,
+    /// or hands the item back if there was no room.
+    fn admit(
+        &mut self,
+        item: T,
+        deadline: Instant,
+        capacity: usize,
+        now: Instant,
+    ) -> Result<Option<T>, T> {
+        let mut dropped = None;
+        if self.len() >= capacity {
+            if deadline <= now {
+                return Err(item);
+            }
+            self.expire(now);
+            match self.expired.pop_front() {
+                Some(stale) => dropped = Some(stale),
+                None => return Err(item),
+            }
+        }
+        let arrival = self.arrivals;
+        self.arrivals += 1;
+        self.live.push(Reverse(Waiting {
+            deadline,
+            arrival,
+            item,
+        }));
+        Ok(dropped)
     }
 }
 
@@ -131,26 +172,21 @@ impl<T> DeadlineQueue<T> {
         }
     }
 
-    /// Queues `item`, to be answered by `deadline`. Hands it back if the queue is full, or if no
-    /// one is left to take it.
-    pub fn try_push(&self, item: T, deadline: Instant) -> Result<(), Refused<T>> {
+    /// Queues `item`, to be answered by `deadline`. In a full queue, an item that is still live
+    /// takes the place of the one longest expired, which is returned for the caller to drop and
+    /// count. Hands the item back if the queue is full of live items (or it is expired itself), or
+    /// if no one is left to take it.
+    pub fn try_push(&self, item: T, deadline: Instant) -> Result<Option<T>, Refused<T>> {
         let mut state = self.lock();
         if state.consumers == 0 || state.closed {
             return Err(Refused::Closed(item));
         }
-        if state.len() >= self.capacity {
-            return Err(Refused::Full(item));
-        }
-        let arrival = state.arrivals;
-        state.arrivals += 1;
-        state.live.push(Reverse(Waiting {
-            deadline,
-            arrival,
-            item,
-        }));
+        let dropped = state
+            .admit(item, deadline, self.capacity, Instant::now())
+            .map_err(Refused::Full)?;
         drop(state);
         self.filled.notify_one();
-        Ok(())
+        Ok(dropped)
     }
 
     /// No more items will come: consumers take what is left, then are told the queue is done.
@@ -368,6 +404,45 @@ mod tests {
         assert!(matches!(
             queue.try_push("refused", far),
             Err(Refused::Full("refused"))
+        ));
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn a_full_queue_of_requests_already_let_through_still_takes_a_live_one() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut queue = state();
+        push(&mut queue, "stale", at(10));
+        push(&mut queue, "staler", at(5));
+        let now = at(100);
+        // The one longest past its deadline makes room.
+        assert_eq!(queue.admit("live", at(1_000), 2, now), Ok(Some("staler")));
+        assert_eq!(queue.len(), 2);
+        // Full of one stale and one live item: the stale one goes next.
+        assert_eq!(queue.admit("fresh", at(2_000), 2, now), Ok(Some("stale")));
+        // Full of live items, a live one is turned away, and so is an expired one.
+        assert_eq!(
+            queue.admit("turned away", at(3_000), 2, now),
+            Err("turned away")
+        );
+        assert_eq!(queue.admit("late", at(50), 2, now), Err("late"));
+        let order: Vec<_> = std::iter::from_fn(|| queue.take(now)).collect();
+        assert_eq!(order, ["live", "fresh"]);
+    }
+
+    #[test]
+    fn a_full_shared_queue_drops_a_stale_request_for_a_live_one() {
+        let queue = DeadlineQueue::new(1);
+        let _consumer = queue.consumer();
+        let past = Instant::now();
+        let far = past + Duration::from_secs(60);
+        queue.try_push("stale", past).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(matches!(queue.try_push("live", far), Ok(Some("stale"))));
+        assert!(matches!(
+            queue.try_push("also live", far),
+            Err(Refused::Full("also live"))
         ));
         assert_eq!(queue.len(), 1);
     }

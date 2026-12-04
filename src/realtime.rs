@@ -279,6 +279,9 @@ pub struct RealtimeCounters {
     pub quarantined: u64,
     pub scan_errors: u64,
     pub bypassed_due_to_load: u64,
+    /// Requests the driver had already let through, dropped unscanned from a full queue to make
+    /// room for ones it was still waiting on.
+    pub dropped_after_deadline: u64,
 }
 
 pub type SharedDetectionEngine = Arc<RwLock<Arc<DetectionEngine>>>;
