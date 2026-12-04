@@ -1,3 +1,4 @@
+use crate::clamdb::container::{self, Container};
 use crate::detection::{DetectionReport, DetectionVerdict};
 use crate::vba;
 use flate2::read::MultiGzDecoder;
@@ -179,7 +180,8 @@ where
             continue;
         }
         report.expanded_bytes = report.expanded_bytes.saturating_add(contents.len() as u64);
-        record_finding(&path_text, 1, scan_leaf(&contents), &mut report);
+        let scanned = container::within(Container::Ole2, || scan_leaf(&contents));
+        record_finding(&path_text, 1, scanned, &mut report);
 
         if is_vba {
             for offset in contents
@@ -193,10 +195,12 @@ where
                         .windows(13)
                         .any(|value| value == b"Attribute VB_")
                     {
+                        let scanned =
+                            container::within(Container::Ole2, || scan_leaf(&decompressed));
                         record_finding(
                             &format!("{path_text}#decompressed-vba"),
                             1,
-                            scan_leaf(&decompressed),
+                            scanned,
                             &mut report,
                         );
                         break;
@@ -241,7 +245,8 @@ where
     }
     report.scanned_entries = 1;
     report.expanded_bytes = contents.len() as u64;
-    record_finding("gzip:/payload", 1, scan_leaf(&contents), &mut report);
+    let scanned = container::within(Container::Gzip, || scan_leaf(&contents));
+    record_finding("gzip:/payload", 1, scanned, &mut report);
     report
 }
 
@@ -292,6 +297,9 @@ fn walk_zip<F>(
     if archive.len() > MAX_ARCHIVE_ENTRIES.saturating_sub(state.report.scanned_entries) {
         state.report.incomplete = true;
     }
+    // What its entries came out of: an Office document, or a plain ZIP.
+    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let kind = Container::of_zip(names.iter().map(String::as_str));
 
     for index in 0..archive.len() {
         if state.report.scanned_entries >= MAX_ARCHIVE_ENTRIES
@@ -368,7 +376,8 @@ fn walk_zip<F>(
                 .saturating_add(count_external_relationships(&contents));
         }
 
-        record_finding(&full_name, depth, scan_leaf(&contents), &mut state.report);
+        let scanned = container::within(kind, || scan_leaf(&contents));
+        record_finding(&full_name, depth, scanned, &mut state.report);
         if contents.starts_with(b"PK\x03\x04") {
             if depth == MAX_ARCHIVE_DEPTH {
                 state.report.limit_triggered = true;
@@ -592,5 +601,36 @@ mod tests {
         assert_eq!(result.findings.len(), 1);
         assert!(result.findings[0].automatic_quarantine_eligible);
         assert!(engine.scan_bytes(&gzip).should_quarantine());
+    }
+
+    #[test]
+    fn each_entry_is_scanned_knowing_what_kind_of_container_it_came_out_of() {
+        let seen = |bytes: &[u8]| {
+            let mut kinds = Vec::new();
+            inspect_zip(bytes, |entry| {
+                kinds.push((entry.to_vec(), container::current()));
+                DetectionReport::error("not scanned", Duration::ZERO)
+            });
+            kinds
+        };
+        let docx = make_zip(&[
+            ("[Content_Types].xml", b"types"),
+            ("word/document.xml", b"document"),
+        ]);
+        assert!(seen(&docx)
+            .iter()
+            .all(|(_, kind)| *kind == Some(Container::OoxmlWord)));
+        let model = make_zip(&[("archive/data.pkl", b"pickle")]);
+        assert_eq!(seen(&model), [(b"pickle".to_vec(), Some(Container::Zip))]);
+        // A ZIP inside a Word document is a ZIP of its own.
+        let nested = make_zip(&[
+            ("[Content_Types].xml", b"types"),
+            ("word/embeddings/inner.zip", &model),
+        ]);
+        let kinds = seen(&nested);
+        assert!(kinds.contains(&(b"pickle".to_vec(), Some(Container::Zip))));
+        assert!(kinds.contains(&(b"types".to_vec(), Some(Container::OoxmlWord))));
+        // Outside the inspection, nothing came out of a container.
+        assert_eq!(container::current(), None);
     }
 }

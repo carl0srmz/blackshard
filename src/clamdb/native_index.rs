@@ -653,6 +653,19 @@ impl NativeIndex {
         sha256: &[u8; 32],
         md5: Option<&[u8; 16]>,
     ) -> PatternOutcome {
+        self.evaluate_patterns_in(sample, file_size, sha256, md5, None)
+    }
+
+    /// [`NativeIndex::evaluate_patterns`] for a file that came out of `container`, which the
+    /// signatures that hold only inside one are judged by.
+    pub fn evaluate_patterns_in(
+        &self,
+        sample: &[u8],
+        file_size: u64,
+        sha256: &[u8; 32],
+        md5: Option<&[u8; 16]>,
+        container: Option<super::container::Container>,
+    ) -> PatternOutcome {
         if self.patterns.is_empty() || self.is_allowlisted(sha256, md5) {
             return PatternOutcome {
                 matched: None,
@@ -664,7 +677,9 @@ impl NativeIndex {
             threat_name: name.to_owned(),
             origin: MatchOrigin::Pattern,
         };
-        let raw = self.patterns.scan(sample, file_size, truncated);
+        let raw = self
+            .patterns
+            .scan_in(sample, file_size, truncated, container);
         if raw.found.is_some()
             || truncated
             || file_size > super::textnorm::MAX_NORMALIZED_FILE
@@ -678,7 +693,7 @@ impl NativeIndex {
         // Text ClamAV would normalize is matched again, normalized, against the signatures
         // written for normalized text and those for any file.
         let normalized = super::textnorm::normalize(sample);
-        let text = self.patterns.scan_normalized_text(&normalized);
+        let text = self.patterns.scan_normalized_text(&normalized, container);
         PatternOutcome {
             matched: text.found.map(found),
             complete: raw.complete && text.complete,

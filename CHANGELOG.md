@@ -80,6 +80,10 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- 707 more ClamAV logical signatures are loaded (404,200 in all): those that hold only inside a
+  container (a ZIP, an OLE2 file, a Word, Excel or PowerPoint document), judged by the container
+  the archive inspection took the file out of, as ClamAV judges them by an entry's immediate
+  parent; and those that ask for a PE's number of sections.
 - 2,268 more ClamAV signatures are loaded (403,493 in all): those written for text as ClamAV
   normalizes it (target type 7: script droppers, batch and PowerShell trojans, miners), for
   images (type 5) and for Java classes (type 12). Text is normalized exactly as ClamAV does it

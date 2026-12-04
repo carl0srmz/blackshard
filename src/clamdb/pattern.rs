@@ -166,6 +166,8 @@ enum Base {
 struct PeLayout {
     entry_point: Option<usize>,
     sections: Vec<usize>,
+    /// How many sections the header declares, of which at most 96 are read.
+    section_count: Option<u16>,
 }
 
 impl PeLayout {
@@ -181,7 +183,8 @@ impl PeLayout {
             if text.get(header..header + 4)? != b"PE\0\0" {
                 return None;
             }
-            let section_count = u16_at(header + 6)?.min(96);
+            let declared = u16_at(header + 6)?;
+            let section_count = declared.min(96);
             let optional_size = u16_at(header + 20)?;
             let optional = header + 24;
             let entry_rva = u32_at(optional + 16)?;
@@ -206,6 +209,7 @@ impl PeLayout {
             Some(Self {
                 entry_point,
                 sections,
+                section_count: Some(declared as u16),
             })
         };
         parse().unwrap_or_default()
@@ -583,8 +587,7 @@ impl Pool {
 struct Logical {
     /// In the set's pool.
     name: (u32, u16),
-    /// Inclusive bounds on the size of the whole file.
-    file_size: Option<(u64, u64)>,
+    conditions: Conditions,
     expression: Expr,
     /// Number of sub-signatures, which the expression numbers.
     slots: u8,
@@ -597,7 +600,7 @@ struct Logical {
 /// A `.ldb` line parsed, its pieces still drafts.
 struct LogicalDraft<'a> {
     name: &'a str,
-    file_size: Option<(u64, u64)>,
+    conditions: Conditions,
     expression: Expr,
     slots: usize,
     pieces: Vec<(u8, Draft)>,
@@ -651,7 +654,7 @@ fn same_piece(left_pool: &Pool, left: &Signature, right_pool: &Pool, right: &Sig
 struct PendingLogical {
     /// In the pool of the [`ParsedLines`] that holds it.
     name: (u32, u16),
-    file_size: Option<(u64, u64)>,
+    conditions: Conditions,
     expression: Expr,
     slots: u8,
     /// Each piece, the sub-signature it stands for, and its [`piece_key`].
@@ -704,7 +707,7 @@ impl ParsedLines {
                 let name = self.pool.store_name(draft.name);
                 self.logicals.push(PendingLogical {
                     name,
-                    file_size: draft.file_size,
+                    conditions: draft.conditions,
                     expression: draft.expression,
                     slots: draft.slots as u8,
                     pieces,
@@ -1658,7 +1661,7 @@ impl PatternSet {
             let name = self.pool.store_name(pool.name(logical.name));
             self.logicals.push(Logical {
                 name,
-                file_size: logical.file_size,
+                conditions: logical.conditions,
                 expression: logical.expression,
                 slots: logical.slots,
                 pieces: (first, logical.pieces.len() as u16),
@@ -1733,12 +1736,31 @@ impl PatternSet {
     /// signatures anchored to the end of the file cannot be judged, and neither can a logical
     /// signature, whose expression may depend on something not being there.
     pub fn scan(&self, text: &[u8], file_size: u64, truncated: bool) -> Scanned<'_> {
-        self.scan_as(text, View::of(text, file_size, truncated))
+        self.scan_in(text, file_size, truncated, None)
+    }
+
+    /// [`PatternSet::scan`] for a file that came out of `container`, if any.
+    pub fn scan_in(
+        &self,
+        text: &[u8],
+        file_size: u64,
+        truncated: bool,
+        container: Option<super::container::Container>,
+    ) -> Scanned<'_> {
+        let view = View {
+            container,
+            ..View::of(text, file_size, truncated)
+        };
+        self.scan_as(text, view)
     }
 
     /// [`PatternSet::scan`] for text ClamAV has normalized (see `textnorm`): matched against the
     /// signatures for normalized text and those for any file, as a whole file of its own.
-    pub fn scan_normalized_text(&self, normalized: &[u8]) -> Scanned<'_> {
+    pub fn scan_normalized_text(
+        &self,
+        normalized: &[u8],
+        container: Option<super::container::Container>,
+    ) -> Scanned<'_> {
         let mut applies = [false; Target::ALL.len()];
         applies[Target::Any.index()] = true;
         applies[Target::Text.index()] = true;
@@ -1746,6 +1768,7 @@ impl PatternSet {
             file_size: normalized.len() as u64,
             truncated: false,
             applies,
+            container,
         };
         self.scan_as(normalized, view)
     }
@@ -1906,6 +1929,7 @@ impl PatternSet {
             file_size,
             truncated,
             applies,
+            container,
         } = view;
         let layout = PeLayout::read(text);
         let walker = Walker {
@@ -1943,17 +1967,24 @@ impl PatternSet {
                         complete: false,
                     }
                 }
-                None => Scanned {
-                    found: self.judge(scratch, file_size),
-                    complete: true,
-                },
+                None => {
+                    let facts = Facts {
+                        file_size,
+                        sections: layout.section_count,
+                        container,
+                    };
+                    Scanned {
+                        found: self.judge(scratch, &facts),
+                        complete: true,
+                    }
+                }
             }
         })
     }
 
     /// The first logical signature the pieces counted in `scratch` satisfy, given the file's
     /// size. Leaves `scratch` clear.
-    fn judge(&self, scratch: &mut Scratch, file_size: u64) -> Option<&str> {
+    fn judge(&self, scratch: &mut Scratch, facts: &Facts) -> Option<&str> {
         // Judge, once, each logical signature that has a piece in this file.
         for piece in 0..scratch.touched.len() {
             for &user in self.users.of(scratch.touched[piece] as usize) {
@@ -1970,10 +2001,7 @@ impl PatternSet {
                 continue;
             }
             let logical = &self.logicals[candidate as usize];
-            if !logical
-                .file_size
-                .is_none_or(|(least, most)| (least..=most).contains(&file_size))
-            {
+            if !logical.conditions.hold(facts) {
                 continue;
             }
             scratch.gathered.clear();
@@ -2000,6 +2028,8 @@ struct View {
     file_size: u64,
     truncated: bool,
     applies: [bool; Target::ALL.len()],
+    /// The container the file came out of, if any.
+    container: Option<super::container::Container>,
 }
 
 impl View {
@@ -2009,6 +2039,7 @@ impl View {
             file_size,
             truncated,
             applies: Target::ALL.map(|target| target.applies_to(text)),
+            container: None,
         }
     }
 }
@@ -2313,7 +2344,7 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
     if name.is_empty() {
         return Err(Parsed::Unsupported("ldb: malformed or too many pieces"));
     }
-    let Some((target, file_size)) = parse_target_block(fields[1].trim()) else {
+    let Some((target, conditions)) = parse_target_block(fields[1].trim()) else {
         return Err(Parsed::Unsupported("ldb: target block condition"));
     };
     let Some(expression) = Expr::parse(fields[2].trim()) else {
@@ -2356,7 +2387,7 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
     }
     Ok(LogicalDraft {
         name,
-        file_size,
+        conditions,
         expression,
         slots: subsignatures,
         pieces,
@@ -2573,25 +2604,84 @@ fn fixed_in(parts: &[DraftPart]) -> usize {
         .sum()
 }
 
-/// `Target:1,FileSize:100-2000,Engine:51-255` into a target and a file size range. A key this
-/// matcher does not model makes the signature unsupported: ignoring a condition would widen it.
-fn parse_target_block(text: &str) -> Option<(Target, Option<(u64, u64)>)> {
+/// `Target:1,FileSize:100-2000,NumberOfSections:3-5,Container:CL_TYPE_ZIP,Engine:51-255` into a
+/// target and the conditions on the file. A key this matcher does not model, or a container it
+/// never opens, makes the signature unsupported: ignoring a condition would widen it.
+fn parse_target_block(text: &str) -> Option<(Target, Conditions)> {
     let mut target = None;
-    let mut file_size = None;
+    let mut conditions = Conditions::default();
+    let range = |value: &str| -> Option<(u64, u64)> {
+        let (least, most) = value.trim().split_once('-')?;
+        Some((least.parse().ok()?, most.parse().ok()?))
+    };
     for entry in text.split(',') {
         let (key, value) = entry.split_once(':')?;
         match key.trim() {
             "Target" => target = Some(Target::from_number(value.trim())?),
-            "FileSize" => {
-                let (least, most) = value.trim().split_once('-')?;
-                file_size = Some((least.parse().ok()?, most.parse().ok()?));
+            "FileSize" => conditions.file_size = Some(range(value)?),
+            "NumberOfSections" => {
+                let (least, most) = range(value)?;
+                conditions.sections = Some((
+                    u16::try_from(least).ok()?,
+                    u16::try_from(most.min(u64::from(u16::MAX))).ok()?,
+                ));
+            }
+            "Container" => {
+                conditions.container = Some(match value.trim() {
+                    "CL_TYPE_ANY" => None,
+                    name => Some(super::container::Container::from_clamav(name)?),
+                });
             }
             // The engine versions ClamAV signatures need are all older than this matcher.
             "Engine" => {}
             _ => return None,
         }
     }
-    Some((target?, file_size))
+    let target = target?;
+    // Section counts are a PE's.
+    if conditions.sections.is_some() && target != Target::Pe {
+        return None;
+    }
+    Some((target, conditions))
+}
+
+/// What a logical signature asks of the whole file, beyond its pieces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Conditions {
+    /// Inclusive bounds on the size of the whole file.
+    file_size: Option<(u64, u64)>,
+    /// Inclusive bounds on how many sections its PE header declares.
+    sections: Option<(u16, u16)>,
+    /// That the file came out of a container: of this kind, or (`Some(None)`) any kind.
+    container: Option<Option<super::container::Container>>,
+}
+
+/// What is known of the file a scan judges logical signatures for.
+#[derive(Debug, Clone, Copy)]
+struct Facts {
+    file_size: u64,
+    /// How many sections its PE header declares, if it is a PE.
+    sections: Option<u16>,
+    container: Option<super::container::Container>,
+}
+
+impl Conditions {
+    fn hold(&self, facts: &Facts) -> bool {
+        self.file_size
+            .is_none_or(|(least, most)| (least..=most).contains(&facts.file_size))
+            && self.sections.is_none_or(|(least, most)| {
+                facts
+                    .sections
+                    .is_some_and(|count| (least..=most).contains(&count))
+            })
+            && self
+                .container
+                .is_none_or(|wanted| match (wanted, facts.container) {
+                    (_, None) => false,
+                    (None, Some(_)) => true,
+                    (Some(kind), Some(actual)) => kind == actual,
+                })
+    }
 }
 
 /// One piece of a logical signature: `hex`, `offset:hex`, either followed by `::modifiers`.
@@ -4935,7 +5025,12 @@ mod tests {
                     scratch.count(piece as u32, times);
                 }
             }
-            set.judge(&mut scratch, file_size)
+            let facts = Facts {
+                file_size,
+                sections: layout.section_count,
+                container: None,
+            };
+            set.judge(&mut scratch, &facts)
         })
     }
 
@@ -5846,8 +5941,41 @@ mod tests {
         assert_eq!(stats.loaded, 1);
         assert_eq!(scan(&set, b"normalized"), None);
         assert_eq!(
-            set.scan_normalized_text(b"normalized").found,
+            set.scan_normalized_text(b"normalized", None).found,
             Some("Txt.Test.Script")
         );
+    }
+
+    #[test]
+    fn logical_signatures_hold_only_for_their_section_count_and_container() {
+        use super::super::container::Container;
+        let (set, stats) = logical_set(&[
+            "Win.Test.Sections;Engine:51-255,NumberOfSections:1-1,Target:1;0;cafebabe11223344",
+            "Doc.Test.InWord;Engine:51-255,Container:CL_TYPE_OOXML_WORD,Target:0;0;a1b2c3d4e5f60718",
+            "Zip.Test.InAny;Engine:51-255,Container:CL_TYPE_ANY,Target:0;0;0f1e2d3c4b5a6978",
+            "Pdf.Test.InPdf;Engine:51-255,Container:CL_TYPE_PDF,Target:0;0;1122334455667788",
+            "Elf.Test.Sections;NumberOfSections:1-2,Target:6;0;1122334455667788",
+        ]);
+        // A container blackshard never opens, and sections on a file that is no PE: dropped.
+        assert_eq!(stats.loaded, 3);
+        // `pe_with` builds a PE of one section.
+        let pe = pe_with(&[0xca, 0xfe, 0xba, 0xbe, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(scan(&set, &pe), Some("Win.Test.Sections"));
+        let (two, _) =
+            logical_set(&["Win.Test.Two;NumberOfSections:2-9,Target:1;0;cafebabe11223344"]);
+        assert_eq!(scan(&two, &pe), None);
+
+        let word = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18];
+        let size = word.len() as u64;
+        let inside = |container| set.scan_in(&word, size, false, container).found;
+        assert_eq!(inside(Some(Container::OoxmlWord)), Some("Doc.Test.InWord"));
+        assert_eq!(inside(Some(Container::Zip)), None);
+        assert_eq!(inside(None), None);
+        let any = [0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78];
+        assert_eq!(
+            set.scan_in(&any, 8, false, Some(Container::Ole2)).found,
+            Some("Zip.Test.InAny")
+        );
+        assert_eq!(set.scan_in(&any, 8, false, None).found, None);
     }
 }

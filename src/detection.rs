@@ -220,7 +220,10 @@ impl DetectionEngine {
         if let Some(matched) = index.evaluate(&sha256, md5_ref, Some(declared_size), &sections) {
             return (Some(matched), true);
         }
-        let patterns = index.evaluate_patterns(sample, declared_size, &sha256, md5_ref);
+        // Inside an archive or document, the inspection says which container the sample came from.
+        let container = crate::clamdb::container::current();
+        let patterns =
+            index.evaluate_patterns_in(sample, declared_size, &sha256, md5_ref, container);
         (patterns.matched, patterns.complete)
     }
 
