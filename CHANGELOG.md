@@ -80,6 +80,13 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- A repeat scan analyses only contents it has not found clean before. Every file is still read
+  and hashed, which proves its contents are the ones found clean (timestamps prove nothing, and
+  NTFS's change journal misses writes made through a mapped view after its handle is closed), but
+  the parsers, rules, ClamAV patterns and archive inspection run only on new contents. A clean
+  verdict answers for its contents for a day, until the definitions change, or until the digest
+  is learned as malicious. Over the 7,738-file clean corpus a repeat scan took 8.1 s instead of
+  36.5.
 - 707 more ClamAV logical signatures are loaded (404,200 in all): those that hold only inside a
   container (a ZIP, an OLE2 file, a Word, Excel or PowerPoint document), judged by the container
   the archive inspection took the file out of, as ClamAV judges them by an entry's immediate

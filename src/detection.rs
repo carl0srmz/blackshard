@@ -1,6 +1,7 @@
 use crate::amsi::{AmsiScanReport, AmsiScanner};
 use crate::archive::{inspect_gzip, inspect_ole, inspect_zip, ContainerInspection};
 use crate::clamdb::native_index::{IndexMatch, MatchOrigin, NativeIndex};
+use crate::clean_digests::CleanDigests;
 use crate::definitions::{DefinitionMatchRateCircuitBreaker, DefinitionMatchRateState};
 use crate::engine::{ContentType, ScanEngine, ScanReport, Verdict as StaticVerdict};
 use crate::rules::{RuleDisposition, RuleEnforcementAuthority, RuleEngine, RuleMatch};
@@ -131,7 +132,14 @@ enum SystemAmsi {
     Skip,
 }
 
+/// Numbers engines in the order they are made; see [`DetectionEngine::identity`].
+static NEXT_ENGINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Counts the times the shared ClamAV index was replaced.
+static NATIVE_INDEX_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct DetectionEngine {
+    /// This engine's number, never reused in the process.
+    id: u64,
     static_engine: ScanEngine,
     rules: RuleEngine,
     similarity: SimilarityEngine,
@@ -149,6 +157,7 @@ impl DetectionEngine {
             Err(error) => (None, Some(error)),
         };
         Self {
+            id: NEXT_ENGINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             static_engine,
             rules,
             similarity: SimilarityEngine::default(),
@@ -176,7 +185,18 @@ impl DetectionEngine {
     pub fn replace_native_index(&self, native_index: NativeIndex) {
         if let Ok(mut active) = self.native_index.write() {
             *active = native_index;
+            NATIVE_INDEX_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
+    }
+
+    /// Which definitions this engine judges by: its own number, and the generation of the ClamAV
+    /// index every engine shares. Any change of definitions makes a new engine or replaces that
+    /// index, so two verdicts with one identity came from the same definitions.
+    pub fn identity(&self) -> crate::clean_digests::EngineIdentity {
+        (
+            self.id,
+            NATIVE_INDEX_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     /// Evaluates a sample against the natively parsed ClamAV hash databases.
@@ -261,11 +281,27 @@ impl DetectionEngine {
         self.scan_open_file(&file)
     }
 
-    pub fn scan_open_file(&self, file: &File) -> DetectionReport {
-        contain_panics(Instant::now(), || self.analyze_open_file(file))
+    /// [`DetectionEngine::scan_path`] that skips the analysis of contents `clean` holds as found
+    /// clean by this engine, and adds contents it finds clean, completely, to it. The file is
+    /// still read and hashed, which is what proves its contents are the same.
+    pub fn scan_path_remembering(&self, path: &Path, clean: &CleanDigests) -> DetectionReport {
+        let started = Instant::now();
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+            // Whatever it is, the ordinary scan says so.
+            _ => return self.scan_path(path),
+        }
+        match open_candidate_file(path) {
+            Ok(file) => contain_panics(started, || self.analyze_open_file(&file, Some(clean))),
+            Err(_) => self.scan_path(path),
+        }
     }
 
-    fn analyze_open_file(&self, file: &File) -> DetectionReport {
+    pub fn scan_open_file(&self, file: &File) -> DetectionReport {
+        contain_panics(Instant::now(), || self.analyze_open_file(file, None))
+    }
+
+    fn analyze_open_file(&self, file: &File, clean: Option<&CleanDigests>) -> DetectionReport {
         let started = Instant::now();
         let change_time_before = opened_change_time(file);
         let before = match file.metadata() {
@@ -334,6 +370,14 @@ impl DetectionEngine {
         }
 
         let declared_size = before.len().max(digests.length);
+        let identity = self.identity();
+        if let Some(clean) = clean {
+            if clean.is_clean(&digests.sha256, identity)
+                && crate::shards::lookup(&hex::encode(digests.sha256)).is_none()
+            {
+                return remembered_clean(&sample, declared_size, digests.sha256, started);
+            }
+        }
         let static_start = Instant::now();
         let static_report =
             self.static_engine
@@ -379,7 +423,16 @@ impl DetectionEngine {
         record_rule_failure(&mut report, rule_failure);
         record_pattern_give_up(&mut report, patterns_complete);
         self.record_amsi_failure(&mut report);
-        self.with_container_inspection(&sample, report, started, SystemAmsi::Consult)
+        let report = self.with_container_inspection(&sample, report, started, SystemAmsi::Consult);
+        if let Some(clean) = clean {
+            if report.verdict == DetectionVerdict::Clean
+                && crate::verdict_cache::repeats_on_rescan(report.analysis_completeness)
+                && report.sha256.as_deref() == Some(hex::encode(digests.sha256).as_str())
+            {
+                clean.remember(digests.sha256, identity);
+            }
+        }
+        report
     }
 
     pub fn scan_bytes(&self, bytes: &[u8]) -> DetectionReport {
@@ -1163,6 +1216,43 @@ fn container_completeness(
     }
 }
 
+/// The report for contents found clean before by the same definitions: what reading and hashing
+/// them established, and the verdict it stands in for.
+fn remembered_clean(
+    sample: &[u8],
+    file_size: u64,
+    sha256: [u8; 32],
+    started: Instant,
+) -> DetectionReport {
+    let truncated = (sample.len() as u64) < file_size;
+    DetectionReport {
+        verdict: DetectionVerdict::Clean,
+        risk_score: 0,
+        confidence: 100,
+        threat_name: None,
+        sha256: Some(hex::encode(sha256)),
+        file_size,
+        bytes_scanned: sample.len(),
+        truncated,
+        analysis_completeness: if truncated {
+            crate::engine::AnalysisCompleteness::PrefixOnly
+        } else {
+            crate::engine::AnalysisCompleteness::Complete
+        },
+        static_report: None,
+        rule_matches: Vec::new(),
+        similarity_matches: Vec::new(),
+        container_inspection: None,
+        amsi_report: None,
+        amsi_error: None,
+        elapsed: started.elapsed(),
+        from_cache: true,
+        error: None,
+        automatic_quarantine_eligible: false,
+        execution_block_eligible: false,
+    }
+}
+
 fn learned_shard(static_report: &ScanReport) -> Option<String> {
     static_report
         .sha256
@@ -1652,5 +1742,52 @@ mod tests {
             ARCHIVE_INSPECTION_TIME_BUDGET <= Duration::from_millis(millis),
             "archive.rs stops inspections after {millis} ms; lower ARCHIVE_INSPECTION_TIME_BUDGET to match"
         );
+    }
+
+    #[test]
+    fn contents_found_clean_are_read_and_hashed_again_but_not_analysed() {
+        let engine = DetectionEngine::builtin().unwrap();
+        let clean = CleanDigests::new(16);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("notes.txt");
+        fs::write(&path, b"a harmless note, analysed once").unwrap();
+        let first = engine.scan_path_remembering(&path, &clean);
+        assert_eq!(first.verdict, DetectionVerdict::Clean);
+        assert!(!first.from_cache);
+        let again = engine.scan_path_remembering(&path, &clean);
+        assert_eq!(again.verdict, DetectionVerdict::Clean);
+        assert!(again.from_cache);
+        assert_eq!(again.sha256, first.sha256);
+        // The same contents anywhere else are the same contents.
+        let copy = folder.path().join("copy.txt");
+        fs::copy(&path, &copy).unwrap();
+        assert!(engine.scan_path_remembering(&copy, &clean).from_cache);
+        // A byte changed, whatever its timestamps say, is analysed afresh.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, b"a harmless note, analysed twice").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(!engine.scan_path_remembering(&path, &clean).from_cache);
+        // Another engine, as after a definitions update, analyses everything afresh.
+        let updated = DetectionEngine::builtin().unwrap();
+        assert_ne!(updated.identity(), engine.identity());
+        assert!(!updated.scan_path_remembering(&copy, &clean).from_cache);
+    }
+
+    #[test]
+    fn only_clean_complete_verdicts_are_remembered() {
+        let engine = DetectionEngine::builtin().unwrap();
+        let clean = CleanDigests::new(16);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("self-test.txt");
+        fs::write(&path, crate::self_test::PAYLOAD).unwrap();
+        let first = engine.scan_path_remembering(&path, &clean);
+        assert_eq!(first.verdict, DetectionVerdict::Malicious);
+        assert!(clean.is_empty());
+        assert!(!engine.scan_path_remembering(&path, &clean).from_cache);
     }
 }

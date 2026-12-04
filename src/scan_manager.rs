@@ -99,6 +99,8 @@ pub struct ScanProgress {
     pub malicious_files: u64,
     pub quarantined_files: u64,
     pub errors: u64,
+    /// Files whose contents this engine had found clean before, not analysed again.
+    pub remembered_files: u64,
     pub findings: VecDeque<ScanFinding>,
     pub elapsed: Duration,
     pub failure: Option<String>,
@@ -123,6 +125,7 @@ impl ScanProgress {
             malicious_files: 0,
             quarantined_files: 0,
             errors: 0,
+            remembered_files: 0,
             findings: VecDeque::new(),
             elapsed: Duration::ZERO,
             failure: None,
@@ -343,8 +346,12 @@ fn run_scan(
         ),
     );
     completed_event.details = Some(format!(
-        "scan_id={}; cancelled={}; errors={}; quarantined={}",
-        current.id, was_cancelled, current.errors, current.quarantined_files
+        "scan_id={}; cancelled={}; errors={}; quarantined={}; found_clean_before={}",
+        current.id,
+        was_cancelled,
+        current.errors,
+        current.quarantined_files,
+        current.remembered_files
     ));
     drop(current);
     let _ = history.append(&completed_event);
@@ -470,7 +477,9 @@ fn scan_worker(
             current.current_path = Some(path.clone());
         }
         crate::scan_priority::yield_to_realtime();
-        let report = engine.scan_path(&path);
+        // A repeat scan reads and hashes every file, but analyses only contents it has not found
+        // clean before: see crate::clean_digests.
+        let report = engine.scan_path_remembering(&path, crate::clean_digests::shared());
         let mut quarantine_record = None;
         let mut action_error = None;
 
@@ -546,6 +555,7 @@ fn scan_worker(
 
         let mut current = lock_progress(&progress);
         current.scanned_files += 1;
+        current.remembered_files += u64::from(report.from_cache);
         current.scanned_bytes = current.scanned_bytes.saturating_add(report.file_size);
         match report.verdict {
             DetectionVerdict::Clean => current.clean_files += 1,
