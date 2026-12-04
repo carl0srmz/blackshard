@@ -13,6 +13,7 @@ pub mod config;
 pub mod deadline_queue;
 pub mod definitions;
 pub mod detection;
+pub mod dll_search;
 pub mod driver_installer;
 #[cfg(windows)]
 pub mod elevation;

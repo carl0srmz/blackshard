@@ -7,6 +7,11 @@ changes are listed here, newest first.
 ## Unreleased
 
 ### Security
+- The service and the UI load DLLs only from Windows' own folders and their own. The DLLs they
+  import are found in System32 alone (`/DEPENDENTLOADFLAG`), and DLLs loaded by name at run time
+  (graphics, optional libraries) no longer come from the current folder or the folders of PATH,
+  where a folder a standard user can write to let a planted DLL run inside the service as SYSTEM,
+  or inside the UI to show a clean machine over a compromised one.
 - While the service runs, the driver lets no other process, administrators included, change
   blackshard's own files: settings (so no exclusion can be slipped in), history, quarantine,
   signatures and the status the UI shows, under ProgramData, and the programs under Program Files

@@ -501,11 +501,19 @@ fn driver_change_exit_code(install: bool) -> i32 {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Before anything can load a DLL by name.
+    let dll_search_restricted = blackshard::dll_search::restrict();
     if requested_mode().as_deref() == Some(SERVICE_ARGUMENT) {
         // Started by the service control manager: there is no console, so stderr goes nowhere.
         service_log::init(service_log::default_path())?;
     } else {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    }
+    if !dll_search_restricted {
+        log::warn!(
+            "Could not narrow where DLLs are loaded from: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     if let Some(exit_code) = self_test_probe_exit_code() {

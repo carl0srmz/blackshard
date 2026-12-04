@@ -641,6 +641,8 @@ fn run_ui() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Before anything can load a DLL by name: see blackshard::dll_search.
+    let dll_search_restricted = blackshard::dll_search::restrict();
     if matches!(
         std::env::args().nth(1).as_deref(),
         Some(
@@ -652,6 +654,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         attach_parent_console();
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if !dll_search_restricted {
+        log::warn!(
+            "Could not narrow where DLLs are loaded from: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 
     if let Some(exit_code) = self_test_probe_exit_code() {
         std::process::exit(exit_code);
