@@ -1417,6 +1417,178 @@ mod tests {
         assert!(!result.limit_triggered, "{result:?}");
     }
 
+    /// A VBA project's storage of the modules given, `root` the storage it is written under
+    /// ("" for an Office Open XML document's `vbaProject.bin`).
+    fn write_vba_project(
+        compound: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+        root: &str,
+        modules: &[(&str, &str)],
+    ) {
+        let pcode = [0x01u8, 0x16, 0x03, 0x00, 0x01, 0xff, 0x01, 0x30, 0x00];
+        if !root.is_empty() {
+            compound.create_storage(root).unwrap();
+        }
+        compound.create_storage(format!("{root}/VBA")).unwrap();
+        let entries: Vec<(&str, u32, bool)> = modules
+            .iter()
+            .map(|(name, source)| {
+                let document = source.contains("Attribute VB_Base");
+                (*name, pcode.len() as u32, document)
+            })
+            .collect();
+        let mut streams = vec![
+            (
+                format!("{root}/VBA/dir"),
+                vba::compress_literally(&vba::test_project_dir(&entries)),
+            ),
+            (
+                format!("{root}/VBA/_VBA_PROJECT"),
+                vec![0xcc, 0x61, 0xff, 0xff, 0x00, 0x00, 0x00],
+            ),
+        ];
+        let mut project = String::from("ID=\"{8A3F2C41-5B7D-4E19-9C2A-1D6E0F7B3A55}\"\r\n");
+        for (name, source) in modules {
+            let kind = if source.contains("Attribute VB_Base") {
+                "Document"
+            } else {
+                "Module"
+            };
+            project.push_str(&format!("{kind}={name}\r\n"));
+            let mut stream = pcode.to_vec();
+            stream.extend(vba::compress_literally(
+                source.replace('\n', "\r\n").as_bytes(),
+            ));
+            streams.push((format!("{root}/VBA/{name}"), stream));
+        }
+        project.push_str("Name=\"VBAProject\"\r\nHelpContextID=\"0\"\r\n");
+        streams.push((format!("{root}/PROJECT"), project.into_bytes()));
+        for (name, contents) in streams {
+            compound
+                .create_stream(&name)
+                .unwrap()
+                .write_all(&contents)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn business_macros_are_not_flagged() {
+        // Each module of the fixture, by its key and its name.
+        let fixture = include_str!("../tools/testdata/benign-macros.bas").replace("\r\n", "\n");
+        let modules: Vec<(&str, &str, &str)> = fixture
+            .split("\n'=== ")
+            .skip(1)
+            .map(|block| {
+                let (key, source) = block.split_once('\n').unwrap();
+                let name = source
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Attribute VB_Name = \""))
+                    .unwrap()
+                    .trim_end_matches('"');
+                (key.trim(), name, source)
+            })
+            .collect();
+        let pick = |keys: &[&str]| -> Vec<(&str, &str)> {
+            keys.iter()
+                .map(|key| {
+                    let (_, name, source) = modules.iter().find(|(k, _, _)| k == key).unwrap();
+                    (*name, *source)
+                })
+                .collect()
+        };
+        let ole = |root: &str, main: &str, chosen: &[(&str, &str)]| {
+            let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+            compound
+                .create_stream(main)
+                .unwrap()
+                .write_all(&[0u8; 4096])
+                .unwrap();
+            write_vba_project(&mut compound, root, chosen);
+            compound.flush().unwrap();
+            compound.into_inner().into_inner()
+        };
+        let xlsm = |chosen: &[(&str, &str)]| {
+            let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+            write_vba_project(&mut compound, "", chosen);
+            compound.flush().unwrap();
+            let project = compound.into_inner().into_inner();
+            make_zip(&[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("xl/workbook.xml", b"<workbook/>"),
+                ("xl/vbaProject.bin", &project),
+            ])
+        };
+        let documents = [
+            ole(
+                "/Macros",
+                "/WordDocument",
+                &pick(&["WordAutoOpen", "MailMerge", "WordTemplate"]),
+            ),
+            ole(
+                "/_VBA_PROJECT_CUR",
+                "/Workbook",
+                &pick(&[
+                    "RefreshOnOpen",
+                    "FormatReport",
+                    "MonthlyReport",
+                    "ImportFiles",
+                    "OpenFolder",
+                    "SendReport",
+                    "LogWriter",
+                ]),
+            ),
+            ole(
+                "/_VBA_PROJECT_CUR",
+                "/Workbook",
+                &pick(&[
+                    "ExchangeRates",
+                    "WindowsUser",
+                    "DatabaseQuery",
+                    "WebQuery",
+                    "ChangeTracking",
+                ]),
+            ),
+            xlsm(&pick(&[
+                "BackupOnSave",
+                "InvoiceNumber",
+                "ExportCsv",
+                "CleanData",
+                "PrintSetup",
+                "Utilities",
+            ])),
+        ];
+        assert_eq!(modules.len(), 21);
+        let engine = DetectionEngine::builtin().unwrap();
+        for document in documents {
+            // The project is read: each module's source is scanned.
+            let mut sources = 0;
+            let result = inspect_ole_or_zip(&document, |entry| {
+                sources += usize::from(
+                    entry
+                        .windows(15)
+                        .any(|window| window.eq_ignore_ascii_case(b"attribute vb_na")),
+                );
+                engine.scan_leaf_bytes(entry)
+            });
+            assert!(sources >= 3, "{sources} sources");
+            assert!(result.findings.is_empty(), "{:?}", result.findings);
+            assert_eq!(result.structural_risk_score(), 0);
+            let report = engine.scan_bytes(&document);
+            assert_eq!(report.verdict, DetectionVerdict::Clean, "{report:?}");
+        }
+    }
+
+    fn inspect_ole_or_zip<F>(bytes: &[u8], scan_leaf: F) -> ContainerInspection
+    where
+        F: FnMut(&[u8]) -> DetectionReport,
+    {
+        if bytes.starts_with(b"PK") {
+            inspect_zip(bytes, scan_leaf)
+        } else {
+            inspect_ole(bytes, scan_leaf)
+        }
+    }
+
     #[test]
     fn each_entry_is_scanned_knowing_what_kind_of_container_it_came_out_of() {
         let seen = |bytes: &[u8]| {

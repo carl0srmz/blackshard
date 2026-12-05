@@ -506,6 +506,14 @@ pub(crate) fn compress_literally(data: &[u8]) -> Vec<u8> {
 /// into its stream.
 #[cfg(test)]
 pub(crate) fn test_dir(offset: u32) -> Vec<u8> {
+    test_project_dir(&[("Module1", offset, false)])
+}
+
+/// A `dir` stream for a project of the modules given: each its name (its stream's too), where
+/// its source starts in its stream, and whether it is a document's or a class's module rather
+/// than a standard one.
+#[cfg(test)]
+pub(crate) fn test_project_dir(modules: &[(&str, u32, bool)]) -> Vec<u8> {
     fn record(id: u16, data: &[u8]) -> Vec<u8> {
         let mut out = id.to_le_bytes().to_vec();
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -533,19 +541,21 @@ pub(crate) fn test_dir(offset: u32) -> Vec<u8> {
     // A reference, which says nothing ClamAV writes.
     dir.extend(record(0x0016, b"stdole"));
     dir.extend(record(0x003e, &wide("stdole")));
-    dir.extend(record(0x000f, &1u16.to_le_bytes()));
+    dir.extend(record(0x000f, &(modules.len() as u16).to_le_bytes()));
     dir.extend(record(0x0013, &0xffffu16.to_le_bytes()));
-    dir.extend(record(0x0019, b"Module1"));
-    dir.extend(record(0x0047, &wide("Module1")));
-    dir.extend(record(0x001a, b"Module1"));
-    dir.extend(record(0x0032, &wide("Module1")));
-    dir.extend(record(0x001c, b""));
-    dir.extend(record(0x0048, b""));
-    dir.extend(record(0x0031, &offset.to_le_bytes()));
-    dir.extend(record(0x001e, &0u32.to_le_bytes()));
-    dir.extend(record(0x002c, &0xffffu16.to_le_bytes()));
-    dir.extend(record(0x0021, b""));
-    dir.extend(record(0x002b, b""));
+    for &(name, offset, document) in modules {
+        dir.extend(record(0x0019, name.as_bytes()));
+        dir.extend(record(0x0047, &wide(name)));
+        dir.extend(record(0x001a, name.as_bytes()));
+        dir.extend(record(0x0032, &wide(name)));
+        dir.extend(record(0x001c, b""));
+        dir.extend(record(0x0048, b""));
+        dir.extend(record(0x0031, &offset.to_le_bytes()));
+        dir.extend(record(0x001e, &0u32.to_le_bytes()));
+        dir.extend(record(0x002c, &0xffffu16.to_le_bytes()));
+        dir.extend(record(if document { 0x0022 } else { 0x0021 }, b""));
+        dir.extend(record(0x002b, b""));
+    }
     dir.extend(record(0x0010, b""));
     dir
 }
