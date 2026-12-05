@@ -107,6 +107,9 @@ changes are listed here, newest first.
   and only when something will use it. Eleven ClamAV MD5 signatures of any size make it wanted for
   every file, and MD5 costs three times what SHA-256 does on a CPU with SHA instructions (613
   against 1,870 MiB/s); contents found clean before now skip it.
+- Real-time checks share that memory: contents an on-demand scan, or an earlier open of another
+  copy, found clean are read and hashed but not analysed again, and what a real-time check finds
+  clean spares the next scan the analysis.
 - 707 more ClamAV logical signatures are loaded (404,200 in all): those that hold only inside a
   container (a ZIP, an OLE2 file, a Word, Excel or PowerPoint document), judged by the container
   the archive inspection took the file out of, as ClamAV judges them by an entry's immediate

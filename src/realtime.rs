@@ -695,7 +695,13 @@ pub(crate) fn realtime_worker(
                             SHARED_SCAN_PATIENCE,
                             |report: &DetectionReport| report.verdict != DetectionVerdict::Error,
                             || {
-                                let report = active_engine.scan_open_file(&file);
+                                // What an on-demand scan or an earlier open found clean, in this
+                                // or another copy of the file, is not analysed again: see
+                                // crate::clean_digests.
+                                let report = active_engine.scan_open_file_remembering(
+                                    &file,
+                                    crate::clean_digests::shared(),
+                                );
                                 // The key was read before the scan, which checks the file did not
                                 // change while it read it. Reading the key again after brackets
                                 // the scan, so the verdict is filed only under the version of the

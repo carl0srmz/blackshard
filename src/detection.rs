@@ -301,6 +301,12 @@ impl DetectionEngine {
         contain_panics(Instant::now(), || self.analyze_open_file(file, None))
     }
 
+    /// [`DetectionEngine::scan_open_file`] with the memory of contents found clean; see
+    /// [`DetectionEngine::scan_path_remembering`].
+    pub fn scan_open_file_remembering(&self, file: &File, clean: &CleanDigests) -> DetectionReport {
+        contain_panics(Instant::now(), || self.analyze_open_file(file, Some(clean)))
+    }
+
     fn analyze_open_file(&self, file: &File, clean: Option<&CleanDigests>) -> DetectionReport {
         let started = Instant::now();
         let change_time_before = opened_change_time(file);
@@ -1789,6 +1795,13 @@ mod tests {
             .set_modified(modified)
             .unwrap();
         assert!(!engine.scan_path_remembering(&path, &clean).from_cache);
+        // A real-time open of the same contents is answered from the same memory.
+        let opened = open_candidate_file(&copy).unwrap();
+        assert!(
+            engine
+                .scan_open_file_remembering(&opened, &clean)
+                .from_cache
+        );
         // Another engine, as after a definitions update, analyses everything afresh.
         let updated = DetectionEngine::builtin().unwrap();
         assert_ne!(updated.identity(), engine.identity());
