@@ -100,6 +100,16 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- PDFs are opened like archives. Their objects are read wherever they are written, object
+  streams included, and each stream is decoded through its filters (Flate, LZW, ASCII hex and
+  base-85, run-length; an image's own compression is kept, as readers keep it). Each stream, each
+  script written as a string and each embedded file is scanned as a file of its own with the PDF
+  as its container, then opened in turn when it is a ZIP, an OLE2 document, a message or another
+  PDF; PDFs attached to mail or packed in archives are opened too. ClamAV's 149 signatures for
+  what a PDF holds now load: exploit scripts (`exportDataObject` naming a `.diagcab`), launch
+  actions, phishing lures and the photos phishing documents carry. A PDF is read to at most
+  100,000 objects and 1,024 streams, under the archive limits on size, ratio and time; an
+  encrypted PDF is counted and left unread.
 - Saved mail is opened like an archive: every message of an `.eml` file or a mailbox is read
   apart into its parts (multipart bodies, base64 and quoted-printable, forwarded messages), and
   each attachment and body is scanned as a file of its own, with the mail as its container, then
@@ -424,6 +434,13 @@ changes are listed here, newest first.
 - The UI opens without a console window.
 
 ### Changed
+- A PDF's scripts count as running by themselves only where a reader runs them unasked: the
+  objects are resolved as a reader resolves them, through every filter and object stream, from
+  the opening action, the document-level scripts, a page's opening and closing, an annotation's
+  page events, and closing, saving or printing the document. A form field's scripts (formatting,
+  keystrokes, validation, totals) no longer count, nor does an opening action that only shows
+  the first page; the words alone still count where the objects cannot be resolved. All 150
+  fillable forms of a new benign test set were suspicious before, and are clean now.
 - Common pieces of ClamAV logical signatures that cannot hold without a rare one (UTF-16 "at"
   beside a 66-byte path, "size" and "info" beside a webshell's marker) are no longer searched
   for in every file but counted once the scan is over, only where the rare one was found, and

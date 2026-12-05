@@ -1,6 +1,7 @@
 use crate::clamdb::container::{self, Container};
 use crate::detection::{DetectionReport, DetectionVerdict};
 use crate::mail;
+use crate::pdf;
 use crate::vba;
 use flate2::read::MultiGzDecoder;
 use std::io::{Cursor, Read};
@@ -18,6 +19,10 @@ const MAX_INSPECTION_TIME: Duration = Duration::from_millis(750);
 /// The most multiparts a mail part may sit inside, counting the messages forwarded within it.
 /// Real mail nests four or five deep: a mixed message, its alternative bodies, related images.
 const MAX_MIME_NESTING: u8 = 16;
+/// The most objects of a PDF read, and the most streams and scripts scanned: a long document
+/// has a stream for each page and font, more than an archive is allowed entries.
+const MAX_PDF_OBJECTS: usize = 100_000;
+const MAX_PDF_STREAMS: usize = 1024;
 
 /// [`MAX_INSPECTION_TIME`], or more in a deep analysis, or less when a real-time scan's deadline
 /// comes sooner (see `scan_budget`).
@@ -496,26 +501,8 @@ fn walk_zip<F>(
             } else {
                 walk_zip(&contents, &full_name, depth + 1, zips + 1, state, scan_leaf);
             }
-        } else if contents.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
-            let remaining = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(state.report.expanded_bytes);
-            if remaining == 0 {
-                state.report.incomplete = true;
-            } else {
-                let nested = inspect_ole_with_limit(&contents, scan_leaf, remaining);
-                merge_nested_inspection(&full_name, depth, nested, &mut state.report);
-            }
-        } else if mail::looks_like_mail(&contents) {
-            if depth == MAX_ARCHIVE_DEPTH {
-                state.report.incomplete = true;
-            } else {
-                walk_mail(
-                    &contents,
-                    &format!("{full_name}!/"),
-                    depth + 1,
-                    state,
-                    scan_leaf,
-                );
-            }
+        } else {
+            open_nested(&contents, &full_name, depth, state, scan_leaf);
         }
     }
 }
@@ -637,24 +624,174 @@ fn walk_entity<F>(
     let scanned = container::within(Container::Mail, || scan_leaf(&contents));
     record_finding(&path, depth, scanned, &mut state.report);
 
-    // What it holds, if blackshard opens it.
+    open_nested(&contents, &path, depth, state, scan_leaf);
+}
+
+/// Opens what an entry `depth` deep holds when it is a container blackshard opens: its entries
+/// are `depth + 1` deep. (A ZIP inside a ZIP is opened by `walk_zip` itself, which counts ZIPs
+/// apart from the containers around them.)
+fn open_nested<F>(
+    contents: &[u8],
+    path: &str,
+    depth: u8,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
     if contents.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
         let remaining = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(state.report.expanded_bytes);
         if remaining == 0 {
             state.report.incomplete = true;
         } else {
-            let nested = inspect_ole_with_limit(&contents, scan_leaf, remaining);
-            merge_nested_inspection(&path, depth, nested, &mut state.report);
+            let nested = inspect_ole_with_limit(contents, scan_leaf, remaining);
+            merge_nested_inspection(path, depth, nested, &mut state.report);
         }
-    } else if contents.starts_with(b"PK\x03\x04") || mail::looks_like_mail(&contents) {
-        if depth == MAX_ARCHIVE_DEPTH {
+        return;
+    }
+    let zip = contents.starts_with(b"PK\x03\x04");
+    let pdf = contents.starts_with(b"%PDF-");
+    if !zip && !pdf && !mail::looks_like_mail(contents) {
+        return;
+    }
+    if depth == MAX_ARCHIVE_DEPTH {
+        state.report.incomplete = true;
+    } else if zip {
+        walk_zip(contents, path, depth + 1, 1, state, scan_leaf);
+    } else if pdf {
+        walk_pdf(contents, &format!("{path}!/"), depth + 1, state, scan_leaf);
+    } else {
+        walk_mail(contents, &format!("{path}!/"), depth + 1, state, scan_leaf);
+    }
+}
+
+/// Inspects a PDF: each stream, decoded (a page's contents, a font, a script, an embedded file),
+/// and each script written as a string, is scanned as an entry with the document as its
+/// container, and an embedded file is opened in turn when it is an archive, a document or a
+/// message.
+pub fn inspect_pdf<F>(bytes: &[u8], mut scan_leaf: F) -> ContainerInspection
+where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    let mut state = InspectionState {
+        started: Instant::now(),
+        report: ContainerInspection::default(),
+    };
+    walk_pdf(bytes, "", 1, &mut state, &mut scan_leaf);
+    state.report
+}
+
+/// The objects of a PDF whose entries are `depth` containers deep; `prefix` leads every path.
+fn walk_pdf<F>(
+    bytes: &[u8],
+    prefix: &str,
+    depth: u8,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    // Its strings and streams are ciphertext without the document's key.
+    if pdf::is_encrypted(bytes) {
+        state.report.encrypted_entries += 1;
+        return;
+    }
+    let mut read = 0usize;
+    let mut objects = pdf::objects(bytes);
+    for object in objects.by_ref() {
+        read += 1;
+        if read > MAX_PDF_OBJECTS
+            || state.report.scanned_entries >= MAX_PDF_STREAMS
+            || state.started.elapsed() > inspection_time()
+        {
             state.report.incomplete = true;
-        } else if contents.starts_with(b"PK\x03\x04") {
-            walk_zip(&contents, &path, depth + 1, 1, state, scan_leaf);
-        } else {
-            walk_mail(&contents, &format!("{path}!/"), depth + 1, state, scan_leaf);
+            break;
+        }
+        let path = format!("{prefix}obj{}", object.number);
+        scan_pdf_scripts(&object.value, &path, depth, state, scan_leaf);
+        let Some(raw) = object.stream else {
+            continue;
+        };
+        let empty = pdf::Dictionary::default();
+        let dictionary = object.dictionary().unwrap_or(&empty);
+        let filters = pdf::filters(dictionary);
+        // An image's pixels hold nothing to scan; a photo's own compression, which phishing
+        // signatures are written for, is kept.
+        if dictionary.is(b"Subtype", b"Image")
+            && !filters
+                .iter()
+                .any(|filter| matches!(filter.as_slice(), b"DCTDecode" | b"DCT" | b"JPXDecode"))
+        {
+            continue;
+        }
+        let room = MAX_TOTAL_EXPANDED_BYTES
+            .saturating_sub(state.report.expanded_bytes)
+            .min(MAX_ENTRY_BYTES);
+        let decoded = match pdf::decode(
+            &filters,
+            raw,
+            usize::try_from(room).unwrap_or(usize::MAX),
+            MAX_COMPRESSION_RATIO,
+        ) {
+            pdf::Decoded::Bytes(decoded) => decoded,
+            pdf::Decoded::TooLarge => {
+                state.report.incomplete = true;
+                continue;
+            }
+        };
+        state.report.expanded_bytes = state
+            .report
+            .expanded_bytes
+            .saturating_add(decoded.len() as u64);
+        scan_pdf_entry(&decoded, &path, depth, state, scan_leaf);
+        if dictionary.is(b"Type", b"ObjStm") {
+            for inner in pdf::stream_objects(dictionary, &decoded) {
+                let path = format!("{path}!/obj{}", inner.number);
+                scan_pdf_scripts(&inner.value, &path, depth, state, scan_leaf);
+            }
         }
     }
+    state.report.incomplete |= objects.gave_up;
+}
+
+/// Scans the scripts `value` holds as strings, each an entry of its own.
+fn scan_pdf_scripts<F>(
+    value: &pdf::Value,
+    path: &str,
+    depth: u8,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    let mut scripts = Vec::new();
+    pdf::scripts(value, &mut scripts, 0);
+    for script in scripts {
+        if state.report.scanned_entries >= MAX_PDF_STREAMS {
+            state.report.incomplete = true;
+            return;
+        }
+        scan_pdf_entry(&script, &format!("{path}#js"), depth, state, scan_leaf);
+    }
+}
+
+/// Scans what came out of a PDF, and opens it when it is a container.
+fn scan_pdf_entry<F>(
+    contents: &[u8],
+    path: &str,
+    depth: u8,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    state.report.scanned_entries += 1;
+    if contents.is_empty() {
+        return;
+    }
+    let scanned = container::within(Container::Pdf, || scan_leaf(contents));
+    record_finding(path, depth, scanned, &mut state.report);
+    open_nested(contents, path, depth, state, scan_leaf);
 }
 
 fn merge_nested_inspection(
@@ -722,6 +859,10 @@ mod tests {
     use flate2::Compression;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    /// Every engine judges by one ClamAV index, shared by the process: a test that installs its
+    /// own holds this while it scans, or another test's index could stand in for it.
+    static SHARED_NATIVE_INDEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut output = Cursor::new(Vec::new());
@@ -877,6 +1018,9 @@ mod tests {
             ),
         )
         .unwrap();
+        let _shared = SHARED_NATIVE_INDEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut index = NativeIndex::new();
         index
             .load_from_directory(directory.path(), Default::default())
@@ -1107,6 +1251,9 @@ mod tests {
              0/blackshard-mail-test-[0-9]{4}\\.js/\n",
         )
         .unwrap();
+        let _shared = SHARED_NATIVE_INDEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut index = NativeIndex::new();
         let stats = index
             .load_from_directory(directory.path(), Default::default())
@@ -1299,5 +1446,240 @@ mod tests {
         assert!(kinds.contains(&(b"types".to_vec(), Some(Container::OoxmlWord))));
         // Outside the inspection, nothing came out of a container.
         assert_eq!(container::current(), None);
+    }
+
+    /// A PDF of the objects given, numbered from 1: each a dictionary, and a stream if it has
+    /// one.
+    fn pdf_with(objects: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        for (index, (dictionary, stream)) in objects.iter().enumerate() {
+            pdf.extend(format!("{} 0 obj\n", index + 1).bytes());
+            match stream {
+                Some(stream) => {
+                    pdf.extend(
+                        format!("<< {dictionary} /Length {} >>\nstream\n", stream.len()).bytes(),
+                    );
+                    pdf.extend_from_slice(stream);
+                    pdf.extend_from_slice(b"\nendstream\n");
+                }
+                None => pdf.extend(format!("{dictionary}\n").bytes()),
+            }
+            pdf.extend_from_slice(b"endobj\n");
+        }
+        pdf.extend(
+            format!(
+                "trailer\n<< /Root 1 0 R /Size {} >>\nstartxref\n0\n%%EOF\n",
+                objects.len() + 1
+            )
+            .bytes(),
+        );
+        pdf
+    }
+
+    fn deflated(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn streams_and_scripts_of_a_pdf_are_scanned_as_entries_of_the_document() {
+        let zip = make_zip(&[("inner/payload.txt", crate::self_test::PAYLOAD)]);
+        let embedded = deflated(&zip);
+        let page = [
+            hex::encode(deflated(b"BT /F1 12 Tf (Quarterly report) Tj ET")).as_bytes(),
+            b">",
+        ]
+        .concat();
+        let pdf = pdf_with(&[
+            (
+                "<< /Type /Catalog /Pages 2 0 R /OpenAction 3 0 R \
+                 /Names << /EmbeddedFiles << /Names [(papers.zip) 4 0 R] >> >> >>",
+                None,
+            ),
+            ("<< /Type /Pages /Kids [] /Count 0 >>", None),
+            ("<< /S /JavaScript /JS (app.alert\\('hello'\\);) >>", None),
+            (
+                "<< /Type /Filespec /F (papers.zip) /EF << /F 5 0 R >> >>",
+                None,
+            ),
+            ("/Type /EmbeddedFile /Filter /FlateDecode", Some(&embedded)),
+            // An image's pixels are not scanned.
+            (
+                "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8",
+                Some(b"\x00"),
+            ),
+            ("/Filter [/AHx /FlateDecode]", Some(&page)),
+        ]);
+        let engine = DetectionEngine::builtin().unwrap();
+        let mut scanned = Vec::new();
+        let result = inspect_pdf(&pdf, |entry| {
+            scanned.push((entry.to_vec(), container::current()));
+            engine.scan_leaf_bytes(entry)
+        });
+        assert_eq!(
+            scanned,
+            [
+                (b"app.alert('hello');".to_vec(), Some(Container::Pdf)),
+                (zip.clone(), Some(Container::Pdf)),
+                (crate::self_test::PAYLOAD.to_vec(), Some(Container::Zip)),
+                (
+                    b"BT /F1 12 Tf (Quarterly report) Tj ET".to_vec(),
+                    Some(Container::Pdf)
+                ),
+            ]
+        );
+        let paths: Vec<&str> = result
+            .findings
+            .iter()
+            .map(|finding| finding.path.as_str())
+            .collect();
+        assert_eq!(paths, ["obj5!/inner/payload.txt"]);
+        assert_eq!(result.findings[0].depth, 2);
+        assert!(!result.incomplete && !result.limit_triggered, "{result:?}");
+
+        let report = engine.scan_bytes(&pdf);
+        assert_eq!(report.verdict, DetectionVerdict::Malicious);
+        assert!(report.should_quarantine());
+
+        // A PDF attached to a message, or packed in a ZIP, is opened as well.
+        let mail = mail_with(&[("application/pdf; name=\"report.pdf\"", &pdf)]);
+        let packed = make_zip(&[("report.pdf", &pdf)]);
+        for (result, path) in [
+            (
+                inspect_mail(&mail, |entry| engine.scan_leaf_bytes(entry)),
+                "2/report.pdf!/obj5!/inner/payload.txt",
+            ),
+            (
+                inspect_zip(&packed, |entry| engine.scan_leaf_bytes(entry)),
+                "report.pdf!/obj5!/inner/payload.txt",
+            ),
+        ] {
+            assert!(
+                result.findings.iter().any(|finding| finding.path == path
+                    && finding.verdict == DetectionVerdict::Malicious),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signatures_for_what_a_pdf_holds_hold_only_inside_a_pdf() {
+        use crate::clamdb::native_index::NativeIndex;
+        let directory = tempfile::tempdir().unwrap();
+        let script = b"this.exportDataObject({ cName: \"blackshard-test.diagcab\", nLaunch: 2 });";
+        std::fs::write(
+            directory.path().join("test.ldb"),
+            format!(
+                "Pdf.Test.ExportDataObject;Engine:51-255,Container:CL_TYPE_PDF,Target:0;0&1;\
+                 {};{}\n",
+                hex::encode("exportDataObject"),
+                hex::encode("blackshard-test.diagcab"),
+            ),
+        )
+        .unwrap();
+        let _shared = SHARED_NATIVE_INDEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut index = NativeIndex::new();
+        let stats = index
+            .load_from_directory(directory.path(), Default::default())
+            .unwrap();
+        assert_eq!(
+            (stats.patterns, stats.patterns_skipped),
+            (1, 0),
+            "{stats:?}"
+        );
+        let engine = DetectionEngine::builtin().unwrap().with_native_index(index);
+        // Written as a hexadecimal string, as such scripts are, so the file holds no such text.
+        let pdf = pdf_with(&[
+            ("<< /Type /Catalog /OpenAction 2 0 R >>", None),
+            (
+                &format!("<< /S /JavaScript /JS <{}> >>", hex::encode(script)),
+                None,
+            ),
+        ]);
+        let report = engine.scan_bytes(&pdf);
+        assert_eq!(
+            report.threat_name.as_deref(),
+            Some("Container.Contains.Pdf.Test.ExportDataObject"),
+            "{report:?}"
+        );
+        // The same script in a file of its own, or in a ZIP, is not what the signature is for.
+        assert_eq!(engine.scan_bytes(script).verdict, DetectionVerdict::Clean);
+        let packed = make_zip(&[("a.js", script)]);
+        assert_eq!(engine.scan_bytes(&packed).verdict, DetectionVerdict::Clean);
+    }
+
+    #[test]
+    fn a_pdf_bomb_is_bounded_without_alarm() {
+        // Streams that inflate a thousandfold, and a millionfold in two steps, each one past the
+        // ratio allowed.
+        let bomb = deflated(&vec![0u8; 8 << 20]);
+        let twice = deflated(&deflated(&vec![0u8; 16 << 20]));
+        let mut objects: Vec<(&str, Option<&[u8]>)> = vec![("<< /Type /Catalog >>", None)];
+        for _ in 0..64 {
+            objects.push(("/Filter /FlateDecode", Some(&bomb)));
+            objects.push(("/Filter [/FlateDecode /FlateDecode]", Some(&twice)));
+        }
+        let pdf = pdf_with(&objects);
+        let started = Instant::now();
+        let mut scanned = 0;
+        let result = inspect_pdf(&pdf, |_| {
+            scanned += 1;
+            DetectionReport::error("not scanned", Duration::ZERO)
+        });
+        assert!(result.incomplete, "{result:?}");
+        assert!(!result.limit_triggered);
+        assert_eq!(result.structural_risk_score(), 0);
+        assert_eq!(scanned, 0);
+        assert!(result.expanded_bytes <= MAX_TOTAL_EXPANDED_BYTES);
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let report = DetectionEngine::builtin().unwrap().scan_bytes(&pdf);
+        assert_eq!(report.verdict, DetectionVerdict::Clean, "{report:?}");
+    }
+
+    #[test]
+    fn a_pdf_of_countless_or_endless_objects_is_bounded() {
+        let started = Instant::now();
+        // More objects than are read.
+        let mut many = b"%PDF-1.4\n".to_vec();
+        for number in 0..(MAX_PDF_OBJECTS + 10) {
+            many.extend(format!("{number} 0 obj null endobj\n").bytes());
+        }
+        let result = inspect_pdf(&many, |_| {
+            DetectionReport::error("not scanned", Duration::ZERO)
+        });
+        assert!(result.incomplete);
+        // Headers with no end, strings that never close, and arrays nested past counting: each
+        // read once, not once for every header before it.
+        for flood in [
+            b"1 0 obj ".repeat(1 << 18),
+            b"1 0 obj (".repeat(1 << 18),
+            b"1 0 obj [".repeat(1 << 18),
+            b"1 0 obj <<".repeat(1 << 18),
+            [b"1 0 obj ".as_slice(), &b"[".repeat(1 << 21)].concat(),
+        ] {
+            let pdf = [b"%PDF-1.4\n".as_slice(), &flood].concat();
+            let result = inspect_pdf(&pdf, |_| {
+                DetectionReport::error("not scanned", Duration::ZERO)
+            });
+            assert_eq!(result.scanned_entries, 0);
+            assert_eq!(result.structural_risk_score(), 0);
+        }
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn an_encrypted_pdf_is_counted_and_left_unread() {
+        let mut pdf = pdf_with(&[("<< /S /JavaScript /JS (ciphertext) >>", None)]);
+        pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R /Encrypt 9 0 R >>\n%%EOF\n");
+        let mut scanned = 0;
+        let result = inspect_pdf(&pdf, |_| {
+            scanned += 1;
+            DetectionReport::error("not scanned", Duration::ZERO)
+        });
+        assert_eq!((result.encrypted_entries, scanned), (1, 0));
+        assert!(!result.incomplete);
     }
 }

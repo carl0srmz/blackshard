@@ -26,6 +26,7 @@ pub mod memory_scan;
 pub mod notification_agent;
 pub mod notifications;
 pub mod paths;
+pub mod pdf;
 #[cfg(windows)]
 pub mod persistence;
 pub mod quarantine;

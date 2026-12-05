@@ -1733,12 +1733,21 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn analyze_pdf(bytes: &[u8], evidence: &mut Vec<Evidence>) {
+    // What its objects do, as a reader resolves them through every filter; and the words a
+    // reader acts on, wherever they are, for a file too broken to resolve.
+    let activity = crate::pdf::activity(bytes);
     let expanded = expand_pdf(bytes);
     let bytes = expanded.as_slice();
-    let javascript = contains_pdf_name(bytes, b"JavaScript") || contains_pdf_name(bytes, b"JS");
-    let automatic_action =
-        contains_pdf_name(bytes, b"OpenAction") || contains_pdf_name(bytes, b"AA");
-    if javascript && automatic_action {
+    let javascript = activity.javascript
+        || contains_pdf_name(bytes, b"JavaScript")
+        || contains_pdf_name(bytes, b"JS");
+    // Additional actions (`/AA`) count only where they run by themselves: a form field's run as
+    // it is typed into or shown, and every fillable form has them. An opening action counts by
+    // its word alone only where the objects do not tell what it does: most open the document at
+    // its first page.
+    let automatic = activity.automatic_javascript
+        || (javascript && !activity.opening_known && contains_pdf_name(bytes, b"OpenAction"));
+    if automatic {
         push_evidence(
             evidence,
             "pdf.automatic_javascript",
@@ -1755,7 +1764,7 @@ fn analyze_pdf(bytes: &[u8], evidence: &mut Vec<Evidence>) {
             "PDF declares JavaScript content".to_owned(),
         );
     }
-    if contains_pdf_name(bytes, b"Launch") {
+    if activity.launch || contains_pdf_name(bytes, b"Launch") {
         push_evidence(
             evidence,
             "pdf.launch_action",
@@ -2089,6 +2098,37 @@ mod tests {
         let broken = b"%PDF-1.7\n1 0 obj << /Filter /FlateDecode >>\nstream\nnot deflate data\nendstream endobj";
         let report = ScanEngine::default().scan_bytes(broken);
         assert_ne!(report.verdict, Verdict::Malicious);
+    }
+
+    #[test]
+    fn pdf_scripts_count_as_automatic_only_where_they_run_by_themselves() {
+        let codes = |pdf: &[u8]| -> Vec<String> {
+            ScanEngine::default()
+                .scan_bytes(pdf)
+                .evidence
+                .into_iter()
+                .map(|item| item.code.to_owned())
+                .collect()
+        };
+        // A fillable form: its fields format, check and total what is typed into them, and it
+        // opens at its first page.
+        let form = b"%PDF-1.7\n1 0 obj << /Type /Catalog /AcroForm << /Fields [2 0 R] >> \
+            /OpenAction [3 0 R /FitH null] >> endobj\n3 0 obj << /Type /Page >> endobj\n\
+            2 0 obj << /FT /Tx /T (Total) /Subtype /Widget /AA << \
+            /F << /S /JavaScript /JS (AFNumber_Format\\(2, 0, 0, 0, \"\", true\\);) >> \
+            /K << /S /JavaScript /JS (AFNumber_Keystroke\\(2, 0, 0, 0, \"\", true\\);) >> >> >> endobj\n";
+        let found = codes(form);
+        assert!(found.contains(&"pdf.javascript".to_owned()), "{found:?}");
+        assert!(!found.contains(&"pdf.automatic_javascript".to_owned()));
+        assert_eq!(
+            ScanEngine::default().scan_bytes(form).verdict,
+            Verdict::Clean
+        );
+
+        // A script run when the first page opens, with no word of an opening action.
+        let page = b"%PDF-1.7\n1 0 obj << /Type /Page /AA << /O 2 0 R >> >> endobj\n\
+            2 0 obj << /S /JavaScript /JS 3 0 R >> endobj\n";
+        assert!(codes(page).contains(&"pdf.automatic_javascript".to_owned()));
     }
 
     #[test]

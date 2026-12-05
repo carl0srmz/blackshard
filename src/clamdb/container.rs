@@ -24,6 +24,8 @@ pub enum Container {
     /// `CL_TYPE_MAIL`: a saved message, or a mailbox of them, whose attachments and bodies are
     /// its entries.
     Mail,
+    /// `CL_TYPE_PDF`: a PDF document, whose streams, scripts and embedded files are its entries.
+    Pdf,
 }
 
 impl Container {
@@ -37,6 +39,7 @@ impl Container {
             "CL_TYPE_OOXML_PPT" => Self::OoxmlPpt,
             "CL_TYPE_GZ" => Self::Gzip,
             "CL_TYPE_MAIL" => Self::Mail,
+            "CL_TYPE_PDF" => Self::Pdf,
             _ => return None,
         })
     }
@@ -143,6 +146,6 @@ mod tests {
             Container::from_clamav("CL_TYPE_MSOLE2"),
             Some(Container::Ole2)
         );
-        assert_eq!(Container::from_clamav("CL_TYPE_PDF"), None);
+        assert_eq!(Container::from_clamav("CL_TYPE_SWF"), None);
     }
 }

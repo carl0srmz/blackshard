@@ -1,5 +1,7 @@
 use crate::amsi::{AmsiScanReport, AmsiScanner};
-use crate::archive::{inspect_gzip, inspect_mail, inspect_ole, inspect_zip, ContainerInspection};
+use crate::archive::{
+    inspect_gzip, inspect_mail, inspect_ole, inspect_pdf, inspect_zip, ContainerInspection,
+};
 use crate::clamdb::native_index::{IndexMatch, MatchOrigin, NativeIndex};
 use crate::clean_digests::CleanDigests;
 use crate::definitions::{DefinitionMatchRateCircuitBreaker, DefinitionMatchRateState};
@@ -648,7 +650,12 @@ impl DetectionEngine {
             || !(mail
                 || matches!(
                     content_type,
-                    Some(ContentType::Zip | ContentType::Gzip | ContentType::OleCompound)
+                    Some(
+                        ContentType::Zip
+                            | ContentType::Gzip
+                            | ContentType::OleCompound
+                            | ContentType::Pdf
+                    )
                 ))
         {
             report.elapsed = started.elapsed();
@@ -671,6 +678,7 @@ impl DetectionEngine {
             Some(ContentType::Zip) => inspect_zip(bytes, &mut scan_entry),
             Some(ContentType::OleCompound) => inspect_ole(bytes, &mut scan_entry),
             Some(ContentType::Gzip) => inspect_gzip(bytes, &mut scan_entry),
+            Some(ContentType::Pdf) => inspect_pdf(bytes, &mut scan_entry),
             _ => unreachable!("container type was checked above"),
         };
         let inspection_elapsed = inspection_started.elapsed();

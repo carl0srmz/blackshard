@@ -46,4 +46,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "pdf_reader"
+path = "fuzz_targets/pdf_reader.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

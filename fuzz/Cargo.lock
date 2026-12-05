@@ -632,6 +632,7 @@ dependencies = [
 name = "blackshard"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cfb",
  "chacha20poly1305",
  "chrono",
@@ -644,8 +645,11 @@ dependencies = [
  "hkdf 0.13.0",
  "log",
  "md-5 0.11.0",
+ "memchr",
  "num-bigint 0.5.1",
  "rand 0.10.3",
+ "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha2 0.11.0",

@@ -5390,7 +5390,7 @@ mod tests {
             "A;Target:0;0&1;aabbccdd;${3-6}0$",
             "A;Target:0;0&1;aabbccdd;(B)11223344",
             // A container blackshard never opens.
-            "A;Target:0,Container:CL_TYPE_PDF;0&1;aabbccdd11223344;5566778899aabbcc",
+            "A;Target:0,Container:CL_TYPE_SWF;0&1;aabbccdd11223344;5566778899aabbcc",
             // Mixed operators, or an expression naming a piece the line does not have.
             "A;Target:0;0&1|2;aabbccdd;11223344;55667788",
             "A;Target:0;0&2;aabbccdd11223344;5566778899aabbcc",
@@ -7491,7 +7491,7 @@ mod tests {
             "Win.Test.Sections;Engine:51-255,NumberOfSections:1-1,Target:1;0;cafebabe11223344",
             "Doc.Test.InWord;Engine:51-255,Container:CL_TYPE_OOXML_WORD,Target:0;0;a1b2c3d4e5f60718",
             "Zip.Test.InAny;Engine:51-255,Container:CL_TYPE_ANY,Target:0;0;0f1e2d3c4b5a6978",
-            "Pdf.Test.InPdf;Engine:51-255,Container:CL_TYPE_PDF,Target:0;0;1122334455667788",
+            "Swf.Test.InFlash;Engine:51-255,Container:CL_TYPE_SWF,Target:0;0;1122334455667788",
             "Elf.Test.Sections;NumberOfSections:1-2,Target:6;0;1122334455667788",
         ]);
         // A container blackshard never opens, and sections on a file that is no PE: dropped.
