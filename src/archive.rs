@@ -1519,15 +1519,15 @@ mod tests {
             ])
         };
         let documents = [
-            ole(
+            (
                 "/Macros",
                 "/WordDocument",
-                &pick(&["WordAutoOpen", "MailMerge", "WordTemplate"]),
+                pick(&["WordAutoOpen", "MailMerge", "WordTemplate"]),
             ),
-            ole(
+            (
                 "/_VBA_PROJECT_CUR",
                 "/Workbook",
-                &pick(&[
+                pick(&[
                     "RefreshOnOpen",
                     "FormatReport",
                     "MonthlyReport",
@@ -1537,10 +1537,10 @@ mod tests {
                     "LogWriter",
                 ]),
             ),
-            ole(
+            (
                 "/_VBA_PROJECT_CUR",
                 "/Workbook",
-                &pick(&[
+                pick(&[
                     "ExchangeRates",
                     "WindowsUser",
                     "DatabaseQuery",
@@ -1548,29 +1548,38 @@ mod tests {
                     "ChangeTracking",
                 ]),
             ),
-            xlsm(&pick(&[
-                "BackupOnSave",
-                "InvoiceNumber",
-                "ExportCsv",
-                "CleanData",
-                "PrintSetup",
-                "Utilities",
-            ])),
+            (
+                "",
+                "",
+                pick(&[
+                    "BackupOnSave",
+                    "InvoiceNumber",
+                    "ExportCsv",
+                    "CleanData",
+                    "PrintSetup",
+                    "Utilities",
+                ]),
+            ),
         ];
         assert_eq!(modules.len(), 21);
         let engine = DetectionEngine::builtin().unwrap();
-        for document in documents {
+        for (root, main, chosen) in documents {
+            let document = if root.is_empty() {
+                xlsm(&chosen)
+            } else {
+                ole(root, main, &chosen)
+            };
             // The project is read: each module's source is scanned.
-            let mut sources = 0;
+            let mut unread: Vec<String> = chosen
+                .iter()
+                .map(|(name, _)| format!("attribute vb_name = \"{name}\"").to_ascii_lowercase())
+                .collect();
             let result = inspect_ole_or_zip(&document, |entry| {
-                sources += usize::from(
-                    entry
-                        .windows(15)
-                        .any(|window| window.eq_ignore_ascii_case(b"attribute vb_na")),
-                );
+                let text = String::from_utf8_lossy(entry).to_ascii_lowercase();
+                unread.retain(|line| !text.contains(line.as_str()));
                 engine.scan_leaf_bytes(entry)
             });
-            assert!(sources >= 3, "{sources} sources");
+            assert!(unread.is_empty(), "never scanned: {unread:?}");
             assert!(result.findings.is_empty(), "{:?}", result.findings);
             assert_eq!(result.structural_risk_score(), 0);
             let report = engine.scan_bytes(&document);
