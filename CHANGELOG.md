@@ -205,6 +205,10 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- A ClamAV logical signature with a piece its expression never uses is loaded, as ClamAV loads
+  it, instead of being refused as "pieces and expression disagree". That reason covered 510
+  signatures; nearly all of them hold a regular expression, whose trigger piece is the unused
+  one, and are now counted under the regular expression they need.
 - Real-time scans now always answer the driver before it stops waiting. Every check that can
   stop early stops at a deadline taken from the driver's own wait: an open's 1.5 s, less 375 ms
   for the reply. This covers reading and hashing the file, the ClamAV byte patterns, the archive

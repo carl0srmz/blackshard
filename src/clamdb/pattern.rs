@@ -2356,21 +2356,29 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
         return Err(Parsed::Unsupported("ldb: expression form"));
     };
     let subsignatures = fields.len() - 3;
-    // Every sub-signature must be used, or the line was split wrongly (a `;` inside one).
     let mut used = Vec::new();
     expression.subsignatures(&mut used);
     used.sort_unstable();
     used.dedup();
-    if used != (0..subsignatures).collect::<Vec<_>>() {
+    // An expression that names a sub-signature the line does not have was split wrongly.
+    if used.last().is_some_and(|&last| last >= subsignatures) {
         return Err(Parsed::Unsupported("ldb: pieces and expression disagree"));
     }
 
     // A piece can stand for several signatures (ascii and wide); they share one slot.
     let mut built: Vec<Vec<Draft>> = Vec::with_capacity(subsignatures);
     let mut fixed = Vec::with_capacity(subsignatures);
-    for field in &fields[3..] {
+    for (slot, field) in fields[3..].iter().enumerate() {
         // A piece goes by its logical signature's name, so it is not given a copy of it.
-        let variants = parse_piece("", target, field.trim())?;
+        let variants = match parse_piece("", target, field.trim()) {
+            Ok(variants) if used.binary_search(&slot).is_ok() => variants,
+            // A sub-signature the expression never asks about cannot change its answer: ClamAV
+            // counts its matches for nothing (often it only triggers a regular expression), so
+            // it is not searched for here, whatever it is.
+            _ if used.binary_search(&slot).is_err() => Vec::new(),
+            Ok(_) => unreachable!("a used piece is matched above"),
+            Err(reason) => return Err(reason),
+        };
         fixed.push(variants.first().map_or(0, fixed_bytes_narrow));
         built.push(variants);
     }
@@ -4098,11 +4106,13 @@ mod tests {
             "A;Target:0;0&1;aabbccdd;11223344::i",
             "A;Target:0;0&1;aabbccdd;${3-6}0$",
             "A;Target:0;0&1;aabbccdd;(B)11223344",
-            // A condition on the container.
-            "A;Target:0,Container:CL_TYPE_ZIP;0&1;aabbccdd;11223344",
-            // Mixed operators, or a piece the expression never uses.
+            // A container blackshard never opens.
+            "A;Target:0,Container:CL_TYPE_PDF;0&1;aabbccdd11223344;5566778899aabbcc",
+            // Mixed operators, or an expression naming a piece the line does not have.
             "A;Target:0;0&1|2;aabbccdd;11223344;55667788",
-            "A;Target:0;0;aabbccdd;11223344",
+            "A;Target:0;0&2;aabbccdd11223344;5566778899aabbcc",
+            // A regular expression the expression uses, its trigger piece not.
+            "A;Target:0;1;aabbccdd11223344;0/evil.*payload/",
             // Not enough fixed bytes in all.
             "A;Target:0;0&1;aabbccdd;11223344",
             "A;Target:0;0|1;aabbccdd;1122",
@@ -4114,6 +4124,22 @@ mod tests {
         // Eight fixed bytes in all, but a single piece is held to the stand-alone rule.
         let (_, stats) = logical_set(&["A;Target:0;0;aabbccdd11223344"]);
         assert_eq!(stats.loaded, 1);
+    }
+
+    #[test]
+    fn a_piece_the_expression_never_uses_is_left_out() {
+        // As ClamAV reads it: the unused piece, even one this matcher cannot model, decides
+        // nothing.
+        let (set, stats) = logical_set(&[
+            "Win.Test.Unused;Target:0;1&2;/never.*searched/;a1a2a3a4a5a6a7a8;b1b2b3b4b5b6b7b8",
+        ]);
+        assert_eq!(stats.loaded, 1);
+        let text = [
+            0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+            0xb7, 0xb8,
+        ];
+        assert_eq!(scan(&set, &text), Some("Win.Test.Unused"));
+        assert_eq!(scan(&set, &text[..8]), None);
     }
 
     #[test]
