@@ -217,6 +217,16 @@ where
                 report.incomplete = true;
                 return report;
             }
+            // Sources count toward what the document expands to, as its streams do: VBA
+            // compression reaches some 500 to 1, and a crafted `dir` can name one small stream
+            // for thousands of modules.
+            let room = usize::try_from(max_expanded_bytes.saturating_sub(report.expanded_bytes))
+                .unwrap_or(usize::MAX)
+                .min(vba::MAX_DECOMPRESSED);
+            if room == 0 {
+                report.incomplete = true;
+                break;
+            }
             let stream = vba_streams.iter().position(|(path, _)| {
                 path.rsplit_once('/').is_some_and(|(parent, name)| {
                     parent == storage && name.eq_ignore_ascii_case(&module.stream)
@@ -225,11 +235,14 @@ where
             let source = stream.and_then(|at| {
                 read[at] = true;
                 let contents = &vba_streams[at].1;
-                vba::decompress_partial(
-                    contents.get(module.offset as usize..)?,
-                    vba::MAX_DECOMPRESSED,
-                )
+                vba::decompress_partial(contents.get(module.offset as usize..)?, room)
             });
+            if let Some(source) = &source {
+                report.expanded_bytes = report.expanded_bytes.saturating_add(source.len() as u64);
+                if room < vba::MAX_DECOMPRESSED && source.len() >= room {
+                    report.incomplete = true;
+                }
+            }
             // ClamAV matches each module's source as an OLE2 file's contents.
             if let (Some(source), Some(at)) = (&source, stream) {
                 let scanned = container::extracted_as(container::Extracted::VbaModule, || {
@@ -714,6 +727,54 @@ mod tests {
             .findings
             .iter()
             .all(|finding| finding.path.contains('#') || finding.threat_name.is_none()));
+    }
+
+    #[test]
+    fn module_sources_count_toward_what_a_document_expands_to() {
+        // A `dir` that names one stream for 64 modules: each would be decompressed in full.
+        let record = |id: u16, data: &[u8]| {
+            let mut out = id.to_le_bytes().to_vec();
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+        let mut dir = Vec::new();
+        for _ in 0..64 {
+            dir.extend(record(0x0019, b"Module1"));
+            dir.extend(record(0x001a, b"Module1"));
+            dir.extend(record(0x0031, &0u32.to_le_bytes()));
+            dir.extend(record(0x002b, b""));
+        }
+        dir.extend(record(0x0010, b""));
+        let source = b"Attribute VB_Name = \"Module1\"\r\n".repeat(2048);
+        let module = vba::compress_literally(&source);
+        let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        compound.create_storage("/VBA").unwrap();
+        for (name, contents) in [
+            ("/VBA/dir", vba::compress_literally(&dir)),
+            ("/VBA/Module1", module.clone()),
+        ] {
+            compound
+                .create_stream(name)
+                .unwrap()
+                .write_all(&contents)
+                .unwrap();
+        }
+        let ole = compound.into_inner().into_inner();
+
+        // Room for the streams and a few sources, not for 64.
+        let limit = (module.len() + 4 * source.len() + 64 * 1024) as u64;
+        let report = inspect_ole_with_limit(
+            &ole,
+            &mut |_: &[u8]| DetectionReport::error("not scanned", Duration::ZERO),
+            limit,
+        );
+        assert!(report.expanded_bytes <= limit, "{report:?}");
+        assert!(
+            report.expanded_bytes > (2 * source.len()) as u64,
+            "{report:?}"
+        );
+        assert!(report.incomplete, "{report:?}");
     }
 
     #[test]

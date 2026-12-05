@@ -2296,6 +2296,13 @@ impl PatternSet {
                     continue;
                 }
             }
+            // Each regular expression runs over the whole text. A file that sets off many of
+            // their triggers must not hold a real-time answer past the driver's wait, so once the
+            // deadline has come the signatures that need one are left unjudged.
+            if !logical.pcre.is_empty() && crate::scan_budget::passed(deadline) {
+                complete = false;
+                continue;
+            }
             for pcre in logical.pcre.iter() {
                 let matches = pcre.matches(&scratch.gathered, facts);
                 scratch.gathered[usize::from(pcre.slot)] = matches;
@@ -7434,6 +7441,39 @@ mod tests {
         // The trigger without the expression, or the expression without its trigger.
         assert_eq!(scan(&set, b"ModuleDownload ... DownloadData(url)"), None);
         assert_eq!(scan(&set, b".DownloadString('http://x/y')"), None);
+    }
+
+    #[test]
+    fn regular_expressions_are_not_run_once_the_deadline_has_come() {
+        let (set, _) = logical_set(&[
+            "Win.Test.Pcre;Target:0;1;4d6f64756c65446f776e6c6f6164;0/download(string|file)\\x28['\\x22]https?:/i",
+        ]);
+        let text = b"ModuleDownload ... .DownloadString('http://x/y')";
+        // Its trigger piece counted, as a scan done before the deadline leaves it, and then
+        // the signature judged.
+        let judged = |deadline: std::time::Instant| {
+            crate::scan_budget::until(deadline, || {
+                let layout = PeLayout::read(text);
+                SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    scratch.prepare(set.signatures.len(), set.logicals.len());
+                    scratch.count(0, 1);
+                    let facts = Facts {
+                        file_size: text.len() as u64,
+                        sections: layout.section_count,
+                        container: None,
+                        text,
+                        layout: &layout,
+                    };
+                    let mut left = MAX_COUNTED_STEPS;
+                    set.judge(&mut scratch, &facts, false, &mut left)
+                })
+            })
+        };
+        let gone = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert_eq!(judged(gone), (None, false));
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(judged(later), (Some("Win.Test.Pcre"), true));
     }
 
     #[test]

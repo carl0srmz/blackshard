@@ -7,7 +7,16 @@ changes are listed here, newest first.
 ## Unreleased
 
 ### Security
-- Installing no longer adopts a `ProgramDatalackshard` folder a standard user made beforehand.
+- A document's VBA module sources now count toward the 64 MB a container may expand to, as its
+  streams always have. VBA compression reaches about 500 to 1, and a project's `dir` stream can
+  name one small stream for thousands of modules, each decompressed up to 4 MB and kept until the
+  project's text was written: a document of a few kilobytes could make the service hold
+  gigabytes.
+- ClamAV regular expressions are no longer run once a real-time scan's deadline has come. Each
+  runs over the whole file, so a file that set off many of their triggers could hold the answer
+  past the driver's wait, and the driver lets a file through when its wait runs out. The
+  signatures that need one are left unjudged, and the scan says so.
+- Installing no longer adopts a `ProgramData\blackshard` folder a standard user made beforehand.
   Made as a link to a folder of their own, it kept its target out of reach of the protected ACLs
   (icacls changes the link, not what it points to), so the service kept its settings, keys and
   quarantine where that user could change them. A folder that is a link, or that blackshard did
