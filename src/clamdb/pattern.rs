@@ -1914,112 +1914,41 @@ impl PatternSet {
             }
         }
         let mut found: Option<u32> = None;
-        for &candidate in &scratch.candidates {
-            if found.is_some_and(|best| best < candidate) {
-                continue;
-            }
-            let logical = &self.logicals[candidate as usize];
-            if !logical.conditions.hold(facts) {
-                continue;
-            }
-            scratch.gathered.clear();
-            scratch.gathered.resize(usize::from(logical.slots), 0);
-            let (pieces, slots) = self.pieces_of(logical);
-            let mut unknown = 0u64;
-            for (piece, slot) in pieces.iter().zip(slots) {
-                if self.signatures[*piece as usize].deferred {
-                    unknown |= 1 << slot;
+        let mut open = scratch.candidates.clone();
+        let mut wanted: Vec<(u32, u32)> = Vec::new();
+        while !open.is_empty() {
+            let mut waiting = Vec::new();
+            wanted.clear();
+            for &candidate in &open {
+                if found.is_some_and(|best| best < candidate) {
                     continue;
                 }
-                let seen = scratch.counts[*piece as usize];
-                let total = &mut scratch.gathered[*slot as usize];
-                *total = total.saturating_add(seen);
-            }
-            if unknown != 0 {
-                for pcre in logical.pcre.iter() {
-                    unknown |= 1 << pcre.slot;
-                }
-                let gathered = &scratch.gathered;
-                let known = |sub: usize| {
-                    (unknown & (1 << sub) == 0).then(|| gathered.get(sub).copied().unwrap_or(0))
-                };
-                if logical.expression.holds_known(&known) == Some(false) {
-                    continue;
-                }
-                let mut counted = true;
-                let mut settled = false;
-                for (at, (piece, slot)) in pieces.iter().zip(slots).enumerate() {
-                    let signature = &self.signatures[*piece as usize];
-                    if !signature.deferred {
-                        continue;
-                    }
-                    let slot = usize::from(*slot);
-                    let cap = logical
-                        .pcre
-                        .iter()
-                        .map(|pcre| pcre.trigger.count_cap(slot))
-                        .fold(logical.expression.count_cap(slot), u32::max);
-                    let known = deferred_counts.get(piece).copied();
-                    let seen = match known {
-                        Some((seen, counted_to))
-                            if seen.is_none_or(|seen| seen < counted_to || cap <= counted_to) =>
-                        {
-                            seen
-                        }
-                        _ => {
-                            let seen = count_deferred(
-                                signature, &self.pool, &context, deadline, left, cap,
-                            );
-                            deferred_counts.insert(*piece, (seen, cap));
-                            seen
-                        }
-                    };
-                    let Some(seen) = seen else {
-                        counted = false;
-                        break;
-                    };
-                    let total = &mut scratch.gathered[slot];
-                    *total = total.saturating_add(seen);
-                    let more =
-                        pieces[at + 1..]
-                            .iter()
-                            .zip(&slots[at + 1..])
-                            .any(|(piece, next)| {
-                                usize::from(*next) == slot
-                                    && self.signatures[*piece as usize].deferred
-                            });
-                    if !more {
-                        unknown &= !(1 << slot);
-                        let gathered = &scratch.gathered;
-                        let known = |sub: usize| {
-                            (unknown & (1 << sub) == 0)
-                                .then(|| gathered.get(sub).copied().unwrap_or(0))
-                        };
-                        if logical.expression.holds_known(&known) == Some(false) {
-                            settled = true;
-                            break;
-                        }
+                match self.judge_one(candidate, scratch, facts, deadline, &deferred_counts) {
+                    Judged::No => {}
+                    Judged::Holds => found = Some(candidate),
+                    Judged::Unjudged => complete = false,
+                    Judged::Wants(piece, cap) => {
+                        wanted.push((piece, cap));
+                        waiting.push(candidate);
                     }
                 }
-                if settled {
-                    continue;
+            }
+            if wanted.is_empty() {
+                break;
+            }
+            wanted.sort_unstable();
+            wanted.dedup_by(|later, earlier| {
+                let same = later.0 == earlier.0;
+                if same {
+                    earlier.1 = earlier.1.max(later.1);
                 }
-                if !counted {
-                    complete = false;
-                    continue;
-                }
+                same
+            });
+            let seen = self.count_pieces(&wanted, &context, deadline, left);
+            for (&(piece, cap), seen) in wanted.iter().zip(seen) {
+                deferred_counts.insert(piece, (seen, cap));
             }
-            if !logical.pcre.is_empty() && crate::scan_budget::passed(deadline) {
-                complete = false;
-                continue;
-            }
-            for pcre in logical.pcre.iter() {
-                let matches = pcre.matches(&scratch.gathered, facts);
-                scratch.gathered[usize::from(pcre.slot)] = matches;
-            }
-            if logical.expression.holds(&scratch.gathered) {
-                found = Some(candidate);
-            }
+            open = waiting;
         }
         scratch.clear();
         (
@@ -2027,6 +1956,141 @@ impl PatternSet {
             complete,
         )
     }
+
+    fn judge_one(
+        &self,
+        candidate: u32,
+        scratch: &mut Scratch,
+        facts: &Facts,
+        deadline: Option<std::time::Instant>,
+        deferred_counts: &HashMap<u32, (Option<u32>, u32)>,
+    ) -> Judged {
+        let logical = &self.logicals[candidate as usize];
+        if !logical.conditions.hold(facts) {
+            return Judged::No;
+        }
+        scratch.gathered.clear();
+        scratch.gathered.resize(usize::from(logical.slots), 0);
+        let (pieces, slots) = self.pieces_of(logical);
+        let mut unknown = 0u64;
+        for (piece, slot) in pieces.iter().zip(slots) {
+            if self.signatures[*piece as usize].deferred {
+                unknown |= 1 << slot;
+                continue;
+            }
+            let seen = scratch.counts[*piece as usize];
+            let total = &mut scratch.gathered[*slot as usize];
+            *total = total.saturating_add(seen);
+        }
+        if unknown != 0 {
+            for pcre in logical.pcre.iter() {
+                unknown |= 1 << pcre.slot;
+            }
+            let gathered = &scratch.gathered;
+            let known = |sub: usize| {
+                (unknown & (1 << sub) == 0).then(|| gathered.get(sub).copied().unwrap_or(0))
+            };
+            if logical.expression.holds_known(&known) == Some(false) {
+                return Judged::No;
+            }
+            for (at, (piece, slot)) in pieces.iter().zip(slots).enumerate() {
+                if !self.signatures[*piece as usize].deferred {
+                    continue;
+                }
+                let slot = usize::from(*slot);
+                let cap = logical
+                    .pcre
+                    .iter()
+                    .map(|pcre| pcre.trigger.count_cap(slot))
+                    .fold(logical.expression.count_cap(slot), u32::max);
+                let seen = match deferred_counts.get(piece).copied() {
+                    Some((seen, counted_to))
+                        if seen.is_none_or(|seen| seen < counted_to || cap <= counted_to) =>
+                    {
+                        seen
+                    }
+                    _ => return Judged::Wants(*piece, cap),
+                };
+                let Some(seen) = seen else {
+                    return Judged::Unjudged;
+                };
+                let total = &mut scratch.gathered[slot];
+                *total = total.saturating_add(seen);
+                let more = pieces[at + 1..]
+                    .iter()
+                    .zip(&slots[at + 1..])
+                    .any(|(piece, next)| {
+                        usize::from(*next) == slot && self.signatures[*piece as usize].deferred
+                    });
+                if !more {
+                    unknown &= !(1 << slot);
+                    let gathered = &scratch.gathered;
+                    let known = |sub: usize| {
+                        (unknown & (1 << sub) == 0).then(|| gathered.get(sub).copied().unwrap_or(0))
+                    };
+                    if logical.expression.holds_known(&known) == Some(false) {
+                        return Judged::No;
+                    }
+                }
+            }
+        }
+        if !logical.pcre.is_empty() && crate::scan_budget::passed(deadline) {
+            return Judged::Unjudged;
+        }
+        for pcre in logical.pcre.iter() {
+            let matches = pcre.matches(&scratch.gathered, facts);
+            scratch.gathered[usize::from(pcre.slot)] = matches;
+        }
+        if logical.expression.holds(&scratch.gathered) {
+            Judged::Holds
+        } else {
+            Judged::No
+        }
+    }
+
+    fn count_pieces(
+        &self,
+        wanted: &[(u32, u32)],
+        context: &Context<'_>,
+        deadline: Option<std::time::Instant>,
+        left: &mut usize,
+    ) -> Vec<Option<u32>> {
+        let together = context.text.len() >= PARALLEL_MIN_BYTES && parallelism() > 1;
+        let mut seen = vec![None; wanted.len()];
+        let mut anywhere = Vec::new();
+        for (at, &(piece, cap)) in wanted.iter().enumerate() {
+            let signature = &self.signatures[piece as usize];
+            if together && signature.offset.base == Base::Anywhere {
+                anywhere.push((at, signature, cap));
+            } else {
+                seen[at] = count_deferred(signature, &self.pool, context, deadline, left, cap);
+            }
+        }
+        if anywhere.is_empty() {
+            return seen;
+        }
+        let budget = MAX_VERIFY_STEPS
+            .saturating_mul(crate::scan_budget::factor() as usize)
+            .min(*left);
+        let pieces: Vec<(&Signature, u32)> = anywhere
+            .iter()
+            .map(|&(_, signature, cap)| (signature, cap))
+            .collect();
+        let counted = count_together(&pieces, &self.pool, context, deadline, budget);
+        for (&(at, ..), (count, steps)) in anywhere.iter().zip(counted) {
+            seen[at] = count;
+            *left = left.saturating_sub(steps);
+        }
+        seen
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    No,
+    Holds,
+    Unjudged,
+    Wants(u32, u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3844,6 +3908,218 @@ fn count_within(
     Some(count)
 }
 
+const COUNT_BLOCK: usize = 256 << 10;
+
+fn probe_of<'p>(signature: &Signature, pool: &'p Pool) -> Option<&'p [u8]> {
+    let Part::Bytes { start, len, wild } =
+        pool.parts(signature.parts)[usize::from(signature.anchor_part)]
+    else {
+        return None;
+    };
+    let (values, _) = pool.bytes_of(start, len, wild);
+    let from = usize::from(signature.anchor_start);
+    let probe = &values[from..from + usize::from(signature.anchor_len)];
+    (!probe.is_empty()).then_some(probe)
+}
+
+enum Probe<'p> {
+    Exact(Box<memchr::memmem::Finder<'p>>),
+    Folded(u8, u8),
+}
+
+impl Probe<'_> {
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
+        match self {
+            Self::Exact(finder) => finder.find(haystack),
+            Self::Folded(lower, upper) => memchr::memchr2(*lower, *upper, haystack),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockCount {
+    count: u32,
+    steps: usize,
+    gave_up: bool,
+}
+
+fn count_together(
+    pieces: &[(&Signature, u32)],
+    pool: &Pool,
+    context: &Context<'_>,
+    deadline: Option<std::time::Instant>,
+    budget: usize,
+) -> Vec<(Option<u32>, usize)> {
+    let text = context.text;
+    let probes: Vec<Option<(usize, Probe<'_>)>> = pieces
+        .iter()
+        .map(|(signature, _)| {
+            let probe = probe_of(signature, pool)?;
+            let search = if signature.fold {
+                Probe::Folded(probe[0].to_ascii_lowercase(), probe[0].to_ascii_uppercase())
+            } else {
+                Probe::Exact(Box::new(memchr::memmem::Finder::new(probe)))
+            };
+            Some((probe.len(), search))
+        })
+        .collect();
+    let blocks = text.len().div_ceil(COUNT_BLOCK);
+    let next = AtomicUsize::new(0);
+    let tally = std::sync::Mutex::new(Tally {
+        counts: vec![vec![None; blocks]; pieces.len()],
+        walked: vec![Walked::default(); pieces.len()],
+    });
+    let threads = parallelism().min(blocks).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let block = next.fetch_add(1, Ordering::Relaxed);
+                if block >= blocks || crate::scan_budget::passed(deadline) {
+                    return;
+                }
+                let settled: Vec<bool> = tally
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .walked
+                    .iter()
+                    .map(|walked| walked.settled)
+                    .collect();
+                let range = block * COUNT_BLOCK..((block + 1) * COUNT_BLOCK).min(text.len());
+                let mut counted = Vec::new();
+                for (index, &(signature, cap)) in pieces.iter().enumerate() {
+                    let Some((probe_len, probe)) = &probes[index] else {
+                        continue;
+                    };
+                    if settled[index] {
+                        continue;
+                    }
+                    let count = count_block(
+                        signature,
+                        pool,
+                        context,
+                        (*probe_len, probe),
+                        range.clone(),
+                        cap,
+                        (budget, deadline),
+                    );
+                    counted.push((index, count));
+                }
+                let mut tally = tally
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for (index, count) in counted {
+                    tally.counts[index][block] = Some(count);
+                }
+                tally.advance(pieces, budget);
+            });
+        }
+    });
+    let tally = tally
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pieces
+        .iter()
+        .zip(&probes)
+        .zip(tally.counts)
+        .map(|(((_, cap), probe), blocks)| {
+            if probe.is_none() {
+                return (Some(0), 0);
+            }
+            let (mut count, mut steps) = (0u32, 0usize);
+            for block in blocks {
+                let Some(block) = block else {
+                    return (None, steps);
+                };
+                count = count.saturating_add(block.count);
+                steps = steps.saturating_add(block.steps);
+                if count >= *cap {
+                    return ((steps <= budget).then_some(*cap), steps);
+                }
+                if block.gave_up || steps > budget {
+                    return (None, steps);
+                }
+            }
+            (Some(count), steps)
+        })
+        .collect()
+}
+
+struct Tally {
+    counts: Vec<Vec<Option<BlockCount>>>,
+    walked: Vec<Walked>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Walked {
+    blocks: usize,
+    count: u32,
+    steps: usize,
+    settled: bool,
+}
+
+impl Tally {
+    fn advance(&mut self, pieces: &[(&Signature, u32)], budget: usize) {
+        for (index, &(_, cap)) in pieces.iter().enumerate() {
+            let walked = &mut self.walked[index];
+            while !walked.settled {
+                let Some(Some(block)) = self.counts[index].get(walked.blocks) else {
+                    break;
+                };
+                walked.blocks += 1;
+                walked.count = walked.count.saturating_add(block.count);
+                walked.steps = walked.steps.saturating_add(block.steps);
+                walked.settled = walked.count >= cap || block.gave_up || walked.steps > budget;
+            }
+        }
+    }
+}
+
+fn count_block(
+    signature: &Signature,
+    pool: &Pool,
+    context: &Context<'_>,
+    (probe_len, probe): (usize, &Probe<'_>),
+    range: std::ops::Range<usize>,
+    cap: u32,
+    (budget, deadline): (usize, Option<std::time::Instant>),
+) -> BlockCount {
+    let text = context.text;
+    let mut memo = GapMemo::default();
+    let (mut count, mut steps, mut tried) = (0u32, 0usize, 0usize);
+    let end = range.end.saturating_add(probe_len - 1).min(text.len());
+    let mut at = range.start;
+    while at + probe_len <= end {
+        let Some(found) = probe.find(&text[at..end]) else {
+            break;
+        };
+        let place = at + found;
+        if place >= range.end {
+            break;
+        }
+        steps += found / SEARCHED_PER_STEP + 1;
+        if verify(signature, pool, context, place, &mut steps, &mut memo) {
+            count = count.saturating_add(1);
+            if count >= cap {
+                break;
+            }
+        }
+        tried += 1;
+        if steps > budget || (tried.is_multiple_of(256) && crate::scan_budget::passed(deadline)) {
+            return BlockCount {
+                count,
+                steps,
+                gave_up: true,
+            };
+        }
+        at = place + 1;
+    }
+    BlockCount {
+        count,
+        steps,
+        gave_up: false,
+    }
+}
+
 fn verify(
     signature: &Signature,
     pool: &Pool,
@@ -4861,6 +5137,98 @@ mod tests {
             let mut text = b"https://example.com/pay".to_vec();
             text.extend_from_slice(middle);
             text.resize(256 << 10, 0);
+            text
+        };
+        let settled = file(b"");
+        let scanned = set.scan(&settled, settled.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, true));
+        let open = file(b"a\0t\0");
+        let scanned = set.scan(&open, open.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, false));
+    }
+
+    fn large_text(parts: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut text = vec![b'.'; PARALLEL_MIN_BYTES + 3 * COUNT_BLOCK + 17];
+        for (at, part) in parts {
+            text[*at..*at + part.len()].copy_from_slice(part);
+        }
+        text
+    }
+
+    #[test]
+    fn pieces_counted_together_are_counted_as_one_at_a_time_counts_them() {
+        let (set, _) = logical_set(&[
+            "Win.Test.Strong;Target:0;0&1&2;68747470733a2f2f6578616d706c652e636f6d2f706179;73697a65;61007400",
+        ]);
+        let deferred: Vec<&Signature> = set
+            .signatures
+            .iter()
+            .filter(|signature| signature.deferred)
+            .collect();
+        assert_eq!(deferred.len(), 2);
+        let end = PARALLEL_MIN_BYTES + 3 * COUNT_BLOCK + 17;
+        let text = large_text(&[
+            (0, b"size"),
+            (COUNT_BLOCK - 2, b"size"),
+            (2 * COUNT_BLOCK - 1, b"sizesize"),
+            (5 * COUNT_BLOCK - 4, b"a\0t\0t\0a\0t\0"),
+            (end - 4, b"size"),
+        ]);
+        let layout = PeLayout::read(&text);
+        let context = Context {
+            text: &text,
+            file_size: text.len() as u64,
+            truncated: false,
+            layout: &layout,
+        };
+        for cap in [1, 2, 3, 5, 6, 100, 1, 2, 3, 5, 6, 100, 1, 2, 3, 5, 6, 100] {
+            let pieces: Vec<(&Signature, u32)> =
+                deferred.iter().map(|signature| (*signature, cap)).collect();
+            let together = count_together(&pieces, &set.pool, &context, None, usize::MAX);
+            for (signature, (count, _)) in deferred.iter().zip(together) {
+                let mut steps = 0;
+                let alone = count_within(
+                    signature,
+                    &set.pool,
+                    &context,
+                    None,
+                    usize::MAX,
+                    cap,
+                    &mut steps,
+                );
+                assert_eq!(count, alone, "cap {cap}");
+            }
+        }
+        let all = [(deferred[0], 100), (deferred[1], 100)];
+        let counted: Vec<Option<u32>> = count_together(&all, &set.pool, &context, None, usize::MAX)
+            .into_iter()
+            .map(|(count, _)| count)
+            .collect();
+        assert_eq!(counted, [Some(5), Some(2)]);
+
+        let found = large_text(&[
+            (3 * COUNT_BLOCK + 9, b"https://example.com/pay"),
+            (COUNT_BLOCK - 2, b"size"),
+            (end - 4, b"a\0t\0"),
+        ]);
+        assert_eq!(scan(&set, &found), Some("Win.Test.Strong"));
+        let missing = large_text(&[
+            (3 * COUNT_BLOCK + 9, b"https://example.com/pay"),
+            (COUNT_BLOCK - 2, b"size"),
+        ]);
+        let scanned = set.scan(&missing, missing.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, true));
+    }
+
+    #[test]
+    fn pieces_counted_together_give_up_past_their_budget() {
+        let (set, _) = logical_set(&[
+            "Win.Test.Settled;Target:0;0&1&(2>2);68747470733a2f2f6578616d706c652e636f6d2f706179;61007400;0000{0-30}0000??01",
+        ]);
+        let file = |middle: &[u8]| {
+            let mut text = b"https://example.com/pay".to_vec();
+            text.extend_from_slice(middle);
+            text.resize(PARALLEL_MIN_BYTES + COUNT_BLOCK, 0);
             text
         };
         let settled = file(b"");
