@@ -96,8 +96,12 @@ changes are listed here, newest first.
   NTFS's change journal misses writes made through a mapped view after its handle is closed), but
   the parsers, rules, ClamAV patterns and archive inspection run only on new contents. A clean
   verdict answers for its contents for a day, until the definitions change, or until the digest
-  is learned as malicious. Over the 7,738-file clean corpus a repeat scan took 8.1 s instead of
+  is learned as malicious. Over the 7,738-file clean corpus a repeat scan took 5.6 s instead of
   36.5.
+- A file that fits in the analysed sample (64 MB) has its MD5 taken from memory after the read,
+  and only when something will use it. Eleven ClamAV MD5 signatures of any size make it wanted for
+  every file, and MD5 costs three times what SHA-256 does on a CPU with SHA instructions (613
+  against 1,870 MiB/s); contents found clean before now skip it.
 - 707 more ClamAV logical signatures are loaded (404,200 in all): those that hold only inside a
   container (a ZIP, an OLE2 file, a Word, Excel or PowerPoint document), judged by the container
   the archive inspection took the file out of, as ClamAV judges them by an entry's immediate

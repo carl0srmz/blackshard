@@ -339,15 +339,21 @@ impl DetectionEngine {
             .native_index
             .read()
             .is_ok_and(|index| index.wants_file_md5(before.len()));
-        let (sample, digests) = match read_and_hash(&mut reader, sample_limit, with_md5) {
-            Ok(result) => result,
-            Err(error) => {
-                return DetectionReport::error(
-                    format!("could not read the candidate handle: {error}"),
-                    started.elapsed(),
-                )
-            }
-        };
+        // MD5 costs three times what SHA-256 does here (613 against 1,870 MiB/s), and ClamAV's
+        // MD5 signatures of any size make it wanted for every file. A file that fits in the sample
+        // is whole in memory after the read, so its MD5 is taken from there, and only once it is
+        // known to be needed: not for contents found clean before.
+        let md5_while_reading = with_md5 && before.len() > sample_limit as u64;
+        let (sample, mut digests) =
+            match read_and_hash(&mut reader, sample_limit, md5_while_reading) {
+                Ok(result) => result,
+                Err(error) => {
+                    return DetectionReport::error(
+                        format!("could not read the candidate handle: {error}"),
+                        started.elapsed(),
+                    )
+                }
+            };
         let after = match file.metadata() {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -377,6 +383,9 @@ impl DetectionEngine {
             {
                 return remembered_clean(&sample, declared_size, digests.sha256, started);
             }
+        }
+        if with_md5 && digests.md5.is_none() && sample.len() as u64 == digests.length {
+            digests.md5 = Some(Md5::digest(&sample).into());
         }
         let static_start = Instant::now();
         let static_report =
