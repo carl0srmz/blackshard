@@ -55,6 +55,50 @@ $safeBootRoots = @(
     "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network"
 )
 
+# The owner of a file or folder, as a SID, whatever language Windows speaks.
+function Get-OwnerSid([string]$Path) {
+    return (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+
+# Whether $Path is a link of some kind (junction, symbolic link, mount point), even one whose
+# target is gone.
+function Test-ReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return ($null -ne $item) -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# A standard user can make ProgramData\blackshard before blackshard is installed: as a link to a
+# folder of their own, which the ACLs set below would never reach (icacls changes the link, not
+# its target, and does not follow it), or as a folder of their own with links inside. Either way
+# the service would keep its settings, keys and quarantine where that user can change them. Such a
+# folder is moved aside, untouched, and a new one made. A folder blackshard made before is owned
+# by SYSTEM or the administrators, and is kept.
+function Move-UntrustedDataDirectory([string]$Path) {
+    if (-not (Test-ReparsePoint $Path) -and -not (Test-Path -LiteralPath $Path)) {
+        return $null
+    }
+    $owner = Get-OwnerSid $Path
+    if (-not (Test-ReparsePoint $Path) -and ($owner -in @("S-1-5-18", "S-1-5-32-544"))) {
+        return $null
+    }
+    $aside = "$(Split-Path -Leaf $Path).untrusted-$(Get-Date -Format 'yyyyMMddHHmmss')-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    Rename-Item -LiteralPath $Path -NewName $aside
+    Write-Host "[!] $Path was not made by blackshard (owner $owner); moved it aside to $aside." -ForegroundColor Yellow
+    return (Join-Path (Split-Path -Parent $Path) $aside)
+}
+
+# A link where blackshard expects one of its own folders is removed (the link only: rmdir without
+# /s never touches what a link points to), so the folder made in its place is a real one.
+function Remove-LinkInPlace([string]$Path) {
+    if (Test-ReparsePoint $Path) {
+        & cmd.exe /c rmdir "$Path"
+        if (Test-ReparsePoint $Path) {
+            throw "Could not remove the link at $Path."
+        }
+        Write-Host "[!] Removed a link at $Path that blackshard did not make." -ForegroundColor Yellow
+    }
+}
+
 function Test-blackshardFilterLoaded {
     $filterOutput = & fltmc.exe filters 2>$null
     return ($filterOutput -match "(?im)^blackshard\s")
@@ -364,8 +408,10 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # ProgramData is writable by standard users, so the directory may already exist with an owner and
-# access entries someone else chose. Take ownership, strip every explicit entry below it, then set
-# the protected ACL that everything inside inherits.
+# access entries someone else chose. One that is a link, or that blackshard did not make, is moved
+# aside first. Then take ownership, strip every explicit entry below it, and set the protected ACL
+# that everything inside inherits.
+Move-UntrustedDataDirectory $dataDirectory | Out-Null
 New-Item -ItemType Directory -Path $dataDirectory -Force | Out-Null
 & icacls.exe $dataDirectory "/setowner" "*S-1-5-32-544" "/T" "/C" "/Q" | Out-Host
 if ($LASTEXITCODE -ne 0) {
@@ -384,6 +430,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 foreach ($privateDirectoryName in @("ClamAV", "Keys", "Quarantine", "State", "Updates")) {
     $privateDirectory = Join-Path $dataDirectory $privateDirectoryName
+    Remove-LinkInPlace $privateDirectory
     New-Item -ItemType Directory -Path $privateDirectory -Force | Out-Null
     & icacls.exe $privateDirectory "/inheritance:r" `
         "/grant:r" "*S-1-5-18:(OI)(CI)(F)" `

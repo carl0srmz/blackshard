@@ -7,6 +7,12 @@ changes are listed here, newest first.
 ## Unreleased
 
 ### Security
+- Installing no longer adopts a `ProgramDatalackshard` folder a standard user made beforehand.
+  Made as a link to a folder of their own, it kept its target out of reach of the protected ACLs
+  (icacls changes the link, not what it points to), so the service kept its settings, keys and
+  quarantine where that user could change them. A folder that is a link, or that blackshard did
+  not make, is now moved aside untouched and a new one made, and a link where one of blackshard's
+  private folders goes is removed.
 - The service and the UI load DLLs only from Windows' own folders and their own. The DLLs they
   import are found in System32 alone (`/DEPENDENTLOADFLAG`), and DLLs loaded by name at run time
   (graphics, optional libraries) no longer come from the current folder or the folders of PATH,
