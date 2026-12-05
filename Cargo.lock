@@ -648,6 +648,7 @@ dependencies = [
  "memchr",
  "num-bigint 0.5.1",
  "rand 0.10.3",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.11.0",

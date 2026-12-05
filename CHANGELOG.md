@@ -91,6 +91,10 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- ClamAV logical signatures with regular expressions are used: 682 more signatures (script
+  droppers and downloaders, document exploits, phishing SVGs, pickled code). They run as ClamAV
+  runs them, once their trigger holds, from their offset, with ClamAV's flags; a pattern that
+  needs backtracking (backreferences, lookaround) still leaves its signature out.
 - ClamAV's signatures for web pages and mail are used: 5,741 more signatures (phishing pages and
   mails, script droppers, exploit pages). A page is matched as ClamAV normalizes it, without
   comments and then without tags, in lower case with single spaces and character references

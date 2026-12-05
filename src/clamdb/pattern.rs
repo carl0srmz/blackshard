@@ -600,6 +600,8 @@ struct Logical {
     name: (u32, u16),
     conditions: Conditions,
     expression: Expr,
+    /// Its PCRE sub-signatures, judged once the pieces they are triggered by are counted.
+    pcre: Box<[Pcre]>,
     /// Number of sub-signatures, which the expression numbers.
     slots: u8,
     /// `(first, count)` in the set's `piece_refs` and `piece_slots`: the pieces that stand for
@@ -615,6 +617,7 @@ struct LogicalDraft<'a> {
     expression: Expr,
     slots: usize,
     pieces: Vec<(u8, Draft)>,
+    pcre: Vec<Pcre>,
 }
 
 /// A hash of what identifies a piece, so a piece shared by many logical signatures is kept, found
@@ -670,6 +673,7 @@ struct PendingLogical {
     slots: u8,
     /// Each piece, the sub-signature it stands for, and its [`piece_key`].
     pieces: Vec<(u8, Signature, u64)>,
+    pcre: Vec<Pcre>,
 }
 
 /// Signature lines parsed apart from any set, so the lines of a database file can be parsed on
@@ -722,6 +726,7 @@ impl ParsedLines {
                     expression: draft.expression,
                     slots: draft.slots as u8,
                     pieces,
+                    pcre: draft.pcre,
                 });
                 self.stats.loaded += 1;
                 true
@@ -1674,6 +1679,7 @@ impl PatternSet {
                 name,
                 conditions: logical.conditions,
                 expression: logical.expression,
+                pcre: logical.pcre.into_boxed_slice(),
                 slots: logical.slots,
                 pieces: (first, logical.pieces.len() as u16),
             });
@@ -2018,6 +2024,8 @@ impl PatternSet {
                         file_size,
                         sections: layout.section_count,
                         container,
+                        text,
+                        layout: &layout,
                     };
                     Scanned {
                         found: self.judge(scratch, &facts),
@@ -2057,6 +2065,10 @@ impl PatternSet {
                 let seen = scratch.counts[*piece as usize];
                 let total = &mut scratch.gathered[*slot as usize];
                 *total = total.saturating_add(seen);
+            }
+            for pcre in logical.pcre.iter() {
+                let matches = pcre.matches(&scratch.gathered, facts);
+                scratch.gathered[usize::from(pcre.slot)] = matches;
             }
             if logical.expression.holds(&scratch.gathered) {
                 found = Some(candidate);
@@ -2408,11 +2420,45 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
     if used.last().is_some_and(|&last| last >= subsignatures) {
         return Err(Parsed::Unsupported("ldb: pieces and expression disagree"));
     }
+    // PCRE sub-signatures the expression uses, and the pieces their triggers need, which count
+    // as used too.
+    let mut pcre: Vec<Pcre> = Vec::new();
+    for (slot, field) in fields[3..].iter().enumerate() {
+        if !field.contains('/') || used.binary_search(&slot).is_err() {
+            continue;
+        }
+        let mut parsed = parse_pcre(field.trim(), target)?;
+        parsed.slot = slot as u8;
+        pcre.push(parsed);
+    }
+    let pcre_slots: Vec<usize> = pcre.iter().map(|pcre| usize::from(pcre.slot)).collect();
+    for pcre in &pcre {
+        let mut needs = Vec::new();
+        pcre.trigger.subsignatures(&mut needs);
+        // A trigger that names a missing piece, or another regular expression, whose count is
+        // not known when this one is judged.
+        if needs
+            .iter()
+            .any(|sub| *sub >= subsignatures || pcre_slots.contains(sub))
+        {
+            return Err(Parsed::Unsupported(
+                "ldb piece: regular expression triggered by another",
+            ));
+        }
+        used.extend(needs);
+    }
+    used.sort_unstable();
+    used.dedup();
 
     // A piece can stand for several signatures (ascii and wide); they share one slot.
     let mut built: Vec<Vec<Draft>> = Vec::with_capacity(subsignatures);
     let mut fixed = Vec::with_capacity(subsignatures);
     for (slot, field) in fields[3..].iter().enumerate() {
+        if pcre_slots.contains(&slot) {
+            fixed.push(0);
+            built.push(Vec::new());
+            continue;
+        }
         // A piece goes by its logical signature's name, so it is not given a copy of it.
         let variants = match parse_piece("", target, field.trim()) {
             Ok(variants) if used.binary_search(&slot).is_ok() => variants,
@@ -2425,6 +2471,10 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
         };
         fixed.push(variants.first().map_or(0, fixed_bytes_narrow));
         built.push(variants);
+    }
+    // A regular expression is only tried once its trigger holds, so it is as strong as that.
+    for pcre in &pcre {
+        fixed[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&fixed);
     }
     let needed = expression.required_bytes(&fixed);
     let floor = if matches!(expression, Expr::Seen(_)) {
@@ -2448,6 +2498,7 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
         expression,
         slots: subsignatures,
         pieces,
+        pcre,
     })
 }
 
@@ -2715,11 +2766,14 @@ struct Conditions {
 
 /// What is known of the file a scan judges logical signatures for.
 #[derive(Debug, Clone, Copy)]
-struct Facts {
+struct Facts<'a> {
     file_size: u64,
     /// How many sections its PE header declares, if it is a PE.
     sections: Option<u16>,
     container: Option<super::container::Container>,
+    /// The text itself and where a PE's parts are in it, which PCRE sub-signatures search.
+    text: &'a [u8],
+    layout: &'a PeLayout,
 }
 
 impl Conditions {
@@ -2739,6 +2793,264 @@ impl Conditions {
                     (Some(kind), Some(actual)) => kind == actual,
                 })
     }
+}
+
+/// A PCRE sub-signature of a logical signature: `[offset:]trigger/pattern/[flags]`.
+///
+/// ClamAV judges one once the scan is over (matcher-pcre.c): if its trigger, a logical expression
+/// over the other pieces' counts, holds, it runs the expression over the file from the offset,
+/// and counts one match, or every match with the `g` flag, each search starting where the last
+/// match ended. At a fixed offset with no shift the match must start at the offset itself, unless
+/// the `r` (rolling) flag lets it start anywhere after; with a shift `n,m` it must start within
+/// `m` bytes of `n`, and with the `e` (encompass) flag end there too. This matcher runs it with
+/// the `regex` crate, which reads ClamAV's patterns the same way wherever it accepts them: bytes
+/// rather than Unicode, the flags `i`, `m`, `s`, `x`, `U`, `A` and `E` as PCRE has them. What it
+/// does not accept (backreferences, lookaround, atomic groups, ...) leaves the signature
+/// unsupported, never guessed at.
+#[derive(Debug, Clone)]
+struct Pcre {
+    /// Which sub-signature it is.
+    slot: u8,
+    trigger: Expr,
+    /// The expression, wrapped in `\A(?:...)` when `anchored`.
+    regex: LazyRegex,
+    /// Whether a match must start where each search starts.
+    anchored: bool,
+    /// Where matching starts: the start of the file unless the piece gives an offset.
+    offset: Offset,
+    /// Count every match (`g`), not just the first.
+    global: bool,
+    /// Whether the shift bounds where matches end (`e`) rather than only where they start.
+    encompass: bool,
+    /// Whether the pattern can match at the end of the text (`$`, `\z`, `\Z`): on a file's start
+    /// only, that would be the end of the start, so it is not run there.
+    ends_at_end: bool,
+    /// Whether that end may also be just before a final newline, as PCRE has `$` without the `m`
+    /// or `E` flags, and `\Z`.
+    end_before_newline: bool,
+}
+
+impl Pcre {
+    /// How often it matches, given the other pieces' counts: zero unless its trigger holds.
+    fn matches(&self, counts: &[u32], facts: &Facts<'_>) -> u32 {
+        if !self.trigger.holds(counts) {
+            return 0;
+        }
+        let truncated = (facts.text.len() as u64) < facts.file_size;
+        if truncated && self.ends_at_end {
+            return 0;
+        }
+        // Offsets from the end are from the end of the file, which a start alone does not reach.
+        let file_len = usize::try_from(facts.file_size).unwrap_or(usize::MAX);
+        let start = match self.offset.base {
+            Base::Anywhere => Some(0),
+            base => facts.layout.resolve(base, file_len),
+        };
+        let Some(mut haystack) = start.and_then(|start| facts.text.get(start..)) else {
+            return 0;
+        };
+        let shift = self.offset.shift as usize;
+        if self.encompass && shift != 0 {
+            haystack = &haystack[..haystack.len().min(shift)];
+        }
+        // Without `e`, a shift bounds only where a match starts.
+        let latest_start = (!self.encompass && shift != 0).then_some(shift);
+        let mut count = self.count_in(haystack, latest_start);
+        if self.end_before_newline {
+            if let Some(trimmed) = haystack.strip_suffix(b"\n") {
+                count = count.max(self.count_in(trimmed, latest_start));
+            }
+        }
+        count
+    }
+
+    /// The matches in `haystack` that start no later than `latest_start`: the first, or all of
+    /// them with `g`, each search starting where the last match ended.
+    fn count_in(&self, haystack: &[u8], latest_start: Option<usize>) -> u32 {
+        let Some(regex) = self.regex.get() else {
+            return 0;
+        };
+        let mut count = 0u32;
+        let mut at = 0;
+        while at <= haystack.len() {
+            // An anchored expression is run on the rest of the text, so that its `\A` is where
+            // the search starts, as PCRE anchors at its start offset.
+            let found = if self.anchored {
+                regex
+                    .find(&haystack[at..])
+                    .map(|found| (at + found.start(), at + found.end()))
+            } else {
+                regex
+                    .find_at(haystack, at)
+                    .map(|found| (found.start(), found.end()))
+            };
+            let Some((first, last)) = found else {
+                break;
+            };
+            if latest_start.is_some_and(|latest| first > latest) {
+                break;
+            }
+            count = count.saturating_add(1);
+            if !self.global {
+                break;
+            }
+            // An empty match would be found again where it is; ClamAV would loop on it.
+            at = if last > at { last } else { at + 1 };
+        }
+        count
+    }
+}
+
+/// A PCRE pattern as the `regex` crate reads it, built when it is first run. Most never are:
+/// their triggers hold on few files, and all 682 of ClamAV's database kept built added 33 MB to
+/// the service's working set. Whether it builds is known at load, where it is built and dropped.
+#[derive(Debug, Clone)]
+struct LazyRegex {
+    source: Box<str>,
+    /// The PCRE flags among `imsxU`.
+    flags: Box<str>,
+    built: std::sync::OnceLock<Option<regex::bytes::Regex>>,
+}
+
+impl LazyRegex {
+    fn new(source: String, flags: &str) -> Result<Self, regex::Error> {
+        let lazy = Self {
+            source: source.into(),
+            flags: flags
+                .chars()
+                .filter(|flag| "imsxU".contains(*flag))
+                .collect(),
+            built: std::sync::OnceLock::new(),
+        };
+        lazy.build()?;
+        Ok(lazy)
+    }
+
+    fn build(&self) -> Result<regex::bytes::Regex, regex::Error> {
+        let has = |flag: char| self.flags.contains(flag);
+        regex::bytes::RegexBuilder::new(&self.source)
+            .unicode(false)
+            .case_insensitive(has('i'))
+            .multi_line(has('m'))
+            .dot_matches_new_line(has('s'))
+            .ignore_whitespace(has('x'))
+            .swap_greed(has('U'))
+            .size_limit(1 << 20)
+            .build()
+    }
+
+    /// The built expression; `None` only if it no longer builds, which it did at load.
+    fn get(&self) -> Option<&regex::bytes::Regex> {
+        self.built.get_or_init(|| self.build().ok()).as_ref()
+    }
+}
+
+/// Where a PCRE pattern can match at the end of its text: `$` outside a character class, `\z`
+/// or `\Z`; and whether it uses `\Z`, which the `regex` crate spells `\z`. Returns the pattern
+/// with `\Z` so respelled, whether it has `$`, and whether it has `\Z` or `\z`.
+fn end_anchors(pattern: &str) -> (String, bool, bool, bool) {
+    let mut respelled = String::with_capacity(pattern.len());
+    let (mut dollar, mut big_z, mut small_z) = (false, false, false);
+    let mut in_class = false;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('Z') if !in_class => {
+                    big_z = true;
+                    respelled.push_str("\\z");
+                }
+                Some(escaped) => {
+                    small_z |= escaped == 'z' && !in_class;
+                    respelled.push('\\');
+                    respelled.push(escaped);
+                }
+                None => respelled.push('\\'),
+            },
+            '[' if !in_class => {
+                in_class = true;
+                respelled.push(c);
+                // A `]` first in a class (after any `^`) is a member, not its end.
+                if chars.peek() == Some(&'^') {
+                    respelled.push(chars.next().unwrap_or('^'));
+                }
+                if chars.peek() == Some(&']') {
+                    respelled.push(chars.next().unwrap_or(']'));
+                }
+            }
+            ']' if in_class => {
+                in_class = false;
+                respelled.push(c);
+            }
+            '$' if !in_class => {
+                dollar = true;
+                respelled.push(c);
+            }
+            _ => respelled.push(c),
+        }
+    }
+    (respelled, dollar, big_z, small_z)
+}
+
+/// Reads a PCRE sub-signature; see [`Pcre`].
+fn parse_pcre(text: &str, target: Target) -> Result<Pcre, Parsed> {
+    const UNMODELLED: Parsed =
+        Parsed::Unsupported("ldb piece: regular expression this matcher cannot run");
+    let (prefix, rest) = text.split_once('/').ok_or(UNMODELLED)?;
+    let (pattern, flags) = rest.rsplit_once('/').ok_or(UNMODELLED)?;
+    let (offset, trigger) = match prefix.split_once(':') {
+        Some((offset, trigger)) => (parse_offset(offset).ok_or(UNMODELLED)?, trigger),
+        None => (
+            Offset {
+                base: Base::Anywhere,
+                shift: 0,
+            },
+            prefix,
+        ),
+    };
+    if matches!(offset.base, Base::EntryPoint(_) | Base::Section { .. }) && target != Target::Pe {
+        return Err(Parsed::Unsupported(
+            "ldb piece: PE offset on a non-PE target",
+        ));
+    }
+    // ClamAV allows a regular expression with no trigger, run on every file; it is not run here.
+    let trigger = Expr::parse(trigger.trim()).ok_or(Parsed::Unsupported(
+        "ldb piece: regular expression without a trigger",
+    ))?;
+    let has = |flag: char| flags.contains(flag);
+    // ClamAV refuses a database with any other flag.
+    if flags
+        .chars()
+        .any(|flag| !"gre".contains(flag) && !"ismxAEU".contains(flag))
+    {
+        return Err(Parsed::Unsupported(
+            "ldb piece: regular expression flag this matcher has no counterpart for",
+        ));
+    }
+    // Anchored by the `A` flag, or by a fixed offset with no shift and no `r` (ClamAV sets
+    // PCRE2_ANCHORED when `!rolling && !adjshift && offset != CLI_OFF_ANY`).
+    let anchored = has('A') || (!has('r') && offset.shift == 0 && offset.base != Base::Anywhere);
+    let (respelled, dollar, big_z, small_z) = end_anchors(pattern);
+    // `$` is the end, or just before a final newline, unless `E` makes it the end only; with `m`
+    // it is before any newline, as `regex` has it with `m` too.
+    let end_before_newline = big_z || (dollar && !has('m') && !has('E'));
+    let source = if anchored {
+        format!("\\A(?:{respelled})")
+    } else {
+        respelled
+    };
+    let regex = LazyRegex::new(source, flags).map_err(|_| UNMODELLED)?;
+    Ok(Pcre {
+        slot: 0,
+        trigger,
+        regex,
+        anchored,
+        offset,
+        global: has('g'),
+        encompass: has('e'),
+        ends_at_end: dollar || big_z || small_z,
+        end_before_newline,
+    })
 }
 
 /// One piece of a logical signature: `hex`, `offset:hex`, either followed by `::modifiers`.
@@ -4144,7 +4456,7 @@ mod tests {
         for line in [
             // A regular expression piece, a modifier, a macro, a boundary class.
             "A;Target:0;0&1;aabbccdd;/evil.*payload/",
-            "A;Target:0;0&1;aabbccdd11223344;0/evil.*payload/",
+            "A;Target:0;0&1;aabbccdd11223344;0/evil(?=payload)/",
             "A;Target:0;0&1;aabbccdd11223344;0(>>26#ib2#>512)",
             "A;Target:0;0;fuzzy_img#af43432fbcb8603c",
             "A;Target:0;0&1;aabbccdd;11223344::i",
@@ -4155,8 +4467,8 @@ mod tests {
             // Mixed operators, or an expression naming a piece the line does not have.
             "A;Target:0;0&1|2;aabbccdd;11223344;55667788",
             "A;Target:0;0&2;aabbccdd11223344;5566778899aabbcc",
-            // A regular expression the expression uses, its trigger piece not.
-            "A;Target:0;1;aabbccdd11223344;0/evil.*payload/",
+            // A regular expression this matcher cannot run, which the expression uses.
+            "A;Target:0;1;aabbccdd11223344;0/evil(?!payload)/",
             // Not enough fixed bytes in all.
             "A;Target:0;0&1;aabbccdd;11223344",
             "A;Target:0;0|1;aabbccdd;1122",
@@ -5104,6 +5416,8 @@ mod tests {
                 file_size,
                 sections: layout.section_count,
                 container: None,
+                text,
+                layout: &layout,
             };
             set.judge(&mut scratch, &facts)
         })
@@ -6086,5 +6400,142 @@ mod tests {
             Some("Zip.Test.InAny")
         );
         assert_eq!(set.scan_in(&any, 8, false, None).found, None);
+    }
+
+    #[test]
+    fn a_regular_expression_runs_once_its_trigger_holds() {
+        // `0/...` triggered by its first piece; the expression asks only for the expression.
+        let (set, stats) = logical_set(&[
+            "Win.Test.Pcre;Target:0;1;4d6f64756c65446f776e6c6f6164;0/download(string|file)\\x28['\\x22]https?:/i",
+        ]);
+        assert_eq!(stats.loaded, 1);
+        assert_eq!(
+            scan(&set, b"ModuleDownload ... .DownloadString('http://x/y')"),
+            Some("Win.Test.Pcre")
+        );
+        // The trigger without the expression, or the expression without its trigger.
+        assert_eq!(scan(&set, b"ModuleDownload ... DownloadData(url)"), None);
+        assert_eq!(scan(&set, b".DownloadString('http://x/y')"), None);
+    }
+
+    #[test]
+    fn regular_expressions_count_one_match_or_every_one_with_g() {
+        let line = |flags: &str| {
+            format!(
+                "Win.Test.Count{flags};Target:0;1>2;6d61726b65726d61726b65726d61726b6572;0/item[0-9]/{flags}"
+            )
+        };
+        let (once, _) = logical_set(&[&line("")]);
+        let (every, _) = logical_set(&[&line("g")]);
+        let text = b"markermarkermarker item1 item2 item3";
+        assert_eq!(scan(&once, text), None);
+        assert_eq!(scan(&every, text), Some("Win.Test.Countg"));
+    }
+
+    #[test]
+    fn a_regular_expression_starts_at_its_offset_and_anchors_with_a() {
+        // A pickle ends with its STOP opcode: the last byte is a dot.
+        let (set, stats) = logical_set(&[
+            "Py.Test.Pickle;Target:0;2;746f726368;5f5f7265647563655f5f;EOF-1:0&1/\\./",
+        ]);
+        assert_eq!(stats.loaded, 1);
+        assert_eq!(
+            scan(&set, b"torch ... __reduce__ ... ."),
+            Some("Py.Test.Pickle")
+        );
+        assert_eq!(scan(&set, b"torch . __reduce__ ... x"), None);
+        // From the end of the file, which a start alone does not reach.
+        let start = b"torch ... __reduce__ ... .";
+        assert_eq!(set.scan_in(start, 4096, true, None).found, None);
+        let (anchored, _) =
+            logical_set(&["Win.Test.Anchor;Target:0;1;68656c6c6f776f726c64;0/world/A"]);
+        assert_eq!(scan(&anchored, b"helloworld"), None);
+        let (loose, _) = logical_set(&["Win.Test.Loose;Target:0;1;68656c6c6f776f726c64;0/world/"]);
+        assert_eq!(scan(&loose, b"helloworld"), Some("Win.Test.Loose"));
+    }
+
+    #[test]
+    fn a_regular_expression_at_a_fixed_offset_starts_there_unless_rolling() {
+        // `0:` with no shift: ClamAV anchors the match at the offset; `r` lets it start later.
+        let line = |flags: &str| {
+            format!(
+                "Js.Test.At{flags};Target:0;1;6d61726b65726d61726b65726d61726b6572;0:0/[0-9]{{8}}/{flags}"
+            )
+        };
+        let (fixed, stats) = logical_set(&[&line("")]);
+        assert_eq!(stats.loaded, 1);
+        let (rolling, _) = logical_set(&[&line("r")]);
+        let leading = b"12345678 markermarkermarker";
+        let later = b"x12345678 markermarkermarker";
+        assert_eq!(scan(&fixed, leading), Some("Js.Test.At"));
+        assert_eq!(scan(&fixed, later), None);
+        assert_eq!(scan(&rolling, later), Some("Js.Test.Atr"));
+    }
+
+    #[test]
+    fn a_shift_bounds_where_a_match_starts_or_with_e_where_it_lies() {
+        // `4,6:`: a match starting 4 to 10 bytes in; with `e`, lying within those bytes.
+        let line = |flags: &str| {
+            format!(
+                "Js.Test.Shift{flags};Target:0;1;6d61726b65726d61726b65726d61726b6572;4,6:0/ab+c/{flags}"
+            )
+        };
+        let (starts, _) = logical_set(&[&line("")]);
+        let (within, _) = logical_set(&[&line("e")]);
+        // Starts 8 bytes in and ends 13 bytes in.
+        let text = b"........abbbc markermarkermarker";
+        assert_eq!(scan(&starts, text), Some("Js.Test.Shift"));
+        assert_eq!(scan(&within, text), None);
+        // Starts 12 bytes in: too late for either.
+        let late = b"............abc markermarkermarker";
+        assert_eq!(scan(&starts, late), None);
+        assert_eq!(scan(&within, late), None);
+        // Starts 5 bytes in and ends 8 bytes in.
+        let early = b".....abc markermarkermarker";
+        assert_eq!(scan(&within, early), Some("Js.Test.Shifte"));
+    }
+
+    #[test]
+    fn a_dollar_matches_before_a_final_newline_unless_flagged_e() {
+        let line = |flags: &str| {
+            format!(
+                "Img.Test.Svg{flags};Target:0;1;6d61726b65726d61726b65726d61726b6572;0/<\\/svg>$/{flags}"
+            )
+        };
+        let (dollar, stats) = logical_set(&[&line("")]);
+        assert_eq!(stats.loaded, 1);
+        let (end_only, _) = logical_set(&[&line("E")]);
+        let page = b"<svg>markermarkermarker</svg>";
+        let with_newline = b"<svg>markermarkermarker</svg>\n";
+        let with_more = b"<svg>markermarkermarker</svg>\nx";
+        assert_eq!(scan(&dollar, page), Some("Img.Test.Svg"));
+        assert_eq!(scan(&dollar, with_newline), Some("Img.Test.Svg"));
+        assert_eq!(scan(&dollar, with_more), None);
+        assert_eq!(scan(&end_only, page), Some("Img.Test.SvgE"));
+        assert_eq!(scan(&end_only, with_newline), None);
+        // `\Z` is the end or just before a final newline, whatever the flags.
+        let (big_z, _) = logical_set(&[
+            "Img.Test.Z;Target:0;1;6d61726b65726d61726b65726d61726b6572;0/<\\/svg>\\Z/E",
+        ]);
+        assert_eq!(scan(&big_z, with_newline), Some("Img.Test.Z"));
+        // The end of a file's start is not the end of the file.
+        assert_eq!(dollar.scan_in(page, 4096, true, None).found, None);
+    }
+
+    #[test]
+    fn regular_expressions_this_matcher_cannot_run_leave_the_signature_out() {
+        for line in [
+            // A backreference, lookahead, a flag ClamAV does not know either, no trigger.
+            "A;Target:0;1;6d61726b65726d61726b6572;0/(a)\\1/",
+            "A;Target:0;1;6d61726b65726d61726b6572;0/a(?=b)/",
+            "A;Target:0;1;6d61726b65726d61726b6572;0/ab/z",
+            "A;Target:0;0;/markermarker/",
+            // A trigger naming another regular expression.
+            "A;Target:0;2;6d61726b65726d61726b6572;0/ab/;1/cd/",
+        ] {
+            let (set, stats) = logical_set(&[line]);
+            assert_eq!(stats.loaded, 0, "{line}");
+            assert!(set.is_empty(), "{line}");
+        }
     }
 }
