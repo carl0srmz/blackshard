@@ -309,10 +309,11 @@ struct Draft {
     fold: bool,
     /// The match must not touch a letter or digit on either side (`::f`).
     fullword: bool,
-    /// A piece with no anchor to be found by: it is counted only once the scan is over, where its
-    /// logical signature is in question (see [`count_deferred`]). Its anchor fields name its
-    /// probe instead: the run of fixed bytes looked for, or, for a piece tied to a place, its
-    /// first part.
+    /// Not searched for by an anchor. A piece so is counted only once the scan is over, where its
+    /// logical signature is in question (see [`count_deferred`]); a body signature so is tied to
+    /// a place, and checked there once the scan is over (see [`PatternSet::placed`]). Its anchor
+    /// fields name its probe instead: the run of fixed bytes looked for, or, for one tied to a
+    /// place, its first part.
     deferred: bool,
 }
 
@@ -711,6 +712,20 @@ impl ParsedLines {
                 self.stats.loaded += 1;
                 true
             }
+            Parsed::TooWeak => match expanded_line(line) {
+                Some(variants) => {
+                    for draft in &variants {
+                        let signature = self.pool.store(draft);
+                        self.signatures.push(signature);
+                    }
+                    self.stats.loaded += 1;
+                    true
+                }
+                None => {
+                    self.stats.reject(Parsed::TooWeak);
+                    false
+                }
+            },
             other => {
                 self.stats.reject(other);
                 false
@@ -828,6 +843,11 @@ pub struct PatternSet {
     /// serves case-sensitive and case-insensitive signatures alike. A case-sensitive signature's
     /// whole match is then checked against the original text, which settles its case.
     anchors: Option<Anchors>,
+    /// Body signatures with no run of fixed bytes to be found by, tied to a place in the file (the
+    /// entry point, a section, an offset): each is checked there once the scan is over, in every
+    /// file it applies to. ClamAV finds such a signature like any other, so it needs only the
+    /// [`MIN_FIXED_BYTES`] every body signature needs.
+    placed: Vec<u32>,
     /// The pieces already stored, by [`piece_key`], so identical ones are shared.
     piece_index: HashMap<u64, u32>,
     users: PieceUsers,
@@ -1583,6 +1603,7 @@ impl Clone for PatternSet {
             piece_refs: self.piece_refs.clone(),
             piece_slots: self.piece_slots.clone(),
             anchors: None,
+            placed: Vec::new(),
             piece_index: self.piece_index.clone(),
             users: PieceUsers::default(),
             anchor_hits: AtomicU64::new(0),
@@ -1738,6 +1759,12 @@ impl PatternSet {
                         .map(u8::to_ascii_lowercase),
                 );
                 (start as u32, (text.len() - start) as u32)
+            })
+            .collect();
+        self.placed = (0..self.signatures.len() as u32)
+            .filter(|&index| {
+                let signature = &self.signatures[index as usize];
+                signature.deferred && !signature.piece
             })
             .collect();
         let classes: Vec<u16> = self.signatures.iter().map(classes_of).collect();
@@ -1998,12 +2025,6 @@ impl PatternSet {
         max_steps: usize,
         work: &mut (u64, u64),
     ) -> Scanned<'_> {
-        let Some(anchors) = self.anchors.as_ref() else {
-            return Scanned {
-                found: None,
-                complete: true,
-            };
-        };
         let View {
             file_size,
             truncated,
@@ -2011,6 +2032,21 @@ impl PatternSet {
             container,
         } = view;
         let layout = PeLayout::read(text);
+        let Some(anchors) = self.anchors.as_ref() else {
+            // Nothing to search for, but signatures tied to a place may be there.
+            let mut left = MAX_COUNTED_STEPS.saturating_mul(crate::scan_budget::factor() as usize);
+            let context = Context {
+                text,
+                file_size,
+                truncated,
+                layout: &layout,
+            };
+            let (placed, complete) = self.check_placed(&context, &applies, &mut left);
+            return Scanned {
+                found: placed.map(|index| self.pool.name(self.signatures[index as usize].name)),
+                complete,
+            };
+        };
         let walker = Walker {
             set: self,
             anchors,
@@ -2050,6 +2086,25 @@ impl PatternSet {
                     }
                 }
                 None => {
+                    // What checking placed signatures and counting deferred pieces after the scan
+                    // may spend in all.
+                    let mut left =
+                        MAX_COUNTED_STEPS.saturating_mul(crate::scan_budget::factor() as usize);
+                    let context = Context {
+                        text,
+                        file_size,
+                        truncated,
+                        layout: &layout,
+                    };
+                    let (placed, placed_complete) =
+                        self.check_placed(&context, &applies, &mut left);
+                    if let Some(index) = placed {
+                        scratch.clear();
+                        return Scanned {
+                            found: Some(self.pool.name(self.signatures[index as usize].name)),
+                            complete: true,
+                        };
+                    }
                     let facts = Facts {
                         file_size,
                         sections: layout.section_count,
@@ -2057,14 +2112,38 @@ impl PatternSet {
                         text,
                         layout: &layout,
                     };
-                    // What counting deferred pieces after the scan may spend in all.
-                    let mut left =
-                        MAX_COUNTED_STEPS.saturating_mul(crate::scan_budget::factor() as usize);
                     let (found, complete) = self.judge(scratch, &facts, truncated, &mut left);
-                    Scanned { found, complete }
+                    Scanned {
+                        found,
+                        complete: complete && placed_complete,
+                    }
                 }
             }
         })
+    }
+
+    /// The first of the [`PatternSet::placed`] signatures that applies to the text and matches in
+    /// its place, and whether each could be checked within the `left` steps that pay for them.
+    fn check_placed(
+        &self,
+        context: &Context<'_>,
+        applies: &[bool; Target::ALL.len()],
+        left: &mut usize,
+    ) -> (Option<u32>, bool) {
+        let deadline = crate::scan_budget::deadline();
+        let mut complete = true;
+        for &index in &self.placed {
+            let signature = &self.signatures[index as usize];
+            if !applies[signature.target.index()] {
+                continue;
+            }
+            match count_deferred(signature, &self.pool, context, deadline, left, 1) {
+                Some(0) => {}
+                Some(_) => return (Some(index), complete),
+                None => complete = false,
+            }
+        }
+        (None, complete)
     }
 
     /// The first logical signature the pieces counted in `scratch` satisfy, given the file's
@@ -2669,6 +2748,86 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
     })
 }
 
+/// The most signatures one line's alternatives may be written out into.
+const MAX_VARIANTS: usize = 64;
+
+/// An `.ndb` line too weak as written, as the signatures its alternatives of fixed bytes give when
+/// written out, if each of them has enough fixed bytes and a run to find it by:
+/// `(8a|86)0366(29|31)...` as `8a036629...`, `8a036631...`, `86036629...` and so on, under the
+/// line's name. A text matches one of them where it matches the line, so the line is matched as
+/// ClamAV matches it, by bytes it never had a run of four of.
+fn expanded_line(line: &str) -> Option<Vec<Draft>> {
+    let fields: Vec<&str> = line.trim().split(':').collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let (name, target, offset) = (
+        fields[0].trim(),
+        Target::from_number(fields[1].trim())?,
+        parse_offset(fields[2].trim())?,
+    );
+    let mut variants: Vec<Vec<DraftPart>> = vec![Vec::new()];
+    for part in parse_hex(fields[3].trim()).ok()? {
+        match part {
+            DraftPart::Choice {
+                alternatives,
+                negated: false,
+            } if alternatives
+                .iter()
+                .all(|alternative| alternative.iter().all(|unit| unit.byte().is_some())) =>
+            {
+                if variants.len().saturating_mul(alternatives.len()) > MAX_VARIANTS {
+                    return None;
+                }
+                let mut written = Vec::with_capacity(variants.len() * alternatives.len());
+                for variant in &variants {
+                    for alternative in &alternatives {
+                        let mut parts = variant.clone();
+                        push_bytes(&mut parts, alternative);
+                        written.push(parts);
+                    }
+                }
+                variants = written;
+            }
+            DraftPart::Bytes(bytes) => {
+                for variant in &mut variants {
+                    push_bytes(variant, &bytes);
+                }
+            }
+            other => {
+                for variant in &mut variants {
+                    variant.push(other.clone());
+                }
+            }
+        }
+    }
+    if variants.len() < 2 {
+        return None;
+    }
+    variants
+        .into_iter()
+        .map(
+            |parts| match build_from_parts(name, target, offset, parts, MIN_FIXED_BYTES) {
+                Parsed::Kept(draft) => Some(draft),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// Adds `bytes` to the end of `parts`, to the bytes already there if it ends in some, so that a
+/// run to find a signature by may span them.
+fn push_bytes(parts: &mut Vec<DraftPart>, bytes: &[Unit]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(DraftPart::Bytes(last)) = parts.last_mut() {
+        *last = last.iter().chain(bytes).copied().collect();
+    } else {
+        parts.push(DraftPart::Bytes(bytes.into()));
+    }
+}
+
 /// The longest shift a piece tied to a place may have to be checked there rather than searched
 /// for: each place it may start at is tried.
 const MAX_PLACED_SHIFT: u32 = 64 << 10;
@@ -2799,7 +2958,29 @@ fn defer_weak_pieces(expression: &Expr, pcre: &[Pcre], fixed: &[usize], built: &
 }
 
 fn parse_line(line: &str) -> Parsed {
-    parse_line_with(line, MIN_FIXED_BYTES)
+    match parse_line_with(line, MIN_FIXED_BYTES) {
+        Parsed::TooWeak => placed_line(line).unwrap_or(Parsed::TooWeak),
+        parsed => parsed,
+    }
+}
+
+/// An `.ndb` line with enough fixed bytes but no run of them to be found by, kept to be checked in
+/// its place (see [`PatternSet::placed`]) if it is tied to one and starts with bytes.
+fn placed_line(line: &str) -> Option<Parsed> {
+    let fields: Vec<&str> = line.trim().split(':').collect();
+    let (name, target, offset) = (
+        fields.first()?.trim(),
+        Target::from_number(fields.get(1)?.trim())?,
+        parse_offset(fields.get(2)?.trim())?,
+    );
+    if offset.base == Base::Anywhere || offset.shift > MAX_PLACED_SHIFT {
+        return None;
+    }
+    let parts = parse_hex(fields.get(3)?.trim()).ok()?;
+    if fixed_in(&parts) < MIN_FIXED_BYTES {
+        return None;
+    }
+    deferred_draft(name, target, offset, parts).map(Parsed::Kept)
 }
 
 /// An `.ndb` line, kept if it has at least `min_fixed` fixed bytes.
@@ -2834,10 +3015,20 @@ fn build_signature(
     hex: &str,
     min_fixed: usize,
 ) -> Parsed {
-    let parts = match parse_hex(hex) {
-        Ok(parts) => parts,
-        Err(reason) => return Parsed::Unsupported(reason),
-    };
+    match parse_hex(hex) {
+        Ok(parts) => build_from_parts(name, target, offset, parts, min_fixed),
+        Err(reason) => Parsed::Unsupported(reason),
+    }
+}
+
+/// [`build_signature`] from parsed parts.
+fn build_from_parts(
+    name: &str,
+    target: Target,
+    offset: Offset,
+    parts: Vec<DraftPart>,
+    min_fixed: usize,
+) -> Parsed {
     if fixed_in(&parts) < min_fixed {
         return Parsed::TooWeak;
     }
@@ -3980,13 +4171,13 @@ struct Context<'a> {
     layout: &'a PeLayout,
 }
 
-/// What counting deferred pieces after the scan may spend in one scan, as [`verify`] counts it:
-/// some 60 ms of one core, times a deep analysis's factor.
+/// What checking placed signatures and counting deferred pieces after the scan may spend in one
+/// scan, as [`verify`] counts it: some 60 ms of one core, times a deep analysis's factor.
 const MAX_COUNTED_STEPS: usize = 16 * MAX_VERIFY_STEPS;
 
-/// How many times a deferred piece matches in `context`'s text, counted as an anchored one is:
-/// once at each place its probe is found and the whole piece matches around it (or, tied to a
-/// place, at each place it may start). `None` if that cost more than [`MAX_VERIFY_STEPS`] (times
+/// How many times a deferred signature or piece matches in `context`'s text, counted as an
+/// anchored one is: once at each place its probe is found and the whole of it matches around it
+/// (or, tied to a place, at each place it may start). `None` if that cost more than [`MAX_VERIFY_STEPS`] (times
 /// a deep analysis's factor, see `scan_budget`) or than is `left`, or the scan's deadline passed:
 /// a probe of two bytes can be everywhere in some files. What it cost is taken from `left`.
 /// Counting stops at `cap`, where what the count is for can no longer tell it apart.
@@ -4033,7 +4224,25 @@ fn count_within(
             return Some(0);
         };
         let last = first.saturating_add(offset.shift as usize);
-        for start in (first..=last).take_while(|start| *start < text.len()) {
+        // A match starts with its first byte, where that is fixed: only the places that hold it
+        // need a check, and finding them costs next to nothing.
+        let lead = match pool.parts(signature.parts).first() {
+            Some(&Part::Bytes { start, len, wild }) if len > 0 && !signature.fold => {
+                let (values, mask) = pool.bytes_of(start, len, wild);
+                mask.is_none_or(|mask| mask[0] == 0xff).then_some(values[0])
+            }
+            _ => None,
+        };
+        let window = text.get(first..=last.min(text.len().saturating_sub(1)));
+        let places: Box<dyn Iterator<Item = usize>> = match (lead, window) {
+            (_, None) => return Some(0),
+            (Some(lead), Some(window)) => {
+                *steps += window.len() / SEARCHED_PER_STEP;
+                Box::new(memchr::memchr_iter(lead, window).map(move |at| first + at))
+            }
+            (None, Some(window)) => Box::new(first..first + window.len()),
+        };
+        for start in places {
             *steps += 1;
             if verify(signature, pool, context, start, steps, &mut memo) {
                 count = count.saturating_add(1);
@@ -4805,6 +5014,98 @@ mod tests {
         elsewhere[0x500..0x508].copy_from_slice(&entry);
         assert_eq!(scan(&set, &elsewhere), None);
         assert_eq!(scan(&set, &entry), None);
+    }
+
+    #[test]
+    fn a_signature_with_no_run_to_find_it_by_is_checked_in_its_place() {
+        // As Win.Worm.Allaple-6 is: ten fixed bytes, in runs of three at most.
+        let line = "Win.Test.Placed:1:EP+0,15:c74424??????(40|41)00{-10}8b4c24{-20}33db";
+        let (kept, stats) = set(&[line]);
+        assert_eq!(stats.loaded, 1);
+        let code = [
+            0xc7, 0x44, 0x24, 1, 2, 3, 0x41, 0x00, 0x90, 0x8b, 0x4c, 0x24, 0x90, 0x33, 0xdb,
+        ];
+        assert_eq!(scan(&kept, &pe_with(&code)), Some("Win.Test.Placed"));
+        // Up to fifteen bytes past the entry point, and no further.
+        let mut shifted = vec![0x90; 15];
+        shifted.extend_from_slice(&code);
+        assert_eq!(scan(&kept, &pe_with(&shifted)), Some("Win.Test.Placed"));
+        shifted.insert(0, 0x90);
+        assert_eq!(scan(&kept, &pe_with(&shifted)), None);
+        // Not elsewhere, nor in a file that is not a PE.
+        let mut elsewhere = pe_with(&[]);
+        elsewhere[0x500..0x500 + code.len()].copy_from_slice(&code);
+        assert_eq!(scan(&kept, &elsewhere), None);
+        let mut not_pe = code.to_vec();
+        not_pe.resize(0x800, 0);
+        assert_eq!(scan(&kept, &not_pe), None);
+        // Anywhere, the same signature stays too weak, and so does one tied to a place with
+        // fewer than eight fixed bytes.
+        let (weak, stats) = set(&[
+            "Win.Test.Anywhere:1:*:c74424??????(40|41)00{-10}8b4c24{-20}33db",
+            "Win.Test.Few:1:EP+0:c74424??????8b4c24",
+        ]);
+        assert_eq!((stats.loaded, stats.too_weak), (0, 2));
+        assert!(weak.is_empty());
+    }
+
+    #[test]
+    fn a_placed_signature_that_costs_too_much_leaves_the_scan_incomplete() {
+        // Three zero bytes at each of 65,537 places, each followed by 31 tries of five bytes.
+        let (set, stats) = set(&["Win.Test.Far:0:0,65536:000000{0-30}4142414241"]);
+        assert_eq!(stats.loaded, 1);
+        let zeros = vec![0u8; 256 << 10];
+        let scanned = set.scan(&zeros, zeros.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, false));
+        let scanned = crate::scan_budget::deep(|| set.scan(&zeros, zeros.len() as u64, false));
+        assert_eq!((scanned.found, scanned.complete), (None, true));
+        let mut found = zeros.clone();
+        found[60_000..60_005].copy_from_slice(b"ABABA");
+        let scanned = crate::scan_budget::deep(|| set.scan(&found, found.len() as u64, false));
+        assert_eq!(scanned.found, Some("Win.Test.Far"));
+    }
+
+    #[test]
+    fn alternatives_written_out_give_a_weak_signature_runs_to_find_it_by() {
+        // As Win.Trojan.Virut-16 is: four fixed bytes as written, eight in each of 40 variants.
+        let (kept, stats) =
+            set(&["Win.Test.Written:1:*:(8a|86)0366(29|31)(c8|d0|e8|f0|f8)(86|88)0343"]);
+        assert_eq!((stats.loaded, stats.too_weak), (1, 0));
+        assert_eq!(kept.signatures.len(), 40);
+        assert_eq!(kept.len(), 40);
+        let found = |code: [u8; 8]| {
+            let mut pe = b"MZ".to_vec();
+            pe.extend_from_slice(&[0x90; 30]);
+            pe.extend_from_slice(&code);
+            scan(&kept, &pe)
+        };
+        assert_eq!(
+            found([0x8a, 0x03, 0x66, 0x29, 0xc8, 0x86, 0x03, 0x43]),
+            Some("Win.Test.Written")
+        );
+        assert_eq!(
+            found([0x86, 0x03, 0x66, 0x31, 0xf8, 0x88, 0x03, 0x43]),
+            Some("Win.Test.Written")
+        );
+        assert_eq!(
+            found([0x86, 0x03, 0x66, 0x31, 0xd8, 0x88, 0x03, 0x43]),
+            None
+        );
+        assert_eq!(
+            found([0x87, 0x03, 0x66, 0x31, 0xf8, 0x88, 0x03, 0x43]),
+            None
+        );
+
+        let (weak, stats) = set(&[
+            // 125 variants.
+            "Win.Test.Many:1:*:(01|02|03|04|05)(11|12|13|14|15)(21|22|23|24|25)aabbccdd",
+            // Six fixed bytes in each variant.
+            "Win.Test.Short:1:*:(8a|86)0366(29|31)0343",
+            // A variant with no run of three different bytes in four.
+            "Win.Test.Padding:1:*:(00|90)000000??(00|90)00000000",
+        ]);
+        assert_eq!((stats.loaded, stats.too_weak), (0, 3));
+        assert!(weak.is_empty());
     }
 
     #[test]

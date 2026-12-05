@@ -91,6 +91,10 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- 429 more ClamAV body signatures that have no run of four fixed bytes to search for are used, as
+  ClamAV uses them: those tied to a place (Win.Worm.Allaple at a program's entry point) are
+  checked there once the scan is over, and those whose alternatives, written out, each have such
+  a run (Win.Trojan.Virut-16, as 40 variants) are searched for as those variants.
 - ClamAV logical signatures with pieces too short to search for are used: 1,109 more signatures
   (Android apps, shortcuts, documents, pickled models, programs for Windows, Linux and macOS),
   whose strong piece is found as before and whose short pieces, such as a file's first two or
