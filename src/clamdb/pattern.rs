@@ -365,6 +365,10 @@ struct Signature {
     fullword: bool,
     /// See [`Draft::deferred`].
     deferred: bool,
+    /// A piece every logical signature using it needs the file to have come out of a container
+    /// (`Container:`): its anchor is not checked in a file that did not, where none of them can
+    /// hold. Set when the set is built.
+    contained: bool,
 }
 
 /// Where every signature of a set keeps its parts, bytes and name, end to end, so a million
@@ -534,6 +538,7 @@ impl Pool {
             fold: draft.fold,
             fullword: draft.fullword,
             deferred: draft.deferred,
+            contained: false,
         }
     }
 
@@ -1759,6 +1764,16 @@ impl PatternSet {
             }
         }
         self.users = PieceUsers { starts, users };
+        for index in 0..self.signatures.len() {
+            let signature = &self.signatures[index];
+            let contained = signature.piece
+                && self
+                    .users
+                    .of(index)
+                    .iter()
+                    .all(|&user| self.logicals[user as usize].conditions.container.is_some());
+            self.signatures[index].contained = contained;
+        }
     }
 
     /// The name of the first signature `text` matches, and whether every candidate was checked.
@@ -2004,6 +2019,7 @@ impl PatternSet {
             max_steps,
             // Read here, on the calling thread: the chunk walkers run on threads of their own.
             deadline: crate::scan_budget::deadline(),
+            contained: container.is_some(),
             context: Context {
                 text,
                 file_size,
@@ -2261,6 +2277,8 @@ struct Walker<'a> {
     max_steps: usize,
     /// When the scan must stop, whatever is left: a real-time scan's (see `scan_budget::until`).
     deadline: Option<std::time::Instant>,
+    /// The text came out of a container.
+    contained: bool,
     context: Context<'a>,
 }
 
@@ -2286,7 +2304,10 @@ impl Walker<'_> {
                 for &index in self.anchors.signatures_of(group) {
                     walk.hits += 1;
                     let signature = &set.signatures[index as usize];
-                    if !self.applies[signature.target.index()] || (signature.piece && truncated) {
+                    if !self.applies[signature.target.index()]
+                        || (signature.piece
+                            && (truncated || (signature.contained && !self.contained)))
+                    {
                         continue;
                     }
                     walk.verified += 1;
@@ -6882,6 +6903,35 @@ mod tests {
             Some("Zip.Test.InAny")
         );
         assert_eq!(set.scan_in(&any, 8, false, None).found, None);
+    }
+
+    #[test]
+    fn pieces_only_signatures_in_containers_use_are_not_checked_in_other_files() {
+        use super::super::container::Container;
+        let (set, _) = logical_set(&[
+            "Zip.Test.Inside;Container:CL_TYPE_ZIP,Target:0;0&1;a1b2c3d4e5f60718;0f1e2d3c4b5a6978",
+            // Shares the second piece, and needs no container.
+            "Win.Test.Anywhere;Target:0;0&1;1122334455667788;0f1e2d3c4b5a6978",
+        ]);
+        let contained: Vec<bool> = set
+            .signatures
+            .iter()
+            .filter(|signature| signature.piece)
+            .map(|signature| signature.contained)
+            .collect();
+        assert_eq!(contained, [true, false, false]);
+        let mut text = vec![0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18];
+        text.extend_from_slice(&[0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78]);
+        text.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let size = text.len() as u64;
+        assert_eq!(
+            set.scan_in(&text, size, false, Some(Container::Zip)).found,
+            Some("Zip.Test.Inside")
+        );
+        assert_eq!(
+            set.scan_in(&text, size, false, None).found,
+            Some("Win.Test.Anywhere")
+        );
     }
 
     #[test]
