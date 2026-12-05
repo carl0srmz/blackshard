@@ -1,11 +1,3 @@
-//! The parts of cleaning up after a removed program that need no Windows API.
-//!
-//! Malware that is quarantined usually leaves something behind that would start it again. The
-//! functions here read what a scheduled task would run; `persistence` does the rest.
-
-/// Everything a scheduled task's definition would launch, as one command line per action: the
-/// `<Command>` and `<Arguments>` of each `<Exec>`. Task files are UTF-16 with a byte order mark as
-/// Windows writes them, or UTF-8 when something else did.
 pub fn task_command_lines(definition: &[u8]) -> Vec<String> {
     let text = decode_text(definition);
     let mut lines = Vec::new();
@@ -24,9 +16,6 @@ pub fn task_command_lines(definition: &[u8]) -> Vec<String> {
     lines
 }
 
-/// Whether a startup-folder item (a `.lnk` shortcut, or a `.bat`/`.cmd`/`.vbs`/`.url` script)
-/// names `target`. Shortcuts keep the target as ANSI and as UTF-16, scripts as plain text, so both
-/// encodings are searched, ignoring case. `target` must be a full path with at least a folder.
 pub fn item_launches(item: &[u8], target: &str) -> bool {
     if target.len() < 4 || !target.contains('\\') {
         return false;
@@ -34,14 +23,9 @@ pub fn item_launches(item: &[u8], target: &str) -> bool {
     let ascii = target.to_ascii_lowercase();
     let wide: Vec<u8> = ascii.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let lowered = item.to_ascii_lowercase();
-    // UTF-16 text has a zero after every ASCII letter, so lowering bytes lowers it as well.
     contains(&lowered, ascii.as_bytes()) || contains(&lowered, &wide)
 }
 
-/// Whether a command line names `target` as a whole path, not as the start of a longer one:
-/// `c:\tools\x.exe` is in `"c:\tools\x.exe" /run` and `rundll32 c:\tools\x.exe,go`, but not in
-/// `c:\tools\x.exe.bak` or `c:\tools\x.exe-helper.exe`. Both arguments are already lower case.
-/// Removing a service or task on a looser match could delete another program's.
 pub fn command_names_path(command: &str, target: &str) -> bool {
     if target.is_empty() {
         return false;
@@ -60,10 +44,6 @@ pub fn command_names_path(command: &str, target: &str) -> bool {
     })
 }
 
-/// What a registry value holds that no program keeps in the registry: a whole program image, raw
-/// or as base64 (Ursnif, Kovter), or script that downloads and runs code or starts programs
-/// (Poweliks, Kovter's JavaScript). Fileless malware keeps its real code in values like these and
-/// only a small launcher in a Run key. `kind` is the registry type; small values are not looked at.
 pub fn registry_payload(kind: u32, data: &[u8]) -> Option<&'static str> {
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
@@ -78,7 +58,6 @@ pub fn registry_payload(kind: u32, data: &[u8]) -> Option<&'static str> {
     if !matches!(kind, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ | REG_BINARY) {
         return None;
     }
-    // Registry strings are UTF-16LE; binary values holding text may be either.
     let wide: String = String::from_utf16_lossy(
         &data
             .as_chunks::<2>()
@@ -90,7 +69,6 @@ pub fn registry_payload(kind: u32, data: &[u8]) -> Option<&'static str> {
     let narrow = String::from_utf8_lossy(data);
     for text in [wide.as_str(), narrow.as_ref()] {
         let trimmed = text.trim_matches(char::from(0)).trim();
-        // "TVqQ", "TVpQ", "TVoA": base64 of an MZ header.
         if ["TVqQ", "TVpQ", "TVoA", "TVro"]
             .iter()
             .any(|prefix| trimmed.starts_with(prefix))
@@ -111,15 +89,12 @@ pub fn registry_payload(kind: u32, data: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// A BITS job and the command it runs when it finishes, from `bitsadmin /list /verbose`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitsJob {
     pub guid: String,
     pub notify_command: String,
 }
 
-/// Reads the jobs that have a completion command out of `bitsadmin /list /allusers /verbose`.
-/// The command is printed as `'program' 'arguments'`.
 pub fn bits_jobs(listing: &str) -> Vec<BitsJob> {
     let mut jobs = Vec::new();
     let mut guid: Option<String> = None;
@@ -182,13 +157,10 @@ fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// The byte offset of `tag` in `text`, ignoring case. Tags have only ASCII letters, so lowering
-/// the haystack leaves every offset where it was.
 fn find_tag(text: &str, tag: &str) -> Option<usize> {
     text.to_ascii_lowercase().find(&tag.to_ascii_lowercase())
 }
 
-/// The text inside the first `<name>…</name>` of `xml`, with entities decoded.
 fn element(xml: &str, name: &str) -> Option<String> {
     let open = format!("<{name}>");
     let start = find_tag(xml, &open)? + open.len();
@@ -201,7 +173,6 @@ fn decode_entities(text: &str) -> String {
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        // Last, so "&amp;lt;" decodes to "&lt;" and not "<".
         .replace("&amp;", "&")
 }
 

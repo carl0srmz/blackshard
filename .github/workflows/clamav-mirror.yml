@@ -1,11 +1,5 @@
 name: clamav-mirror
 
-# Keeps blackshard's copy of the ClamAV containers (main.cvd, daily.cvd) on the `clamav-mirror`
-# release. The service only falls back to it when the official mirror refuses a machine that has
-# no definitions at all; see FALLBACK_MIRROR in src/clamdb/downloader.rs. The containers are
-# copied byte for byte, and the service verifies ClamAV's signature on them as it would on any
-# mirror's. A container is only downloaded when its version changed, the way cvdupdate does it.
-
 on:
   schedule:
     - cron: "17 */6 * * *"
@@ -41,7 +35,6 @@ jobs:
       - name: Mirror changed containers
         run: |
           set -euo pipefail
-          # The third field of a container's 512 byte header is its version.
           version() { head -c 512 "$1" | cut -d: -f3; }
           for name in main daily; do
             curl -fsSL -A "$USER_AGENT" -r 0-511 "$UPSTREAM/$name.cvd" -o upstream.hdr
@@ -52,8 +45,6 @@ jobs:
               continue
             fi
             curl -fsSL -A "$USER_AGENT" "$UPSTREAM/$name.cvd" -o "$name.cvd"
-            # A truncated or substituted body would fail the service's checks anyway; failing here
-            # keeps the good copy in place.
             [ "$(head -c 11 "$name.cvd")" = "ClamAV-VDB:" ] || { echo "$name.cvd is not a ClamAV container"; exit 1; }
             gh release upload "$TAG" "$name.cvd" --repo "$GITHUB_REPOSITORY" --clobber
             echo "Mirrored $name.cvd version $(version "$name.cvd") (was '${ours}')"

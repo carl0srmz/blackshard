@@ -1,5 +1,3 @@
-// The service, driver and UI halves are Windows-only; on other systems (where the engine is built
-// and tested) what only they use is expected to be unused.
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 pub mod amsi;
@@ -58,8 +56,6 @@ pub mod verdict_cache;
 pub mod clamdb;
 pub mod command_rules;
 
-/// The product version, with the commit of the CI build that produced it when there is one
-/// (`0.1.0+abc1234`), so a screenshot or bug report identifies the exact build.
 pub fn product_version() -> String {
     match option_env!("BLACKSHARD_BUILD_ID") {
         Some(build) if !build.is_empty() => format!("{}+{build}", env!("CARGO_PKG_VERSION")),

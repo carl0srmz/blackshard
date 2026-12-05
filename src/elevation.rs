@@ -17,19 +17,14 @@ pub enum QuarantineAdminAction {
     Delete,
 }
 
-/// The elevated copy of blackshard started for one request. Dropping it lets the helper run on
-/// without anyone waiting for it.
 pub struct ElevatedHelper {
     #[cfg(windows)]
     process: windows_sys::Win32::Foundation::HANDLE,
 }
 
-// A process handle is only a kernel object reference, usable from any thread.
 unsafe impl Send for ElevatedHelper {}
 
 impl ElevatedHelper {
-    /// Blocks until the helper has finished, whether it applied the request or the person turned
-    /// it down at blackshard's own confirmation.
     pub fn wait(self) {
         #[cfg(windows)]
         if self.process != 0 {
@@ -52,7 +47,6 @@ impl Drop for ElevatedHelper {
     }
 }
 
-/// Windows' answer when the person chooses No at the administrator prompt.
 const ERROR_CANCELLED: i32 = 1223;
 
 fn approval_error(error: io::Error) -> String {
@@ -221,13 +215,6 @@ fn apply_settings_request(path: &Path, expected_digest: &str) -> Result<(), Stri
         .map_err(|error| error.to_string())
 }
 
-/// Asks, in this elevated process's own window, before an administrator action takes effect.
-///
-/// The administrator prompt cannot say what is being approved, and any program can raise one for
-/// this executable with arguments of its choosing: it would look exactly like the routine "pause"
-/// prompt. This window says what will happen, and a program without administrator rights cannot
-/// click it for the person, since Windows keeps lower-integrity input out of elevated windows.
-/// "No" is the default button.
 fn confirm(lines: &[String]) -> bool {
     #[link(name = "user32")]
     extern "system" {
@@ -309,8 +296,6 @@ fn launch_elevated(arguments: &[OsString]) -> io::Result<ElevatedHelper> {
         .collect::<Vec<_>>();
     let operation = "runas".encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let parameters = encode_windows_arguments(arguments);
-    // The process handle is kept so the window can tell when the helper is done, and re-read
-    // what the service really has: the person may still say no at blackshard's confirmation.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;

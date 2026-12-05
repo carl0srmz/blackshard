@@ -1,21 +1,15 @@
 [CmdletBinding(DefaultParameterSetName = "Icon")]
 param(
-    # A Windows icon with the shard drawn natively at every size Windows asks for.
     [Parameter(Mandatory, ParameterSetName = "Icon")]
     [string]$OutputPath,
 
-    # A square PNG of the shard, white on black, like the app's window icon.
     [Parameter(Mandatory, ParameterSetName = "Png")]
     [string]$PngPath,
     [Parameter(ParameterSetName = "Png")]
     [int]$Size = 256,
 
-    # Paints out the mark already in an image and draws the shard in its box, keeping the rest:
-    # for artwork such as the installer's welcome screen, where the mark sits beside lettering.
     [Parameter(Mandatory, ParameterSetName = "Redraw")]
     [string]$RedrawPath,
-    # x, y, width, height of the old mark. It is painted out with a margin, and the shard drawn
-    # at its top left, as tall as it was.
     [Parameter(Mandatory, ParameterSetName = "Redraw")]
     [int[]]$Box,
     [Parameter(ParameterSetName = "Redraw")]
@@ -24,16 +18,10 @@ param(
     [string]$Background = "#000000"
 )
 
-# Every picture of the blackshard mark comes from this one table, the same bars the app draws
-# (`SHARD_BARS` in src/ui.rs; a test there fails if the two differ). They used to be traced by
-# hand, and the shortcut, window and installer icons each looked a little different.
-
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
-# (column, top row, bottom row) on a 7 by 9 grid.
-# shard-bars-begin
 $bars = @(
     @(0, 6, 9),
     @(1, 3, 6),
@@ -46,10 +34,7 @@ $bars = @(
     @(5, 4, 6),
     @(6, 5, 6)
 )
-# shard-bars-end
 
-# Draws the shard `height` pixels tall with its top-left corner at (left, top). Edges land on
-# whole pixels, and small marks drop the gap between columns, exactly as the app does.
 function Add-Shard([Drawing.Graphics]$Graphics, [double]$Left, [double]$Top, [double]$Height,
     [Drawing.Color]$Color) {
     $row = $Height / 9.0
@@ -70,8 +55,6 @@ function Add-Shard([Drawing.Graphics]$Graphics, [double]$Left, [double]$Top, [do
 
 function Get-ShardWidth([double]$Height) { $Height / 9.0 * 1.01 * 7.0 }
 
-# A square tile: the shard white and centred on black, filling most of the height. The black
-# tile is the app's own background, and keeps a white mark visible on a light desktop.
 function New-ShardTile([int]$TileSize) {
     $bitmap = [Drawing.Bitmap]::new($TileSize, $TileSize, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
@@ -95,9 +78,6 @@ function Get-PngBytes([Drawing.Bitmap]$Bitmap) {
     finally { $stream.Dispose() }
 }
 
-# An icon image in the classic layout: a 32-bit bitmap, rows bottom-up, then an all-zero
-# 1-bit mask (the alpha channel does the masking). Small icons are stored this way because
-# parts of Windows, and .NET, read PNG-compressed icon images only at 256 pixels.
 function Get-IconBitmapBytes([Drawing.Bitmap]$Bitmap) {
     $width = $Bitmap.Width
     $height = $Bitmap.Height
@@ -139,7 +119,6 @@ switch ($PSCmdlet.ParameterSetName) {
         finally { $tile.Dispose() }
     }
     "Icon" {
-        # Each size is drawn, not scaled from 256: a scaled-down shard blurs into grey stripes.
         $sizes = @(16, 20, 24, 32, 40, 48, 64, 256)
         $images = [Collections.Generic.List[byte[]]]::new()
         foreach ($iconSize in $sizes) {
@@ -152,8 +131,6 @@ switch ($PSCmdlet.ParameterSetName) {
         $stream = [IO.File]::Open([IO.Path]::GetFullPath($OutputPath), [IO.FileMode]::Create, [IO.FileAccess]::Write)
         $writer = [IO.BinaryWriter]::new($stream)
         try {
-            # ICONDIR: reserved, type 1 (icon), image count. Then one 16-byte ICONDIRENTRY per
-            # image (0 stands for 256), then the PNG data the entries point at.
             $writer.Write([uint16]0)
             $writer.Write([uint16]1)
             $writer.Write([uint16]$sizes.Count)
@@ -176,7 +153,6 @@ switch ($PSCmdlet.ParameterSetName) {
     }
     "Redraw" {
         $path = [IO.Path]::GetFullPath($RedrawPath)
-        # Loaded through a copy, so the file is not locked while it is written back.
         $original = [Drawing.Image]::FromStream([IO.MemoryStream]::new([IO.File]::ReadAllBytes($path)))
         $bitmap = [Drawing.Bitmap]::new($original)
         $original.Dispose()

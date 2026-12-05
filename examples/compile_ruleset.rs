@@ -1,12 +1,3 @@
-//! Compiles a YARA rule file using blackshard's exact yara-x configuration.
-//!
-//! Useful before importing a public ruleset: blackshard enables only a subset of yara-x's modules,
-//! so a rule that compiles under upstream YARA may still be rejected here.
-//!
-//! ```text
-//! cargo run --release --example compile_ruleset -- yara-rules-core.yar
-//! ```
-
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
         eprintln!("usage: compile_ruleset <rules.yar>");

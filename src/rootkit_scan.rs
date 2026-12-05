@@ -1,21 +1,5 @@
-//! Looking for kernel rootkits from user mode.
-//!
-//! A kernel rootkit (ZeroAccess, Necurs, Purple Fox's driver, the Microsoft-signed FiveSys) runs as
-//! a driver and hides what it protects. Two things it cannot fully hide are checked during a turbo
-//! hunt:
-//!
-//! - its processes: a rootkit unlinks them from the list Windows hands out, but they still answer
-//!   to their process ID, so every ID is tried and the live ones missing from the list are hidden;
-//! - its driver: every loaded kernel driver is scanned, and a convicted one is disabled and
-//!   quarantined so it does not load at the next start.
-//!
-//! A rootkit in the kernel can lie to any of this; it raises the bar, it is not a guarantee. The
-//! findings say to finish with an offline scan when one is found.
-
 use std::path::PathBuf;
 
-/// Turns the path Windows reports for a loaded driver into one the file system opens:
-/// `\SystemRoot\...`, `\??\C:\...`, `\Windows\...` and plain `C:\...` all occur.
 pub fn driver_file(reported: &str, system_root: &str) -> Option<PathBuf> {
     let lower = reported.to_ascii_lowercase();
     let root = system_root.trim_end_matches('\\');
@@ -28,10 +12,8 @@ pub fn driver_file(reported: &str, system_root: &str) -> Option<PathBuf> {
     } else if reported.as_bytes().get(1) == Some(&b':') {
         reported.to_owned()
     } else if !reported.contains('\\') {
-        // A bare name: drivers loaded from the default folder.
         format!(r"{root}\System32\drivers\{reported}")
     } else if !reported.starts_with('\\') {
-        // Relative to the Windows folder, as service ImagePaths often are: System32\drivers\x.sys.
         format!(r"{root}\{reported}")
     } else {
         return None;
@@ -50,7 +32,6 @@ mod platform {
     use std::collections::HashSet;
     use windows_sys::Win32::Foundation::CloseHandle;
 
-    /// Process IDs are multiples of four; past this none is handed out on any real machine.
     const HIGHEST_PROCESS_ID: u32 = 0x0004_0000;
     const STILL_ACTIVE: u32 = 259;
 
@@ -76,7 +57,6 @@ mod platform {
             return false;
         }
         let mut code = 0u32;
-        // An exited process can still be opened while something holds a handle to it.
         let alive = unsafe { GetExitCodeProcess(handle, &mut code) } != 0 && code == STILL_ACTIVE;
         unsafe { CloseHandle(handle) };
         alive
@@ -91,7 +71,6 @@ mod platform {
         if candidates.is_empty() {
             return Vec::new();
         }
-        // Started between the two looks: listed now, so not hidden.
         let listed_again: HashSet<u32> =
             crate::realtime::running_process_ids().into_iter().collect();
         let mut findings = Vec::new();

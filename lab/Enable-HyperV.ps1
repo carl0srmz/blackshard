@@ -1,5 +1,4 @@
 #Requires -RunAsAdministrator
-# Step 0: turn on Hyper-V (platform + management tools). Needs a restart afterwards.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 

@@ -1,19 +1,3 @@
-//! Fetches and unpacks ClamAV definition containers without any ClamAV binaries.
-//!
-//! This previously shelled out to `freshclam.exe` to download and `sigtool.exe` to validate and
-//! unpack. Both are now handled natively: the containers are plain HTTPS downloads and
-//! [`crate::clamdb::cvd`] reads the format directly.
-//!
-//! Only `main` and `daily` are fetched. `bytecode.cvd` carries nothing but `.cbc` programs for
-//! ClamAV's bytecode virtual machine, which blackshard does not implement, so downloading it would
-//! cost bandwidth for signatures that could never be evaluated.
-//!
-//! An update asks the mirror for each container's 512 byte header first, and only downloads a
-//! container whose version has changed. Unchanged containers are carried into the new generation
-//! as hard links. Only the unpacked databases are kept, and each successful update deletes every
-//! older generation, so the store holds one copy of the definitions rather than accumulating a new
-//! one every refresh.
-
 use chrono::{DateTime, Utc};
 use log::{info, warn};
 use md5::{Digest, Md5};
@@ -29,53 +13,30 @@ use crate::clamdb::cvd;
 
 const ACTIVE_POINTER: &str = "active.json";
 
-/// Records the earliest time the mirror may be contacted again after it rate limited us.
 const COOLDOWN_FILE: &str = "cooldown";
 
-/// Wait applied to a 429 that does not say how long to wait.
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 
-/// Upper bound on an honoured `Retry-After`, so a bogus value cannot stop updates indefinitely.
 const MAX_COOLDOWN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// The containers blackshard consumes, in the order they are applied.
 const CONTAINERS: [&str; 2] = ["main", "daily"];
 
 const DEFAULT_MIRROR: &str = "https://database.clamav.net";
 
-/// blackshard's own copy of the containers, refreshed by `.github/workflows/clamav-mirror.yml`.
-///
-/// The official mirror rate limits by address, so a machine that downloaded the full set a few
-/// times (a test VM reverted to a checkpoint, say) can be refused for most of a day while it has no
-/// definitions at all. Only then is this copy used. Every container carries ClamAV's signature,
-/// verified the same way whichever mirror served it, so the copy is no less trustworthy.
 const FALLBACK_MIRROR: &str =
     "https://github.com/carl0srmz/blackshard/releases/download/clamav-mirror";
 
-/// User-Agent sent to the official mirror.
-///
-/// `database.clamav.net` answers 403 to anything whose User-Agent does not begin with `ClamAV/` or
-/// `CVDUPDATE/`; a plain product token, and even `curl`, is rejected outright. The `ClamAV/` prefix
-/// is therefore a compatibility token, and blackshard is named in the comment field so the traffic
-/// remains attributable.
-///
-/// This is a stopgap, and it should not survive real deployment: at scale every endpoint polling
-/// Cisco directly is both abusive and fragile. The intended end state is a mirror blackshard
-/// operates, filled by `cvdupdate` and published through its own signed feed, with endpoints
-/// pointed at it through `BLACKSHARD_CLAMAV_MIRROR` until the default can change.
 const USER_AGENT: &str = concat!(
     "ClamAV/1.4.1 (blackshard/",
     env!("CARGO_PKG_VERSION"),
     "; +https://blackshard.dev)"
 );
 
-/// Generous ceiling for one container. `main.cvd` sits comfortably under this today.
 const MAX_CONTAINER_BYTES: u64 = 512 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Minimum age before a cached generation is checked against the mirror again.
 const REFRESH_INTERVAL_MINUTES: i64 = 60;
 
 #[derive(Debug)]
@@ -83,7 +44,6 @@ pub enum DownloadError {
     Io(io::Error),
     Http(String),
     Validation(String),
-    /// The mirror refused us with 429 (or 503) and asked us to wait this long.
     RateLimited(Duration),
 }
 
@@ -126,13 +86,8 @@ pub struct ActiveDatabase {
     pub activated_at: DateTime<Utc>,
     pub path: PathBuf,
     pub unpacked_path: PathBuf,
-    /// The version of each container in this generation, compared against the mirror's headers
-    /// so an unchanged container is never downloaded again. Pointers written before this field
-    /// existed lack it, which simply forces one full refresh.
     #[serde(default)]
     pub container_versions: BTreeMap<String, u64>,
-    /// When the mirror last confirmed it had nothing newer. `activated_at` stays the time these
-    /// definitions were installed, which is the age the UI reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<DateTime<Utc>>,
 }
@@ -144,15 +99,10 @@ impl ActiveDatabase {
     }
 }
 
-/// Whether the installed copy of a container can stand in for the one the mirror offers.
-///
-/// An older offer is never installed over a newer copy: a lagging CDN node serves one routinely,
-/// and a hostile mirror could replay an old container whose ClamAV signature is still valid.
 fn installed_is_current(installed: Option<u64>, offered: Option<u64>) -> bool {
     matches!((installed, offered), (Some(installed), Some(offered)) if installed >= offered)
 }
 
-/// The mirror containers are fetched from, overridable for testing and for private mirrors.
 fn mirror() -> String {
     std::env::var("BLACKSHARD_CLAMAV_MIRROR")
         .ok()
@@ -179,8 +129,6 @@ fn download_databases_with_fallback(
         }
     }
 
-    // A mirror that rate limited us is left alone until the time it asked for. Calling back
-    // early is what gets a client blocked for longer, and the current definitions keep working.
     let clam_root = blackshard_data.join("ClamAV");
     let cooldown_path = clam_root.join(COOLDOWN_FILE);
     if let Some(remaining) = cooldown_remaining(&cooldown_path) {
@@ -215,7 +163,6 @@ fn download_databases_with_fallback(
     }
 }
 
-/// Fetches the definitions from blackshard's copy for a machine the official mirror refused.
 fn from_fallback(
     clam_root: &Path,
     fallback: &str,
@@ -227,7 +174,6 @@ fn from_fallback(
     })
 }
 
-/// How long is left on a recorded cooldown, if it has not yet passed.
 fn cooldown_remaining(path: &Path) -> Option<Duration> {
     let text = fs::read_to_string(path).ok()?;
     let until = DateTime::parse_from_rfc3339(text.trim()).ok()?;
@@ -239,8 +185,6 @@ fn refresh(
     previous: Option<ActiveDatabase>,
     base: &str,
 ) -> Result<ActiveDatabase, DownloadError> {
-    // Ask the mirror what it has before downloading anything. Each header is signed, so a
-    // tampered version number cannot be used to suppress an update.
     let mut remote_versions = BTreeMap::new();
     for name in CONTAINERS {
         let header = fetch_header(base, name)?;
@@ -265,8 +209,6 @@ fn refresh(
         }
         let mut active = active.clone();
         active.checked_at = Some(Utc::now());
-        // Without this the 60 minute short-circuit never applies again once the definitions are
-        // more than an hour old, and every scheduler tick goes back to the mirror.
         if let Err(error) = write_active_pointer(clam_root, &active) {
             warn!("could not record the mirror check: {error}");
         }
@@ -274,7 +216,6 @@ fn refresh(
     }
 
     let staging_root = clam_root.join("Staging");
-    // Anything still in Staging is an attempt that failed or was interrupted.
     remove_dir_if_present(&staging_root);
 
     let generation: u64 = Utc::now()
@@ -322,16 +263,10 @@ fn refresh(
         active.generation, active.container_versions
     );
 
-    // Unchanged containers were hard linked, so removing old generations frees their space
-    // without disturbing the files the new generation shares with them.
     prune_generations(&generations_dir, &generation_dir);
     Ok(active)
 }
 
-/// Fills a staging generation, downloading only the containers whose version changed.
-///
-/// Returns the version of each container actually installed, which can be newer than the header
-/// check saw if the mirror published in between.
 fn populate_generation(
     base: &str,
     previous: Option<&ActiveDatabase>,
@@ -357,7 +292,6 @@ fn populate_generation(
         let container = staging_dir.join(format!("{name}.cvd"));
         fetch_container(base, name, &container)?;
         let header = verify_container(&container)?;
-        // The header check above saw a newer version, but the body can come from another node.
         if let Some(installed) = previous.and_then(|active| active.container_versions.get(name)) {
             if header.version < *installed {
                 return Err(DownloadError::Validation(format!(
@@ -367,7 +301,6 @@ fn populate_generation(
             }
         }
         let (_, extracted) = cvd::extract(&container, unpacked_dir)?;
-        // The unpacked databases are all blackshard reads, so the container itself is not kept.
         fs::remove_file(&container)?;
         info!(
             "Unpacked {name}.cvd version {} with {} signatures into {} files",
@@ -380,11 +313,6 @@ fn populate_generation(
     Ok(installed)
 }
 
-/// Carries one container's unpacked files into a new generation.
-///
-/// Hard links make this free in both time and space; a copy is the fallback where linking is
-/// refused. Files are selected by the `<container>.` prefix every database inside a container
-/// carries, which is also how `daily` and `main` stay separate in the shared directory.
 fn link_container_files(from: &Path, to: &Path, container: &str) -> Result<usize, DownloadError> {
     let prefix = format!("{container}.");
     let mut linked = 0;
@@ -411,10 +339,6 @@ fn link_container_files(from: &Path, to: &Path, container: &str) -> Result<usize
     Ok(linked)
 }
 
-/// Deletes every generation except the one just activated.
-///
-/// A failure here only costs disk space and is retried on the next update, so it is logged rather
-/// than failing an update that has already been activated.
 fn prune_generations(generations_dir: &Path, keep: &Path) {
     let Ok(entries) = fs::read_dir(generations_dir) else {
         return;
@@ -447,7 +371,6 @@ fn container_url(base: &str, name: &str) -> Result<String, DownloadError> {
     Ok(url)
 }
 
-/// Turns a failed request into an error, recognising the mirror's request to back off.
 fn request_error(url: &str, error: ureq::Error) -> DownloadError {
     match error {
         ureq::Error::Status(status @ (429 | 503), response) => {
@@ -472,10 +395,6 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
-/// Reads just a container's header, which carries its version, with a ranged request.
-///
-/// A mirror that ignores the range still works: only the first 512 bytes are read before the
-/// connection is dropped.
 fn fetch_header(base: &str, name: &str) -> Result<cvd::CvdHeader, DownloadError> {
     let url = container_url(base, name)?;
     let response = agent()
@@ -492,7 +411,6 @@ fn fetch_header(base: &str, name: &str) -> Result<cvd::CvdHeader, DownloadError>
     Ok(cvd::CvdHeader::parse(&block)?)
 }
 
-/// Streams one container to disk over HTTPS.
 fn fetch_container(base: &str, name: &str, destination: &Path) -> Result<(), DownloadError> {
     let url = container_url(base, name)?;
     let response = agent()
@@ -521,14 +439,12 @@ fn fetch_container(base: &str, name: &str, destination: &Path) -> Result<(), Dow
     Ok(())
 }
 
-/// Authenticates a downloaded container: ClamAV signed its digest, and its body has that digest.
 fn verify_container(path: &Path) -> Result<cvd::CvdHeader, DownloadError> {
     let header = verify_body_digest(path)?;
     cvd::verify_signature(&header)?;
     Ok(header)
 }
 
-/// Confirms the container body matches the MD5 recorded in its own header.
 fn verify_body_digest(path: &Path) -> Result<cvd::CvdHeader, DownloadError> {
     let header = cvd::read_header(path)?;
 
@@ -564,8 +480,6 @@ pub fn active_database(blackshard_data: &Path) -> Result<ActiveDatabase, Downloa
         .map_err(|error| DownloadError::Validation(format!("invalid active pointer: {error}")))?;
     let canonical_root = fs::canonicalize(blackshard_data.join("ClamAV").join("Generations"))?;
     let canonical_unpacked = fs::canonicalize(&active.unpacked_path)?;
-    // Every container ships a `<name>.info` manifest, so its presence shows the container was
-    // unpacked into this generation.
     if !canonical_unpacked.starts_with(&canonical_root)
         || !CONTAINERS
             .iter()
@@ -590,7 +504,6 @@ fn write_active_pointer(clam_root: &Path, active: &ActiveDatabase) -> Result<(),
 mod tests {
     use super::*;
 
-    /// Builds a container whose header MD5 agrees (or deliberately disagrees) with its body.
     fn container(body: &[u8], declared_md5: Option<&str>) -> Vec<u8> {
         let digest = declared_md5
             .map(str::to_owned)
@@ -605,7 +518,6 @@ mod tests {
         out
     }
 
-    /// Lays out a store with one activated generation holding `files` in its `Unpacked` folder.
     fn store_with_generation(root: &Path, generation: u64, files: &[&str]) -> ActiveDatabase {
         let path = root
             .join("ClamAV")
@@ -658,7 +570,6 @@ mod tests {
 
     #[test]
     fn a_container_without_a_genuine_signature_is_rejected() {
-        // The body digest is correct, but nobody holding ClamAV's key signed it.
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daily.cvd");
         fs::write(&path, container(b"definition archive bytes", None)).unwrap();
@@ -688,7 +599,6 @@ mod tests {
 
     #[test]
     fn the_mirror_defaults_to_the_official_origin() {
-        // The environment variable is not set in a clean test run.
         if std::env::var_os("BLACKSHARD_CLAMAV_MIRROR").is_none() {
             assert_eq!(mirror(), DEFAULT_MIRROR);
         }
@@ -707,7 +617,6 @@ mod tests {
         let active = active_database(directory.path()).unwrap();
         assert_eq!(active.container_versions["main"], 63);
 
-        // A generation missing a container's manifest is not trusted.
         let directory = tempfile::tempdir().unwrap();
         store_with_generation(directory.path(), 1, &["main.info"]);
         assert!(active_database(directory.path()).is_err());
@@ -718,7 +627,6 @@ mod tests {
         let pointer = r#"{"generation":1,"version":"28128","activated_at":"2026-09-19T00:00:00Z",
             "path":"C:\\x","unpacked_path":"C:\\x\\Unpacked"}"#;
         let active: ActiveDatabase = serde_json::from_str(pointer).unwrap();
-        // No recorded versions can never equal the mirror's, so everything is downloaded once.
         assert!(active.container_versions.is_empty());
     }
 
@@ -751,7 +659,6 @@ mod tests {
         assert_eq!(names, ["main.hsb", "main.info"]);
         assert_eq!(fs::read(target.join("main.hsb")).unwrap(), b"main.hsb");
 
-        // Removing the generation the files came from must not take them with it.
         fs::remove_dir_all(&active.path).unwrap();
         assert_eq!(fs::read(target.join("main.hsb")).unwrap(), b"main.hsb");
     }
@@ -759,10 +666,8 @@ mod tests {
     #[test]
     fn an_older_container_never_replaces_a_newer_one() {
         assert!(installed_is_current(Some(27_800), Some(27_800)));
-        // A lagging or replaying mirror: keep what is installed.
         assert!(installed_is_current(Some(27_800), Some(27_799)));
         assert!(!installed_is_current(Some(27_800), Some(27_801)));
-        // Nothing installed, or nothing offered, is never "current".
         assert!(!installed_is_current(None, Some(1)));
         assert!(!installed_is_current(Some(1), None));
     }
@@ -777,7 +682,6 @@ mod tests {
         active.checked_at = Some(checked);
         assert_eq!(active.last_contact(), checked);
 
-        // The field round-trips through the pointer, and old pointers without it still load.
         write_active_pointer(&directory.path().join("ClamAV"), &active).unwrap();
         let reloaded = active_database(directory.path()).unwrap();
         assert_eq!(reloaded.checked_at, Some(checked));
@@ -822,7 +726,6 @@ mod tests {
     fn a_recorded_cooldown_keeps_the_current_definitions_without_contacting_the_mirror() {
         let directory = tempfile::tempdir().unwrap();
         let mut active = store_with_generation(directory.path(), 1, &["main.info", "daily.info"]);
-        // Old enough that, without the cooldown, the mirror would be asked for new headers.
         active.activated_at = Utc::now() - chrono::Duration::hours(12);
         write_active_pointer(&directory.path().join("ClamAV"), &active).unwrap();
         let until = Utc::now() + chrono::Duration::hours(1);
@@ -832,12 +735,10 @@ mod tests {
         )
         .unwrap();
 
-        // A non-HTTPS fallback fails before any request, so neither mirror is contacted.
         let fallback = "http://fallback.invalid";
         let kept = download_databases_with_fallback(directory.path(), fallback).unwrap();
         assert_eq!(kept.generation, 1);
 
-        // With no definitions at all, blackshard's copy is tried, and both failures reported.
         fs::remove_file(directory.path().join("ClamAV").join(ACTIVE_POINTER)).unwrap();
         let error = download_databases_with_fallback(directory.path(), fallback)
             .unwrap_err()
@@ -846,10 +747,6 @@ mod tests {
         assert!(error.contains("fallback.invalid"), "{error}");
     }
 
-    /// Fetches, verifies and unpacks the real containers from blackshard's copy: about 110 MB from
-    /// the live mirror, so it is built only when asked for. Run it with
-    /// `cargo test --lib --features live-mirror-tests fallback_mirror` after changing the mirror
-    /// or the downloader.
     #[test]
     #[cfg(feature = "live-mirror-tests")]
     fn the_fallback_mirror_serves_verifiable_definitions() {

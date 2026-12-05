@@ -1,9 +1,3 @@
-//! Logging for the service, which has no console: everything sent to stderr is discarded.
-//!
-//! Lines go to `State\logs\service.log`, readable by administrators only, since log lines name
-//! files from every profile. The file is capped at `MAX_LOG_BYTES`; the previous one is kept as
-//! `service.log.1`, so at most twice that is ever on disk.
-
 use chrono::Utc;
 use log::{LevelFilter, Log, Metadata, Record};
 use std::fs::{self, File, OpenOptions};
@@ -80,7 +74,6 @@ impl Log for FileLogger {
             record.target(),
             record.args()
         );
-        // Nowhere left to report a failure to write the log.
         let _ = self.write_line(&line);
     }
 
@@ -96,18 +89,15 @@ impl Log for FileLogger {
     }
 }
 
-/// The service's log file.
 pub fn default_path() -> PathBuf {
     crate::paths::state_dir().join("logs").join("service.log")
 }
 
-/// Sends `log` output to `path`, and panics there too, for the life of the process.
 pub fn init(path: PathBuf) -> Result<(), log::SetLoggerError> {
     let logger: &'static FileLogger = Box::leak(Box::new(FileLogger::new(path, LevelFilter::Info)));
     log::set_logger(logger)?;
     log::set_max_level(LevelFilter::Info);
 
-    // A panic on a worker thread used to vanish with stderr; the thread just stopped.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();

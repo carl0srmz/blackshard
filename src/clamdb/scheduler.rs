@@ -7,14 +7,6 @@ use std::time::Duration;
 
 use super::downloader;
 
-/// Keeps the ClamAV definitions current in the background.
-///
-/// The first check runs at once, so the service can start on whatever it already has instead of
-/// waiting for the mirror. After that it checks every four hours, or every fifteen minutes while
-/// the machine has no definitions at all. A generation is only passed on when it differs from the
-/// last one seen, since each hand-off makes the service reload every signature and discard its
-/// verdict cache. A failed check is passed on too, since a service's log goes nowhere and the
-/// health file is the only place it can be seen.
 pub fn start_scheduler(
     program_data: PathBuf,
 ) -> Receiver<Result<downloader::ActiveDatabase, String>> {
@@ -35,10 +27,6 @@ pub fn start_scheduler(
             }
             first = false;
 
-            // `send` waits for the service to take the previous result, which it does on every
-            // tick. `try_send` dropped a new generation whenever an earlier result was still
-            // queued, and the generation was never offered again. It fails only once the
-            // service has gone, which ends this thread.
             let delivered = match downloader::download_databases(&program_data) {
                 Ok(active) if Some(active.generation) != last_generation => {
                     info!(
@@ -65,8 +53,6 @@ pub fn start_scheduler(
     receiver
 }
 
-/// The wait before the next check, with a sixteenth of it as jitter either way so that machines
-/// started together do not reach the mirror together.
 fn next_check_delay(has_definitions: bool) -> Duration {
     let base: u64 = if has_definitions {
         4 * 60 * 60

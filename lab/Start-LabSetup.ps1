@@ -1,18 +1,4 @@
 #Requires -RunAsAdministrator
-<#
-.SYNOPSIS
-  Hands-off version of Setup-Lab.ps1: start it once in an admin PowerShell and walk away.
-
-  1. Waits until the Windows ISO has finished downloading (no .part/.crdownload left, size stable).
-  2. Runs Setup-Lab.ps1.
-  3. If Hyper-V had to be enabled: registers a one-time task that runs this script again, elevated,
-     when you next sign in, and (with -RestartAutomatically) restarts Windows after a 5-minute
-     warning. `shutdown /a` cancels that restart.
-  Log: lab\state\setup-*.log
-
-.EXAMPLE
-  .\Start-LabSetup.ps1 -WindowsIso $HOME\Downloads\Win10_22H2_English_x64.iso -RestartAutomatically
-#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$WindowsIso,
@@ -29,10 +15,8 @@ New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 Start-Transcript -Path (Join-Path $stateDir "setup-$(Get-Date -Format 'yyyyMMdd-HHmmss').log") | Out-Null
 
 try {
-    # This run may be the resume after a restart: the one-time task has done its job.
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 
-    # --- 1. Wait for the download ---
     $WindowsIso = [IO.Path]::GetFullPath($WindowsIso)
     $folder = Split-Path $WindowsIso -Parent
     $stem = [IO.Path]::GetFileNameWithoutExtension($WindowsIso)
@@ -55,13 +39,11 @@ try {
     }
     Write-Host "[+] ISO ready: $WindowsIso ($([math]::Round($lastSize / 1GB, 2)) GB)" -ForegroundColor Green
 
-    # --- 2. Set up ---
     $params = @{ WindowsIso = $WindowsIso; Edition = $Edition }
     if ($Build) { $params.Build = $true }
     if ($DistPath) { $params.DistPath = $DistPath }
     & (Join-Path $PSScriptRoot 'Setup-Lab.ps1') @params
 
-    # --- 3. Hyper-V just got enabled: resume after the restart ---
     $state = (Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All).State
     if ($state -ne 'Enabled' -or -not (Get-Module -ListAvailable -Name Hyper-V)) {
         $arguments = @('-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-WindowsIso', "`"$WindowsIso`"", '-Edition', "`"$Edition`"")

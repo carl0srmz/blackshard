@@ -1,9 +1,3 @@
-//! The logical expression of a ClamAV `.ldb` signature: `0&1&(2|3)`, `0>5`, `(0|1|2)>3,2`.
-//!
-//! Each number names a sub-signature; the expression says which of them must have matched, and
-//! how many times. `&` and `|` are never mixed without parentheses: ClamAV's reading of that is
-//! not worth guessing at, so such an expression is not understood and its signature is skipped.
-
 const MAX_EXPRESSION_BYTES: usize = 512;
 const MAX_SUBSIGNATURES: usize = 64;
 const MAX_DEPTH: usize = 16;
@@ -27,9 +21,7 @@ impl Compare {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
-    /// The sub-signature matched at least once.
     Seen(usize),
-    /// The sub-signature matched a number of times that compares so against the limit.
     Count {
         sub: usize,
         compare: Compare,
@@ -37,8 +29,6 @@ pub enum Expr {
     },
     All(Vec<Expr>),
     Any(Vec<Expr>),
-    /// The matches of all of `subs` added together, and optionally how many of them matched at
-    /// all, compared against limits.
     Total {
         subs: Vec<usize>,
         compare: Compare,
@@ -60,7 +50,6 @@ impl Expr {
         (parser.at == parser.bytes.len()).then_some(expression)
     }
 
-    /// Every sub-signature the expression refers to.
     pub fn subsignatures(&self, into: &mut Vec<usize>) {
         match self {
             Self::Seen(sub) | Self::Count { sub, .. } => into.push(*sub),
@@ -73,7 +62,6 @@ impl Expr {
         }
     }
 
-    /// Whether `counts` (how often each sub-signature matched) satisfies the expression.
     pub fn holds(&self, counts: &[u32]) -> bool {
         let count = |sub: usize| counts.get(sub).copied().unwrap_or(0);
         match self {
@@ -100,8 +88,6 @@ impl Expr {
         }
     }
 
-    /// The count of sub-signature `slot` from which the expression's answer no longer changes as
-    /// it grows (0 if the expression does not use it): it need not be counted any further.
     pub fn count_cap(&self, slot: usize) -> u32 {
         match self {
             Self::Seen(sub) => u32::from(*sub == slot),
@@ -112,7 +98,6 @@ impl Expr {
                 .map(|item| item.count_cap(slot))
                 .max()
                 .unwrap_or(0),
-            // How many of the sub-signatures matched at all only asks for one match of each.
             Self::Total { subs, limit, .. } if subs.contains(&slot) => {
                 limit.saturating_add(1).max(1)
             }
@@ -120,8 +105,6 @@ impl Expr {
         }
     }
 
-    /// Whether the expression holds, as far as `count` knows: `None` for a sub-signature whose
-    /// count is not known yet. `None` back if the answer depends on one.
     pub fn holds_known(&self, count: &dyn Fn(usize) -> Option<u32>) -> Option<bool> {
         match self {
             Self::Seen(sub) => count(*sub).map(|seen| seen > 0),
@@ -166,9 +149,6 @@ impl Expr {
         }
     }
 
-    /// How many fixed bytes a file must contain for this to hold, given `fixed[sub]` for each
-    /// sub-signature: the weakest way of satisfying it. Anything that holds without a match, or
-    /// that asks for few, counts for nothing.
     pub fn required_bytes(&self, fixed: &[usize]) -> usize {
         let of = |sub: usize| fixed.get(sub).copied().unwrap_or(0);
         match self {
@@ -222,7 +202,6 @@ impl Parser<'_> {
             .ok()
     }
 
-    /// Atoms joined by `&` or by `|`, but not both.
     fn expression(&mut self, depth: usize) -> Option<Expr> {
         if depth > MAX_DEPTH {
             return None;
@@ -274,7 +253,6 @@ impl Parser<'_> {
         }
         match self.comparison()? {
             None => Some(Expr::Seen(sub)),
-            // A single sub-signature has no "different ones" to count.
             Some((_, _, Some(_))) => None,
             Some((compare, limit, None)) => Some(Expr::Count {
                 sub,
@@ -284,8 +262,6 @@ impl Parser<'_> {
         }
     }
 
-    /// An optional `>n`, `<n` or `=n`, with `,m` after it for a group. `None` is a malformed
-    /// comparison; `Some(None)` is no comparison at all.
     #[allow(clippy::type_complexity)]
     fn comparison(&mut self) -> Option<Option<(Compare, u32, Option<u32>)>> {
         let compare = match self.peek() {
@@ -331,7 +307,6 @@ mod tests {
         assert!(holds("0=0&1", &[0, 1]));
         assert!(!holds("0=0&1", &[1, 1]));
         assert!(holds("0<2", &[1]));
-        // Three matches between two sub-signatures, both of which matched.
         assert!(holds("(0|1)>2,2", &[2, 1]));
         assert!(!holds("(0|1)>2,2", &[3, 0]));
         assert!(holds("(0|1|2)>2", &[3, 0, 0]));
@@ -383,7 +358,6 @@ mod tests {
 
     #[test]
     fn an_answer_is_known_once_no_unknown_count_can_change_it() {
-        // Sub-signature 1 is not counted yet.
         let known = |text: &str, counts: [u32; 3]| {
             Expr::parse(text)
                 .unwrap()

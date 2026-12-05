@@ -1,22 +1,9 @@
-//! Decoy documents that only ransomware touches.
-//!
-//! The ransomware heuristic counts how many documents a program changes; a slow or intermittent
-//! encryptor (Play, Royal) can stay under any count. A decoy no person opens does not have that
-//! weakness: the first time a program that is not signed by a trusted publisher writes, renames
-//! or deletes one, it is convicted.
-//!
-//! Each machine gets its own decoy names, random and kept in the administrator-only `State`
-//! folder, so malware cannot learn a fixed list and skip them. They are hidden, sit where
-//! ransomware starts (each user's Documents and Pictures) and are named to sort first.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 static DECOYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-/// A decoy file name from 32 random bits: it sorts before ordinary names and reads like an
-/// ordinary document.
 pub fn decoy_name(random: u32, index: usize) -> String {
     const STEMS: [&str; 4] = [
         "budget summary",
@@ -38,7 +25,6 @@ fn key(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// Whether `path` is one of this machine's decoys.
 pub fn is_decoy(path: &Path) -> bool {
     DECOYS
         .lock()
@@ -54,9 +40,6 @@ fn remember(paths: &[PathBuf]) {
         Some(paths.iter().map(|path| key(path)).collect());
 }
 
-/// Puts this machine's decoys in place in each user's Documents and Pictures, creating names the
-/// first time and recreating any that were removed. Called when the service starts and now and
-/// then after.
 #[cfg(windows)]
 pub fn plant() {
     use std::os::windows::fs::OpenOptionsExt;

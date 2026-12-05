@@ -16,10 +16,7 @@ use walkdir::{DirEntry, WalkDir};
 
 const MAX_VISIBLE_FINDINGS: usize = 250;
 
-/// Work that runs once the files are scanned and before the scan reports itself finished, whatever
-/// its outcome. Returns a line for each thing it repaired.
 pub type FinishStep = Box<dyn FnOnce() -> Vec<String> + Send>;
-/// Work that runs on the scan's own thread before any file is looked at.
 pub type PrepareStep = Box<dyn FnOnce() + Send>;
 
 #[derive(Debug, Clone)]
@@ -27,7 +24,6 @@ pub enum ScanKind {
     Quick,
     Full,
     Custom(Vec<PathBuf>),
-    /// Roots that take a while to find, worked out on the scan's own thread.
     Deferred(DeferredRoots),
 }
 
@@ -41,11 +37,6 @@ impl ScanKind {
     }
 }
 
-/// Finds a scan's roots when the scan starts rather than when it is asked for.
-///
-/// Listing every running program and every DLL loaded into them took longer than the control
-/// pipe's three-second answer on a busy machine, so the hunt that ends a pause was reported as
-/// failing to start while it went on to run anyway.
 #[derive(Clone)]
 pub struct DeferredRoots(Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>);
 
@@ -99,12 +90,10 @@ pub struct ScanProgress {
     pub malicious_files: u64,
     pub quarantined_files: u64,
     pub errors: u64,
-    /// Files whose contents this engine had found clean before, not analysed again.
     pub remembered_files: u64,
     pub findings: VecDeque<ScanFinding>,
     pub elapsed: Duration,
     pub failure: Option<String>,
-    /// What the finishing step repaired, one line each.
     pub repairs: Vec<String>,
 }
 
@@ -166,8 +155,6 @@ impl ScanJob {
         )
     }
 
-    /// Like [`ScanJob::start`], with `prepare` run first on the scan's thread, so the caller is
-    /// not kept waiting, and `finish` run after the files are scanned.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_steps(
         kind: ScanKind,
@@ -204,7 +191,6 @@ impl ScanJob {
     }
 
     pub fn snapshot(&self) -> ScanProgress {
-        // A panic elsewhere while holding the lock leaves progress that is still worth showing.
         lock_progress(&self.progress).clone()
     }
 
@@ -225,10 +211,6 @@ impl ScanJob {
         }
     }
 
-    /// Blocks until the scan worker has finished and returns its final progress.
-    ///
-    /// Callers that need a settled result should prefer this over polling `snapshot`, which makes
-    /// the outcome depend on how quickly the machine happens to get through the queue.
     pub fn join(&mut self) -> ScanProgress {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -318,7 +300,6 @@ fn run_scan(
         let _ = worker.join();
     }
 
-    // Outside the progress lock: repairs take a while, and the UI keeps polling meanwhile.
     let repairs = finish();
     let was_cancelled = cancelled.load(Ordering::Acquire);
     let mut current = lock_progress(&progress);
@@ -454,7 +435,6 @@ fn scan_worker(
     progress: Arc<Mutex<ScanProgress>>,
     cancelled: Arc<AtomicBool>,
 ) {
-    // Real-time checks have a deadline and a scan does not: see crate::scan_priority.
     crate::scan_priority::lower_current_thread_priority();
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -477,8 +457,6 @@ fn scan_worker(
             current.current_path = Some(path.clone());
         }
         crate::scan_priority::yield_to_realtime();
-        // A repeat scan reads and hashes every file, but analyses only contents it has not found
-        // clean before: see crate::clean_digests.
         let report = engine.scan_path_remembering(&path, crate::clean_digests::shared());
         let mut quarantine_record = None;
         let mut action_error = None;
@@ -588,8 +566,6 @@ fn scan_roots(kind: &ScanKind, settings: &Settings) -> Result<Vec<PathBuf>, Stri
         ScanKind::Custom(paths) => paths.clone(),
         ScanKind::Deferred(roots) => roots.find(),
     };
-    // Canonical roots give every path found under them its final form, which is what
-    // `Settings::is_excluded` compares against.
     let mut roots = roots
         .into_iter()
         .filter_map(|path| fs::canonicalize(path).ok())
@@ -600,8 +576,6 @@ fn scan_roots(kind: &ScanKind, settings: &Settings) -> Result<Vec<PathBuf>, Stri
     Ok(roots)
 }
 
-/// `\\?\C:\x` back to `C:\x`, so canonical roots still compare equal to ordinary paths such as
-/// the quarantine root. UNC and device paths keep their prefix.
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     match path.to_string_lossy().strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),

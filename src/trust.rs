@@ -33,35 +33,22 @@ pub fn verify_file(path: &Path) -> AuthenticodeStatus {
     platform::verify_file(path)
 }
 
-/// Whether Microsoft itself signed the open file, directly (Defender's engine) or through one of
-/// Windows' security catalogs (most of System32). Any other publisher's signature does not count,
-/// because anyone can buy a code-signing certificate and most adware carries one; nor do drivers
-/// Microsoft only countersigned for their makers. The open handle is hashed, not the path, so the
-/// file judged is the file that was scanned.
 pub fn microsoft_signed(file: &std::fs::File) -> bool {
     platform::microsoft_signed(file)
 }
 
-/// Who signed a file, as the chain WinVerifyTrust verified says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Signer {
-    /// The signing certificate's common name.
     pub name: String,
-    /// SHA-1 thumbprint of the root certificate the chain ends at.
     pub root_sha1: [u8; 20],
 }
 
-/// Microsoft's code-signing roots: Root Certificate Authority 2010, 2011, and the 2001 one.
 const MICROSOFT_ROOTS: [&str; 3] = [
     "3b1efd3a66ea28b16697394703a72ca340a05bd5",
     "8f43288ad272f3103b6fb1428485ea3014c0bcfe",
     "cdd4eeae6000ac7f40c3802c171e30148030c072",
 ];
 
-/// The names Microsoft signs its own code under. Drivers that third parties put through
-/// Microsoft's signing programme chain to the same roots as "Microsoft Windows Hardware
-/// Compatibility Publisher" or "Microsoft Windows Third Party Component CA", and are not
-/// Microsoft's own, so they are not on this list.
 const MICROSOFT_SIGNERS: [&str; 3] = [
     "Microsoft Windows",
     "Microsoft Corporation",
@@ -75,19 +62,12 @@ impl Signer {
     }
 }
 
-/// How long a trusted result is reused for an unchanged file.
 const TRUSTED_CACHE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const TRUSTED_CACHE_CAPACITY: usize = 64;
 
 type TrustedCache = HashMap<(PathBuf, u64, Option<SystemTime>), (Instant, AuthenticodeStatus)>;
 static TRUSTED: Mutex<Option<TrustedCache>> = Mutex::new(None);
 
-/// [`verify_file`], reusing a trusted result for a file whose size and modification time have not
-/// changed in the last ten minutes.
-///
-/// Every IPC connection checked both the client and the service, and the UI connects four times a
-/// second while a scan runs. Only trusted results are kept, so an unsigned or tampered file is
-/// always checked afresh, and replacing a trusted one changes its size or time.
 pub fn verify_file_cached(path: &Path) -> AuthenticodeStatus {
     let key = match std::fs::metadata(path) {
         Ok(metadata) => (path.to_path_buf(), metadata.len(), metadata.modified().ok()),
@@ -158,7 +138,6 @@ mod platform {
         data4: [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
     };
 
-    /// `DRIVER_ACTION_VERIFY`: the subsystem Windows' own catalogs are registered under.
     const DRIVER_ACTION_VERIFY: Guid = Guid {
         data1: 0xf750_e6c3,
         data2: 0x38ee,
@@ -202,7 +181,6 @@ mod platform {
         ui_choice: Dword,
         revocation_checks: Dword,
         union_choice: Dword,
-        /// A `WintrustFileInfo` or a `WintrustCatalogInfo`, as `union_choice` says.
         subject: *mut c_void,
         state_action: Dword,
         state_data: Handle,
@@ -249,9 +227,6 @@ mod platform {
         fn CryptCATAdminReleaseContext(admin: Handle, flags: Dword) -> i32;
     }
 
-    /// Runs WinVerifyTrust on `subject`, checking revocation against what Windows has cached.
-    /// When the cache has nothing to say, the chain alone decides: an unknown revocation status
-    /// is not a revocation, and treating it as one would distrust most of the machine offline.
     fn call_winverifytrust(union_choice: Dword, subject: *mut c_void) -> Long {
         let run = |revocation_checks: Dword| {
             let mut trust_data = WintrustData {
@@ -285,17 +260,12 @@ mod platform {
         }
     }
 
-    /// Most of Windows' own binaries carry no signature of their own: they are signed through a
-    /// security catalog. Without this they all read as unsigned, and PowerShell or the shell would
-    /// be judged like a dropped program. Tries the SHA-256 catalogs, then the older SHA-1 ones.
     fn verify_catalog(wide_path: &[u16], file: &File) -> Option<AuthenticodeStatus> {
         with_catalog_member(wide_path, file, &mut |subject| {
             map_winverifytrust_status(call_winverifytrust(WTD_CHOICE_CATALOG, subject))
         })
     }
 
-    /// Finds the security catalog that lists `file` and runs `check` on it as a WinVerifyTrust
-    /// catalog subject. The SHA-256 catalogs are tried first, then the older SHA-1 ones.
     fn with_catalog_member<R>(
         wide_path: &[u16],
         file: &File,
@@ -329,7 +299,6 @@ mod platform {
         }
         let status = (|| {
             let mut size: Dword = 0;
-            // The first call only reports the hash size.
             unsafe {
                 CryptCATAdminCalcHashFromFileHandle2(admin, handle, &mut size, ptr::null_mut(), 0)
             };
@@ -418,9 +387,6 @@ mod platform {
         verify_catalog(&wide_path, &file).unwrap_or(embedded)
     }
 
-    /// WinVerifyTrust on `subject`, keeping its state long enough to read who signed it: the
-    /// signer's name and its root's SHA-1 thumbprint, from the chain WinVerifyTrust itself built
-    /// and checked. `None` unless the signature verifies.
     fn verified_signer(union_choice: Dword, subject: *mut c_void) -> Option<super::Signer> {
         let run = |revocation_checks: Dword| {
             let mut trust_data = WintrustData {
@@ -450,7 +416,6 @@ mod platform {
             } else {
                 None
             };
-            // The state holds the chain open until it is closed.
             trust_data.state_action = WTD_STATEACTION_CLOSE;
             unsafe {
                 WinVerifyTrust(
@@ -469,7 +434,6 @@ mod platform {
         }
     }
 
-    /// The first signer's name and root thumbprint out of a verified WinVerifyTrust state.
     unsafe fn read_signer(state: Handle) -> Option<super::Signer> {
         use windows_sys::Win32::Security::Cryptography::{
             CertGetCertificateContextProperty, CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
@@ -556,7 +520,6 @@ mod platform {
         }
         wide_path.truncate(written as usize);
         wide_path.push(0);
-        // The scan read this handle to its end, and the hashes read it from where it is.
         let rewind = || {
             let mut reader = file;
             reader.seek(SeekFrom::Start(0)).is_ok()
@@ -564,8 +527,6 @@ mod platform {
         if !rewind() {
             return false;
         }
-        // Signed directly, like Defender's engine, or through one of Windows' catalogs, like
-        // most of System32.
         let mut file_info = WintrustFileInfo {
             cb_struct: std::mem::size_of::<WintrustFileInfo>() as Dword,
             file_path: wide_path.as_ptr(),
@@ -683,13 +644,11 @@ mod tests {
         };
         assert!(signer("Microsoft Windows", root_2010).is_microsofts_own());
         assert!(signer("Microsoft Corporation", root_2010).is_microsofts_own());
-        // Third-party drivers Microsoft signs for their makers chain to the same root.
         assert!(!signer(
             "Microsoft Windows Hardware Compatibility Publisher",
             root_2010
         )
         .is_microsofts_own());
-        // The right name under someone else's root is not Microsoft.
         assert!(!signer("Microsoft Windows", [7; 20]).is_microsofts_own());
     }
 

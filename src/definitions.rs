@@ -1048,11 +1048,6 @@ fn load_active_candidate(
             trusted_public_key,
         )
     };
-    // The expiry limits how long a bundle may be *installed*, so an attacker cannot hold a
-    // machine on a stale feed by replaying one. A bundle already installed and authenticated is
-    // another matter: once it expires, its signatures are still worth far more than the small
-    // built-in set, so an offline machine keeps using it (and reports it as expired) until a newer
-    // bundle arrives. Everything else is still checked: signature, sequence, size and digest.
     let verified = match verify_at(now) {
         Err(UpdateError::Expired { expired_at }) => {
             let just_before = expired_at - chrono::Duration::seconds(1);
@@ -1736,7 +1731,6 @@ mod tests {
         );
         let key = signing_key().verifying_key().to_bytes();
 
-        // Well past the 7-day expiry the test envelopes carry.
         let later = now() + chrono::Duration::days(30);
         let outcome = store.load_with_defaults(later, &key).unwrap();
         assert!(matches!(outcome.source, DefinitionSource::Current { .. }));

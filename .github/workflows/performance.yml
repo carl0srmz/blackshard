@@ -1,15 +1,5 @@
 name: performance
 
-# How fast blackshard scans, measured on every change to it.
-#
-# - Speed test: the service built from this change and from the commit it builds on scan the same
-#   corpus (tools/New-PerfCorpus.ps1), alternating runs on one runner. A change that scans more
-#   than 15% slower fails; the numbers land in the job summary either way.
-# - Auto-optimisation: on main, the change is also built with profile-guided optimisation, trained
-#   on that corpus (tools/Build-PgoService.ps1) exactly as the published build is. It must make the
-#   same detections as the plain build, and its speed-up is reported. Pull requests skip it: it
-#   adds two fat-LTO builds for a gain of a few percent.
-
 on:
   pull_request:
     paths:
@@ -56,11 +46,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Installs the release rust-toolchain.toml names, with its components and targets.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
 
       - name: Pick the commit to compare against
         id: baseline

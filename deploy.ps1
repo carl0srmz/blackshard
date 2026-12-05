@@ -1,7 +1,5 @@
 [CmdletBinding()]
 param(
-    # Rebuild the service with profile-guided optimisation, trained on a scan corpus. CI uses it
-    # for the published build; it adds two service builds, so local builds leave it off.
     [switch]$ProfileGuided
 )
 
@@ -39,9 +37,6 @@ try {
     $serviceBinary = Join-Path $PSScriptRoot "target\release\blackshard-service.exe"
 
     if ($ProfileGuided) {
-        # The optimised service only ships once it reaches the plain build's verdict on every file
-        # of the corpus. Any failure ships the plain build instead: an optimisation must never be
-        # what stops a release.
         try {
             $pgoRoot = Join-Path $PSScriptRoot "target\pgo"
             $corpus = Join-Path $pgoRoot "corpus"
@@ -107,8 +102,6 @@ try {
     Copy-Item -LiteralPath $amsiX64Binary -Destination (Join-Path $distributionDirectory "blackshard-amsi-x64.dll")
     Copy-Item -LiteralPath $amsiX86Binary -Destination (Join-Path $distributionDirectory "blackshard-amsi-x86.dll")
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "README.md") -Destination $distributionDirectory
-    # install.ps1 gives its Start menu and desktop shortcuts this icon, the same one the setup
-    # installer uses: blackshard-ui.exe carries no icon of its own.
     & (Join-Path $PSScriptRoot "tools\New-BlackshardIcon.ps1") `
         -OutputPath (Join-Path $distributionDirectory "blackshard.ico")
     $requiredArtifacts = @(

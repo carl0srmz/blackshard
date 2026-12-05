@@ -1,31 +1,9 @@
 #Requires -Version 5.1
 
-<#
-.SYNOPSIS
-Times one or more blackshard builds against the same corpus and compares them.
-
-.DESCRIPTION
-Each build runs `blackshard-service.exe --evaluate-corpus` several times. Runs alternate between
-builds, so drift on a shared CI machine (thermal throttling, a noisy neighbour, Defender waking up)
-lands on every build rather than one. The first round is a warm-up that fills the file cache and is
-discarded; the median of the rest is reported.
-
-With -Baseline, the first build is the reference and every other build is compared with it. With
--MaxRegressionPercent, the script fails when a candidate is slower than the baseline by more than
-that much, which is how CI stops a change that makes scanning slower.
-
-Builds of the same source (say a plain and a profile-guided build) must make the same detections;
-list them in -MustAgree and the script fails if an optimisation changed what blackshard detects.
-
-A Markdown summary goes to -SummaryPath (CI passes $GITHUB_STEP_SUMMARY) and the raw numbers to
--ReportPath as JSON.
-#>
-
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$CorpusDirectory,
-    # name=path pairs, e.g. "main=C:\base\blackshard-service.exe","change=.\target\release\blackshard-service.exe"
     [Parameter(Mandatory = $true)]
     [string[]]$Build,
     [int]$Rounds = 5,
@@ -39,7 +17,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# `powershell -File` hands an array over as one comma-separated string.
 $Build = @($Build | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $MustAgree = @($MustAgree | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $corpus = (Resolve-Path -LiteralPath $CorpusDirectory).Path
@@ -97,7 +74,6 @@ $results = foreach ($name in $builds.Keys) {
         P95Millis = [Math]::Round((Get-Median ($runs | ForEach-Object P95)), 2)
         P99Millis = [Math]::Round((Get-Median ($runs | ForEach-Object P99)), 2)
         Files = $runs[0].Files
-        # clean/suspicious/malicious/error. Must not differ between builds of the same source.
         Verdicts = $runs[0].Verdicts
     }
 }
@@ -125,8 +101,6 @@ $lines.Add(("{0} files in the corpus, median of {1} rounds after a warm-up." -f 
 $lines.Add('')
 $lines.Add('Verdicts (clean/suspicious/malicious/error): ' +
     (($results | ForEach-Object { "$($_.Build) $($_.Verdicts)" }) -join ', '))
-# Detections only: a file another process held open for a moment is an error in one run and clean
-# in the next, which says nothing about the build.
 $agreeing = @($results | Where-Object { $MustAgree -contains $_.Build })
 $disagree = @($agreeing | ForEach-Object { ($_.Verdicts -split '/')[1..2] -join '/' } | Select-Object -Unique).Count -gt 1
 

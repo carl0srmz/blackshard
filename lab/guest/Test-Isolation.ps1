@@ -1,8 +1,3 @@
-<#
-  Inside the VM. Proves what the VM can and can't reach right now. Run it after every network change.
-    Online:   internet OK; host and LAN BLOCKED
-    Isolated: everything BLOCKED
-#>
 Set-StrictMode -Version Latest
 $cfg = Get-Content C:\lab\lab-config.json -Raw | ConvertFrom-Json
 

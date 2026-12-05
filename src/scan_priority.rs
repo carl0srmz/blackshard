@@ -1,26 +1,10 @@
-//! Real-time checks come before on-demand scans.
-//!
-//! A real-time request is a program waiting on the driver, which gives up and lets the file through
-//! after 1.5 s for an open (longer for a process start). An on-demand scan, and above all the hunt
-//! after protection is paused, can keep every CPU busy for minutes; on a small machine the
-//! real-time workers then miss the driver's deadline, and files open unjudged. On a two-CPU VM one
-//! three-minute hunt cost 81 such checks.
-//!
-//! So on-demand scan workers run below normal priority, and before each file they wait, briefly,
-//! while any real-time request is between being taken from the driver and answered.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// The longest an on-demand scan worker holds back before one file. A steady stream of real-time
-/// requests then slows a scan down rather than stopping it.
 pub const MAX_YIELD: Duration = Duration::from_millis(100);
 
-/// Marks one real-time request as taken from the driver and not yet answered, until dropped. It
-/// travels with the request, so one dropped unanswered (a queue torn down on disconnect) is not
-/// counted as pending forever.
 #[derive(Debug)]
 pub struct RealtimeRequest(());
 
@@ -37,13 +21,10 @@ impl Drop for RealtimeRequest {
     }
 }
 
-/// How many real-time requests are pending.
 pub fn realtime_in_flight() -> usize {
     IN_FLIGHT.load(Ordering::Acquire)
 }
 
-/// Called by an on-demand scan worker before each file: waits while real-time requests are
-/// pending, for at most [`MAX_YIELD`]. Returns how long it waited.
 pub fn yield_to_realtime() -> Duration {
     let started = Instant::now();
     while realtime_in_flight() > 0 && started.elapsed() < MAX_YIELD {
@@ -52,22 +33,18 @@ pub fn yield_to_realtime() -> Duration {
     started.elapsed()
 }
 
-/// Runs the calling thread below normal priority, so the scheduler hands a busy CPU to a real-time
-/// worker first. Nothing changes while CPUs are free.
 pub fn lower_current_thread_priority() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
-        // SAFETY: the pseudo-handle for the current thread needs no closing and is always valid.
         unsafe {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
 }
 
-/// The counter is process-wide, so tests that make or count real-time requests take turns.
 #[cfg(test)]
 pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -99,9 +76,6 @@ mod tests {
         let waited = yield_to_realtime();
         answer.join().unwrap();
         let answered = receiver.recv().unwrap();
-        // It held back until the request was answered, or for its most, whichever came first.
-        // How soon after that it noticed depends on how busy the machine is, so that is only
-        // bounded loosely: a test run with builds alongside once took over 70 ms to wake it.
         assert!(waited >= Duration::from_millis(25), "waited {waited:?}");
         assert!(
             started + waited >= answered || waited >= MAX_YIELD,

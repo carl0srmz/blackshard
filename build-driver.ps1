@@ -1,8 +1,6 @@
 [CmdletBinding()]
 param(
     [switch]$NoNuGetFallback,
-    # Compile with MSVC code analysis (/analyze) as well, writing findings to the console. It
-    # builds nothing; run it to see what the analyzer reports about the driver.
     [switch]$Analyze
 )
 
@@ -134,8 +132,6 @@ if ($Analyze) {
     $analysisArguments = $compileArguments | Where-Object { $_ -ne "/WX" -and $_ -ne "/Fo:$object" }
     $analysisOutput = & $compiler @analysisArguments "/analyze" "/analyze:WX-" "/Fo:$object.analysis" 2>&1 | ForEach-Object { "$_" }
     $analysisOutput | ForEach-Object { Write-Host $_ }
-    # The WDK's own headers raise a fixed set of warnings; only findings in this driver's source
-    # count. C6320 is the documented way to guard a copy from a caller's buffer with SEH.
     $findings = @($analysisOutput | Where-Object {
         $_ -match 'blackshard_driver\.c\(\d+\)\s*: (warning|error) (C\d+)' -and $Matches[2] -ne 'C6320'
     })
@@ -154,8 +150,6 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $libraryDirectory = Join-Path $kitsRoot "Lib\$wdkVersion\km\x64"
-# /INTEGRITYCHECK makes Windows check the signature at load; ObRegisterCallbacks and the process
-# notification routine refuse to register for a driver linked without it.
 $linkArguments = @(
     "/nologo", "/MACHINE:X64", "/DRIVER", "/SUBSYSTEM:NATIVE", "/ENTRY:DriverEntry",
     "/NODEFAULTLIB", "/INTEGRITYCHECK",

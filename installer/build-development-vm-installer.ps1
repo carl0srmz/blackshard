@@ -11,9 +11,7 @@ param(
     [Parameter(Mandatory)]
     [string]$AmsiX86Path,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\target\development-installer"),
-    # Shown in Apps & features and stamped into the executable. Defaults to the Cargo version.
     [string]$Version,
-    # CI run number, used as the fourth part of the file version.
     [ValidateRange(0, 65535)]
     [int]$BuildNumber = 0
 )
@@ -167,8 +165,6 @@ $payload = [ordered]@{
     "blackshard.ico" = $iconPath
 }
 
-# The setup UI refuses to start unless every file it lists is embedded, so the two lists must
-# match exactly. A stale entry there once shipped an installer that failed on launch.
 $uiSourceText = Get-Content -LiteralPath $uiSource -Raw
 $listMatch = [regex]::Match($uiSourceText, '(?s)string\[\]\s+FileNames\s*=\s*\{(.*?)\};')
 if (-not $listMatch.Success) {

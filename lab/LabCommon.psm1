@@ -1,6 +1,5 @@
 Set-StrictMode -Version Latest
 
-# Everything the lab scripts share. Change values here, not in the scripts.
 $script:LabConfig = [ordered]@{
     VmName          = 'blackshard-film'
     VmRoot          = 'C:\HyperV\blackshard-film'
@@ -9,9 +8,7 @@ $script:LabConfig = [ordered]@{
     OsDiskBytes     = 80GB
     OutboxDiskBytes = 2GB
 
-    # VM-only switch: no host vNIC, no physical NIC. Samples run here.
     IsolatedSwitch  = 'blackshard-isolated'
-    # Internal switch + WinNAT: internet only (host and LAN are denied by port ACLs).
     OnlineSwitch    = 'blackshard-online'
     NatName         = 'blackshard-online-nat'
     NatPrefix       = '10.213.0.0/24'
@@ -20,7 +17,6 @@ $script:LabConfig = [ordered]@{
     PrefixLength    = 24
     GuestDns        = @('1.1.1.1', '9.9.9.9')
 
-    # Addresses the VM may never reach, enforced on the Hyper-V switch port (outside the guest).
     DeniedRemoteRanges = @(
         '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
         '100.64.0.0/10', '224.0.0.0/4', '255.255.255.255/32'
@@ -43,11 +39,6 @@ function Get-LabStateDir {
     $script:StateDir
 }
 
-# (Re)applies the switch-port ACLs: deny every private/link-local/multicast range, except the NAT
-# gateway itself. Hyper-V port ACLs also filter ARP, so without that one /32 allow the 10/8 deny
-# stops the VM from resolving its gateway and nothing leaves at all. Traffic to the gateway
-# address is the host itself, which the host firewall rules block (all inbound on that adapter).
-# Idempotent: clears whatever ACLs the adapter had first.
 function Set-LabPortAcl {
     param([Parameter(Mandatory)]$VMNetworkAdapter)
     $c = Get-LabConfig
@@ -77,8 +68,6 @@ function Assert-LabHyperV {
     }
 }
 
-# Builds a read-only data ISO from a folder with IMAPI2 (ships with Windows, no ADK needed).
-# The ISO is the only way files go INTO the VM: one-way, read-only, no shared folders.
 function New-LabIsoFile {
     param(
         [Parameter(Mandatory)][string]$SourceDirectory,
@@ -113,8 +102,8 @@ namespace BlackshardLab {
 '@
     }
     $image = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
-    $image.ChooseImageDefaultsForMediaType(13)   # IMAPI_MEDIA_TYPE_DISK: no size cap
-    $image.FileSystemsToCreate = 7               # ISO9660 + Joliet + UDF
+    $image.ChooseImageDefaultsForMediaType(13)
+    $image.FileSystemsToCreate = 7
     $image.VolumeName = $VolumeName
     $image.Root.AddTree((Resolve-Path -LiteralPath $SourceDirectory).Path, $false)
     $result = $image.CreateResultImage()
@@ -123,16 +112,13 @@ namespace BlackshardLab {
     Get-Item -LiteralPath $Path
 }
 
-# Stages the guest payload (unattend, guest scripts, config, optional dist\) and packs it as an ISO.
 function New-LabPayload {
     param(
         [string]$DistPath,
-        [string]$UnattendXml   # only on first build; later builds keep it out of the payload
+        [string]$UnattendXml
     )
     $config = Get-LabConfig
     $state = Get-LabStateDir
-    # A fresh folder each time: an antivirus on the host often still has a just-copied program
-    # open when the ISO is done, so an earlier staging folder may not have gone away yet.
     Get-ChildItem -LiteralPath $state -Directory -Filter 'payload-staging*' -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-LabStagingFolder $_.FullName }
     $staging = Join-Path $state "payload-staging-$(Get-Date -Format 'yyyyMMddHHmmss')"
@@ -146,7 +132,6 @@ function New-LabPayload {
         Set-Content -LiteralPath (Join-Path $staging 'autounattend.xml') -Value $UnattendXml -Encoding UTF8
     }
 
-    # Host addresses the guest isolation test should NOT be able to reach.
     $probe = @(
         Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } |
             ForEach-Object { $_.IPv4Address.IPAddress; $_.IPv4DefaultGateway.NextHop }
@@ -175,8 +160,6 @@ function New-LabPayload {
     $iso
 }
 
-# Best effort, with a few retries: the ISO is already built, and whatever is left is removed the
-# next time a payload is staged.
 function Remove-LabStagingFolder([string]$Path) {
     foreach ($attempt in 1..5) {
         try {

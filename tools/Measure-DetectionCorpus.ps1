@@ -7,7 +7,6 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ReportPath,
     [string]$blackshardPath = (Join-Path $PSScriptRoot '..\target\release\blackshard-service.exe'),
-    # The unpacked ClamAV databases to evaluate with, on top of the built-in rules.
     [string]$SignaturesPath
 )
 

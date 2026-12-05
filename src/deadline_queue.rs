@@ -1,30 +1,10 @@
-//! The queue real-time requests wait in for a worker, ordered by when the driver stops waiting.
-//!
-//! The driver waits a different time for each kind of request: 1.5 s for an open, 5 s for a
-//! protected write, 10 s for a process start and 30 s for an execution (`blackshard_driver.c`).
-//! A first-come queue made an open that arrived behind a burst of executions wait for all of them,
-//! though they had many seconds to spare and the open had a second and a half: starting one
-//! program maps dozens of DLLs. So requests are taken earliest deadline first.
-//!
-//! A request whose deadline has passed is still answered, because its verdict is cached and a
-//! detection is acted on, but only after every request that can still be answered in time. Under
-//! load, earliest deadline first would otherwise spend the workers on requests the driver has
-//! already let through, and every request behind them would miss its deadline as well. For the
-//! same reason a full queue makes room for a request that can still be answered in time by
-//! dropping the one longest past its deadline: in a flood, stale requests would otherwise fill the
-//! queue and turn away the fresh ones, which the driver is still waiting on. A dropped request
-//! costs only its scan: the driver let it through already, its verdict was never cached, so the
-//! file is scanned at its next open.
-
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
-/// Why an item was not queued; it is handed back.
 pub enum Refused<T> {
     Full(T),
-    /// Every consumer is gone, as when the workers stopped.
     Closed(T),
 }
 
@@ -37,24 +17,17 @@ impl<T> std::fmt::Debug for Refused<T> {
     }
 }
 
-/// A bounded queue several workers take from, earliest deadline first, expired items last.
 pub struct DeadlineQueue<T> {
     state: Mutex<State<T>>,
-    /// Signalled when an item arrives or the queue closes.
     filled: Condvar,
     capacity: usize,
 }
 
 struct State<T> {
-    /// Items whose deadline had not passed when last looked at, soonest first; ties in the order
-    /// they came.
     live: BinaryHeap<Reverse<Waiting<T>>>,
-    /// Items found past their deadline, in the order they were found.
     expired: VecDeque<T>,
-    /// Numbers the items in the order they come.
     arrivals: u64,
     consumers: usize,
-    /// No more items will come.
     closed: bool,
 }
 
@@ -89,7 +62,6 @@ impl<T> State<T> {
         self.live.len() + self.expired.len()
     }
 
-    /// Moves the items whose deadline has passed by `now` to the expired ones, soonest first.
     fn expire(&mut self, now: Instant) {
         while let Some(Reverse(soonest)) = self.live.peek() {
             if soonest.deadline > now {
@@ -102,7 +74,6 @@ impl<T> State<T> {
         }
     }
 
-    /// The live item with the soonest deadline, or else the one longest expired.
     fn take(&mut self, now: Instant) -> Option<T> {
         self.expire(now);
         match self.live.pop() {
@@ -111,9 +82,6 @@ impl<T> State<T> {
         }
     }
 
-    /// Queues `item`, making room if the queue holds `capacity` items already by dropping the one
-    /// longest expired, but only for an item that is itself still live. Returns what was dropped,
-    /// or hands the item back if there was no room.
     fn admit(
         &mut self,
         item: T,
@@ -164,7 +132,6 @@ impl<T> DeadlineQueue<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A handle to take items with. The queue refuses items once every handle is dropped.
     pub fn consumer(self: &Arc<Self>) -> Consumer<T> {
         self.lock().consumers += 1;
         Consumer {
@@ -172,10 +139,6 @@ impl<T> DeadlineQueue<T> {
         }
     }
 
-    /// Queues `item`, to be answered by `deadline`. In a full queue, an item that is still live
-    /// takes the place of the one longest expired, which is returned for the caller to drop and
-    /// count. Hands the item back if the queue is full of live items (or it is expired itself), or
-    /// if no one is left to take it.
     pub fn try_push(&self, item: T, deadline: Instant) -> Result<Option<T>, Refused<T>> {
         let mut state = self.lock();
         if state.consumers == 0 || state.closed {
@@ -189,7 +152,6 @@ impl<T> DeadlineQueue<T> {
         Ok(dropped)
     }
 
-    /// No more items will come: consumers take what is left, then are told the queue is done.
     pub fn close(&self) {
         self.lock().closed = true;
         self.filled.notify_all();
@@ -204,13 +166,11 @@ impl<T> DeadlineQueue<T> {
     }
 }
 
-/// Takes items from a [`DeadlineQueue`].
 pub struct Consumer<T> {
     queue: Arc<DeadlineQueue<T>>,
 }
 
 impl<T> Consumer<T> {
-    /// The next item, waiting for one to come. `None` once the queue is closed and empty.
     pub fn take(&self) -> Option<T> {
         let mut state = self.queue.lock();
         loop {
@@ -286,13 +246,9 @@ mod tests {
         push(&mut queue, "live", at(5_000));
         let now = at(1_000);
         let order: Vec<_> = std::iter::from_fn(|| queue.take(now)).collect();
-        // The expired ones, longest expired first, once nothing live is left.
         assert_eq!(order, ["live", "staler", "stale"]);
     }
 
-    /// Plays requests through `workers` workers that take them as `take` says: each is `(arrives,
-    /// driver wait, scan time)` in milliseconds. Returns how many were answered after their
-    /// driver wait ran out.
     fn missed(
         requests: &[(u64, u64, u64)],
         workers: usize,
@@ -305,7 +261,6 @@ mod tests {
         let mut free_at = vec![0u64; workers];
         let mut missed = 0;
         loop {
-            // The next worker to be free takes the next request once one has come.
             let (worker, &free) = free_at
                 .iter()
                 .enumerate()
@@ -349,8 +304,6 @@ mod tests {
 
     #[test]
     fn opens_behind_a_program_start_are_answered_in_time() {
-        // A program start maps 40 DLLs (30 s each, 150 ms to scan) while 40 files are opened
-        // (1.5 s each, 20 ms to scan), on two workers.
         let mut requests: Vec<(u64, u64, u64)> = (0..40).map(|_| (0, 30_000, 150)).collect();
         requests.extend((0..40).map(|index| (10 + index, 1_500, 20)));
         let fifo = missed(&requests, 2, first_come);
@@ -361,8 +314,6 @@ mod tests {
 
     #[test]
     fn an_overload_does_not_make_every_later_request_late_too() {
-        // 150 opens at once, then one every 20 ms for three seconds; each takes 30 ms on one of
-        // two workers. Answering the ones the driver gave up on first makes the newer ones late.
         let mut requests: Vec<(u64, u64, u64)> = (0..150).map(|_| (0, 1_500, 30)).collect();
         requests.extend((0..150).map(|index| (index * 20, 1_500, 30)));
         let fifo = missed(&requests, 2, first_come);
@@ -391,7 +342,6 @@ mod tests {
         queue.try_push(3, far).unwrap();
         queue.close();
         assert_eq!(taker.join().unwrap(), [1, 2, 3]);
-        // The consumer is gone: nothing more is taken in.
         assert!(matches!(queue.try_push(4, far), Err(Refused::Closed(4))));
     }
 
@@ -416,12 +366,9 @@ mod tests {
         push(&mut queue, "stale", at(10));
         push(&mut queue, "staler", at(5));
         let now = at(100);
-        // The one longest past its deadline makes room.
         assert_eq!(queue.admit("live", at(1_000), 2, now), Ok(Some("staler")));
         assert_eq!(queue.len(), 2);
-        // Full of one stale and one live item: the stale one goes next.
         assert_eq!(queue.admit("fresh", at(2_000), 2, now), Ok(Some("stale")));
-        // Full of live items, a live one is turned away, and so is an expired one.
         assert_eq!(
             queue.admit("turned away", at(3_000), 2, now),
             Err("turned away")

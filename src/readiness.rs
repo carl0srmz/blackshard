@@ -19,22 +19,10 @@ pub enum ReadinessState {
     Stopping,
 }
 
-/// How much of the machine blackshard can actually watch.
-///
-/// The tier is detected rather than configured: the minifilter's presence *is* the tier. See
-/// [`detect_protection_tier`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProtectionTier {
-    /// The signed minifilter is installed, so every file operation is mediated in the kernel.
-    ///
-    /// This is the default so that any path which forgets to set the tier errs towards demanding
-    /// the driver and reporting a degraded state. Over-reporting protection is the dangerous
-    /// direction for an antivirus; a loud false alarm is recoverable, a quiet false assurance is
-    /// not.
     #[default]
     Kernel,
-    /// No minifilter is installed. AMSI still covers scripts, macros and .NET loads, and on-demand
-    /// scanning, quarantine and definition updates are unaffected.
     Userland,
 }
 
@@ -43,7 +31,6 @@ impl ProtectionTier {
         matches!(self, Self::Kernel)
     }
 
-    /// Short description of what real-time protection actually covers in this tier.
     pub fn coverage_summary(&self) -> &'static str {
         match self {
             Self::Kernel => "files and scripts",
@@ -52,21 +39,10 @@ impl ProtectionTier {
     }
 }
 
-/// Decides the tier from whether the minifilter binary is installed.
-///
-/// `install.ps1` writes `blackshard.sys` into the driver store and its uninstall path removes it,
-/// so the file's presence tracks whether the driver was ever installed. This cannot wrongly claim
-/// kernel protection: an actual connection is what sets `driver_connected`. It only decides
-/// whether the *absence* of a driver is expected or a fault.
-///
-/// A stale `.sys` with no service entry lands in the fault path, which is the same behaviour as
-/// before this tiering existed. Querying the service registry key would tighten that if it ever
-/// matters.
 pub fn detect_protection_tier() -> ProtectionTier {
-    let driver = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| {
-        // Only reachable on a machine with no SystemRoot, where nothing else would work either.
-        std::ffi::OsString::from(r"C:\Windows")
-    }))
+    let driver = std::path::Path::new(
+        &std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows")),
+    )
     .join("System32")
     .join("drivers")
     .join("blackshard.sys");
@@ -120,10 +96,6 @@ impl ProtectionComponents {
             }
         }
 
-        // The minifilter is only load-bearing when it is actually installed. Without it the agent
-        // still protects through AMSI, on-demand scanning and quarantine, so its absence is a
-        // supported configuration rather than a failure. A driver that *is* installed but will not
-        // connect remains a fault.
         if self.tier.requires_driver() {
             if !self.driver_connected {
                 failures.push("minifilter connection");
@@ -348,8 +320,6 @@ mod tests {
         let mut components = healthy_components();
         components.driver_connected = false;
 
-        // Same missing driver as the userland case above, but this machine has one installed, so
-        // its absence is a failure rather than a supported configuration.
         assert!(components
             .mandatory_failures()
             .contains(&"minifilter connection"));
@@ -378,8 +348,6 @@ mod tests {
 
     #[test]
     fn the_tier_defaults_to_demanding_the_driver() {
-        // Over-reporting protection is the dangerous direction, so a forgotten tier must fail
-        // loudly rather than quietly claim coverage it does not have.
         assert_eq!(ProtectionTier::default(), ProtectionTier::Kernel);
         assert!(ProtectionTier::default().requires_driver());
         assert!(!ProtectionTier::Userland.requires_driver());

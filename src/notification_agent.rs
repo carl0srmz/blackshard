@@ -12,10 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// The most events the service returns per request (`MAX_ACTIVITY_RESULTS`).
 const EVENTS_PER_POLL: usize = 200;
 const CURSOR_SCHEMA_VERSION: u32 = 1;
-/// One toast per file in this window: a blocked launch is followed by its quarantine.
 const SAME_PATH_QUIET_SECONDS: i64 = 30;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -34,9 +32,6 @@ pub fn run() -> Result<(), String> {
     let mut last_toast_by_path = HashMap::<PathBuf, DateTime<Utc>>::new();
 
     loop {
-        // Through the service rather than the files: history and settings live in the private
-        // State folder, and this runs as whoever is signed in. A service that is not running
-        // has nothing new to report; the next poll picks up where this one left off.
         if let Ok((mut events, enabled)) = fetch_from_service() {
             events.sort_by_key(|event| event.timestamp);
             for event in events.into_iter() {
@@ -72,8 +67,6 @@ pub fn run() -> Result<(), String> {
     }
 }
 
-/// Recent events, as the service trims them for a standard user (file names, no details beyond
-/// whether a launch was blocked), and whether detection notifications are on.
 #[cfg(windows)]
 fn fetch_from_service() -> Result<(Vec<SecurityEvent>, bool), crate::ipc::RpcFailure> {
     let client = crate::ipc::IpcClient;
@@ -98,8 +91,6 @@ fn toast_for(event: &SecurityEvent) -> Option<Toast> {
     match event.kind {
         EventKind::Quarantined => Some(Toast::Removed),
         EventKind::QuarantineFailed => Some(Toast::NotRemoved),
-        // Real-time detections record whether the driver accepted the block; a suspicious file
-        // that was only observed stays quiet, or every Explorer thumbnail would raise a toast.
         EventKind::Detection
             if event
                 .details
@@ -211,7 +202,6 @@ mod tests {
         assert_eq!(toast_for(&event), None);
         event.details = Some("block_reply_accepted=true; pid=4".to_owned());
         assert_eq!(toast_for(&event), Some(Toast::Blocked));
-        // What the service hands a standard user's session after trimming the details.
         event.details = Some(BLOCK_ACCEPTED_TOKEN.to_owned());
         assert_eq!(toast_for(&event), Some(Toast::Blocked));
         event.kind = EventKind::Quarantined;

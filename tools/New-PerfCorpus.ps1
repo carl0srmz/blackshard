@@ -1,19 +1,5 @@
 #Requires -Version 5.1
 
-<#
-.SYNOPSIS
-Builds a deterministic, harmless corpus for measuring how fast blackshard scans.
-
-.DESCRIPTION
-The mix follows what real-time protection actually sees: signed Windows executables and libraries,
-scripts (some carrying the patterns the heuristics look for), plain documents, zip archives and
-high-entropy blobs. Everything is either copied from System32 or generated from a fixed seed, so
-two runs on the same Windows image produce the same files, and two builds measured against it are
-compared fairly. A different -Seed picks other files and generates others, which is how a
-profile-guided build is checked on a corpus it was not trained on. Nothing in it is malware; the
-only detection is blackshard's own harmless self-test file.
-#>
-
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -45,7 +31,6 @@ function Get-RandomBytes([int]$Count) {
     $bytes
 }
 
-# Real PE images exercise header parsing, import analysis, section entropy and YARA's pe module.
 $windowsFolder = New-Folder 'windows'
 Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'System32') -File |
     Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Length -gt 0 -and $_.Length -le 8MB } |
@@ -56,9 +41,6 @@ Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'System32') -File |
         try { Copy-Item -LiteralPath $_.FullName -Destination $windowsFolder } catch { }
     }
 
-# Scripts in each language the classifier knows. One template carries an encoded payload and a
-# download, so the heuristics have work to do, but never anything that executes what it fetched:
-# Microsoft Defender on the runner would remove that, and the corpus would stop being stable.
 $scriptFolder = New-Folder 'scripts'
 $templates = @(
     @{ Extension = 'ps1'; Body = "param(`$Path)`r`nGet-ChildItem -Path `$Path -Recurse | Where-Object {{ `$_.Length -gt {0} }} | Select-Object FullName, Length`r`nWrite-Output 'done {1}'`r`n" },
@@ -76,7 +58,6 @@ for ($index = 0; $index -lt $Scripts; $index++) {
     [IO.File]::WriteAllText((Join-Path $scriptFolder ("script-{0:D4}.{1}" -f $index, $template.Extension)), $text)
 }
 
-# Plain documents: the common case, which should cost almost nothing.
 $documentFolder = New-Folder 'documents'
 $words = 'shard', 'kernel', 'signature', 'quarantine', 'network', 'gossip', 'engine', 'file', 'scan', 'adaptive', 'legacy', 'windows'
 for ($index = 0; $index -lt $Documents; $index++) {
@@ -89,7 +70,6 @@ for ($index = 0; $index -lt $Documents; $index++) {
     [IO.File]::WriteAllText((Join-Path $documentFolder ("document-{0:D4}.{1}" -f $index, $extension)), $builder.ToString())
 }
 
-# Archives, so container inspection and nested scanning are timed.
 $archiveFolder = New-Folder 'archives'
 $staging = New-Folder 'staging'
 $members = @(Get-ChildItem -LiteralPath $scriptFolder, $documentFolder -File | Sort-Object Name)
@@ -103,14 +83,12 @@ for ($index = 0; $index -lt $Archives; $index++) {
 }
 Remove-Item -LiteralPath $staging -Recurse -Force
 
-# High-entropy blobs, the shape of compressed media and encrypted data.
 $blobFolder = New-Folder 'blobs'
 for ($index = 0; $index -lt $Blobs; $index++) {
     $size = 64KB + $random.Next(0, 4MB)
     [IO.File]::WriteAllBytes((Join-Path $blobFolder ("blob-{0:D4}.bin" -f $index)), (Get-RandomBytes $size))
 }
 
-# blackshard's harmless self-test payload, so the malicious verdict path is timed as well.
 $testFolder = New-Folder 'self-test'
 for ($index = 0; $index -lt 5; $index++) {
     [IO.File]::WriteAllText((Join-Path $testFolder "self-test-$index.txt"),

@@ -1,34 +1,15 @@
-//! Looking for bootkits: malware that starts before Windows does.
-//!
-//! An MBR bootkit (TDL4, Petya's loader) rewrites the first sectors of the boot disk. A UEFI
-//! bootkit (BlackLotus) puts its own loader on the EFI system partition, a small FAT volume
-//! Windows does not mount, and boots through it. Neither is a file any ordinary scan reaches.
-//!
-//! The turbo hunt scans the boot region and every file on the EFI system partition with the
-//! engine, and points out files where Windows' boot partition normally has none. It repairs
-//! nothing here: the boot record comes back from the pause baseline (see `repair`), and a damaged
-//! EFI partition is rebuilt with Windows' own `bcdboot`, which the finding says.
-
-/// The GPT partition type of an EFI system partition, as its bytes sit on disk:
-/// C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
 pub const ESP_TYPE: [u8; 16] = [
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
 ];
 
-/// Files on an EFI system partition that a Windows-only machine does not have, relative to the
-/// partition's root and lower case. A Linux or vendor loader explains some of these on a
-/// dual-boot machine, so they are reported for a person to judge, not removed.
 pub fn esp_oddities(files: &[String]) -> Vec<String> {
     files
         .iter()
         .filter(|file| {
             let file = file.to_ascii_lowercase().replace('/', "\\");
-            // A `system32` folder on the EFI partition is where BlackLotus stages its exploit.
             file.starts_with("system32\\")
-                // A GRUB or shim loader inside Microsoft's own boot folder is a disguise.
                 || (file.starts_with("efi\\microsoft\\boot\\")
                     && (file.ends_with("grubx64.efi") || file.ends_with("shimx64.efi")))
-                // Executable EFI code outside the EFI folder is not something Windows puts there.
                 || (!file.starts_with("efi\\") && file.ends_with(".efi"))
         })
         .cloned()
@@ -58,7 +39,6 @@ mod platform {
         fn FindVolumeClose(find: isize) -> i32;
     }
 
-    /// Scans the boot region and the EFI system partition. Returns a line for each finding.
     pub fn hunt(engine: &DetectionEngine) -> Vec<String> {
         let mut findings = Vec::new();
         if let Some((disk, region)) = crate::repair::read_boot_region() {
@@ -76,7 +56,6 @@ mod platform {
         findings
     }
 
-    /// The `\\?\Volume{...}\` paths of every EFI system partition.
     fn efi_system_partitions() -> Vec<String> {
         let mut volumes = Vec::new();
         let mut name = vec![0u16; 260];
@@ -105,7 +84,6 @@ mod platform {
         use windows_sys::Win32::System::IO::DeviceIoControl;
         const IOCTL_DISK_GET_PARTITION_INFO_EX: u32 = 0x0007_0048;
         const PARTITION_STYLE_GPT: u32 = 1;
-        // The device itself is the path without its trailing backslash.
         let device = volume.trim_end_matches('\\');
         let Ok(handle) = OpenOptions::new()
             .access_mode(0)
@@ -114,7 +92,6 @@ mod platform {
         else {
             return false;
         };
-        // PARTITION_INFORMATION_EX: style at 0, the GPT partition type at 32.
         let mut information = [0u8; 144];
         let mut returned = 0u32;
         let ok = unsafe {
@@ -202,7 +179,6 @@ mod tests {
 
     #[test]
     fn the_esp_type_is_the_on_disk_form_of_its_guid() {
-        // C12A7328-F81F-11D2-...: the first three fields are stored little-endian.
         assert_eq!(&ESP_TYPE[..4], &0xC12A_7328u32.to_le_bytes());
         assert_eq!(&ESP_TYPE[4..6], &0xF81Fu16.to_le_bytes());
         assert_eq!(&ESP_TYPE[6..8], &0x11D2u16.to_le_bytes());

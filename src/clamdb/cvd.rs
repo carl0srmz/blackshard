@@ -1,14 +1,3 @@
-//! Native reader for ClamAV `.cvd` / `.cld` definition containers.
-//!
-//! A CVD is a 512 byte ASCII header followed by a gzip compressed `ustar` archive. A CLD carries
-//! the same header but stores the archive uncompressed. Reading both natively removes the need to
-//! ship `freshclam.exe` and `sigtool.exe` alongside the agent purely to unpack definitions.
-//!
-//! Every container carries ClamAV's RSA signature over the MD5 of its archive, and
-//! [`verify_signature`] checks it against ClamAV's published public key. Together with the body MD5
-//! check in the downloader, that authenticates the container end to end, so a compromised mirror or
-//! intercepted connection cannot substitute its own definitions.
-
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Component, Path};
@@ -16,25 +5,18 @@ use std::path::{Component, Path};
 use flate2::read::GzDecoder;
 use num_bigint::BigUint;
 
-/// Length of the fixed size ASCII header that introduces every container.
 pub const HEADER_LEN: usize = 512;
 
 const HEADER_MAGIC: &str = "ClamAV-VDB:";
 const TAR_BLOCK: usize = 512;
 
-/// Upper bound on a single extracted database file.
 const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Upper bound on the number of entries accepted from one container.
 const MAX_ENTRIES: usize = 4096;
 
-/// ClamAV's container signing key: modulus and public exponent, in decimal. These are the values
-/// every ClamAV install verifies `.cvd` files against (`CLI_NSTR` / `CLI_ESTR` in libclamav).
 const CLAMAV_MODULUS: &str = "118640995551645342603070001658453189751527774412027743746599405743243142607464144767361060640655844749760788890022283424922762488917565551002467771109669598189410434699034532232228621591089508178591428456220796841621637175567590476666928698770143328137383952820383197532047771780196576957695822641224262693037";
 const CLAMAV_EXPONENT: u32 = 100_001_027;
 
-/// The digit alphabet of ClamAV's signature encoding: base 64, but in this order, and with the
-/// *first* character as the least significant digit.
 const SIGNATURE_ALPHABET: &[u8; 64] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
 
@@ -65,7 +47,6 @@ fn malformed(detail: impl Into<String>) -> CvdError {
     CvdError::Malformed(detail.into())
 }
 
-/// The colon delimited metadata that introduces a container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CvdHeader {
     pub build_time: String,
@@ -73,17 +54,11 @@ pub struct CvdHeader {
     pub signature_count: u64,
     pub functionality_level: u32,
     pub md5: String,
-    /// ClamAV's RSA signature over `md5`, in its own base 64 encoding.
     pub signature: String,
     pub builder: String,
 }
 
 impl CvdHeader {
-    /// Parses the fixed size header block.
-    ///
-    /// The layout is `ClamAV-VDB:` followed by nine colon separated fields: build time, version,
-    /// signature count, required functionality level, MD5 of the archive, the RSA signature, the
-    /// builder name and the build timestamp in seconds.
     pub fn parse(block: &[u8]) -> Result<Self, CvdError> {
         if block.len() < HEADER_LEN {
             return Err(malformed("the container header is shorter than 512 bytes"));
@@ -133,16 +108,6 @@ impl CvdHeader {
     }
 }
 
-/// Checks that ClamAV signed this header's archive digest.
-///
-/// The signature decodes to an integer which, raised to ClamAV's public exponent modulo its public
-/// key, must equal the 16 byte MD5 recorded in the header. The downloader separately confirms that
-/// the archive body hashes to that MD5, so the two checks together authenticate the whole file.
-///
-/// This is ClamAV's legacy scheme: unpadded RSA over MD5. It is what `.cvd` files carry, and it is
-/// adequate against substitution by a network attacker, who would need a second preimage of a
-/// genuinely signed digest. Routing definitions through blackshard's own Ed25519 feed would retire
-/// it.
 pub fn verify_signature(header: &CvdHeader) -> Result<(), CvdError> {
     let modulus = BigUint::parse_bytes(CLAMAV_MODULUS.as_bytes(), 10)
         .expect("the ClamAV modulus constant is valid decimal");
@@ -179,18 +144,12 @@ pub fn verify_signature(header: &CvdHeader) -> Result<(), CvdError> {
     }
 }
 
-/// Reads only the header of a container, leaving the body untouched.
 pub fn read_header(path: &Path) -> Result<CvdHeader, CvdError> {
     let mut block = [0u8; HEADER_LEN];
     File::open(path)?.read_exact(&mut block)?;
     CvdHeader::parse(&block)
 }
 
-/// Extracts every database file from `container` into `destination`.
-///
-/// Returns the container header together with the names that were written. Entries are flattened
-/// to their base name: ClamAV containers are flat by construction, and refusing nested paths keeps
-/// a hostile archive from escaping `destination`.
 pub fn extract(container: &Path, destination: &Path) -> Result<(CvdHeader, Vec<String>), CvdError> {
     let mut file = BufReader::new(File::open(container)?);
     let mut block = [0u8; HEADER_LEN];
@@ -212,7 +171,6 @@ pub fn extract(container: &Path, destination: &Path) -> Result<(CvdHeader, Vec<S
     .map(|names| (header, names))
 }
 
-/// Minimal `ustar` reader covering the subset of the format ClamAV containers actually use.
 fn unpack_tar<R: Read>(reader: &mut R, destination: &Path) -> Result<Vec<String>, CvdError> {
     let mut written = Vec::new();
     let mut block = [0u8; TAR_BLOCK];
@@ -230,7 +188,6 @@ fn unpack_tar<R: Read>(reader: &mut R, destination: &Path) -> Result<Vec<String>
             _ => return Err(malformed("the container archive ended mid header")),
         }
 
-        // Two consecutive zero blocks terminate a tar archive.
         if block.iter().all(|byte| *byte == 0) {
             break;
         }
@@ -247,8 +204,6 @@ fn unpack_tar<R: Read>(reader: &mut R, destination: &Path) -> Result<Vec<String>
 
         let padded = size.div_ceil(TAR_BLOCK as u64) * TAR_BLOCK as u64;
 
-        // Regular files are `0` or the historical NUL. Everything else (directories, links,
-        // PAX/GNU metadata) is skipped rather than interpreted.
         let is_regular = type_flag == b'0' || type_flag == 0;
         let Some(base) = safe_entry_name(&name) else {
             skip(reader, padded)?;
@@ -282,7 +237,6 @@ fn unpack_tar<R: Read>(reader: &mut R, destination: &Path) -> Result<Vec<String>
     Ok(written)
 }
 
-/// Rejects anything that is not a plain file name, defeating `../` traversal and absolute paths.
 fn safe_entry_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -323,7 +277,6 @@ fn tar_octal(field: &[u8]) -> Result<u64, CvdError> {
     })
 }
 
-/// Reads until `buffer` is full or the stream ends, returning how many bytes were read.
 fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
@@ -400,7 +353,6 @@ mod tests {
         out
     }
 
-    /// Headers exactly as `database.clamav.net` served them, captured for these tests.
     const REAL_MAIN_HEADER: &str = "ClamAV-VDB:16 Dec 2025 23-18 +0000:63:3287027:90:9c353a6b32555186a45a61c6441f38c0:gI9w3cezaElJbedEoiykyQeX1f6j9Xbs3a+cf9U/kH5QScGMe2mRz1K2JlYOrqfBuOUMbiKmvkVvAquOsMeDp/ejLVDx5WulC6klZVhLOfBHda29OjaLZwEGR9GPIHDr0mXriv7pivuMH60/loxpASIJHLOszyj95pxVK+EaTCh:tomjudge:1765927102";
     const REAL_DAILY_HEADER: &str = "ClamAV-VDB:26 Sep 2026 06-24 +0000:28135:355678:90:f028011319ac371fc1d722bc77ce109d:dmZwAflr3ZUqHZNTqxgww2flmNvgqjHZFB2gI20Unm5Uvz6hM0SeuN4NCTPr+Jdwa7k6P3LJDH7vHrxzFq6hhN+EXuqpswsXEk/6bawtiAj2/m5rKm9jTRozA4SiZZTXaslHTJqKmpwunwss42/e7n02TPYjMQlHBC7x5JuYtaf:svc.clamav-publisher:1790403853";
 
@@ -419,7 +371,6 @@ mod tests {
 
     #[test]
     fn a_signature_is_bound_to_its_own_digest() {
-        // Swapping the digests between two genuinely signed headers must fail both ways.
         let mut main = real(REAL_MAIN_HEADER);
         let daily = real(REAL_DAILY_HEADER);
         main.md5 = daily.md5.clone();

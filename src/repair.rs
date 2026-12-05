@@ -1,36 +1,16 @@
-//! Putting back what malware changed while it ran: the boot record, and the registry values that
-//! show-off malware flips to lock the user out (Task Manager, regedit, the Winlogon shell, debugger
-//! hijacks, the wallpaper).
-//!
-//! The approach is a baseline, not a list of known-bad values: the service records how things were
-//! the moment an administrator pauses protection, and the turbo hunt that ends that pause puts back
-//! whatever differs. Only that one hunt may use it. A baseline from service start would let a
-//! standard user's turbo, days later, write back a backdoor an administrator had since removed, or
-//! an old boot loader over a new one; a baseline from the pause only undoes the pause.
 use chrono::{DateTime, Utc};
 use std::sync::Mutex;
 
-/// The start of the boot disk that is saved: the MBR, the GPT header and partition entries, and
-/// the gap boot code lives in. Cut short where the first partition begins, so a write never lands
-/// in a volume.
 const BOOT_REGION_BYTES: usize = 1024 * 1024;
-/// Writes to a raw disk must be whole sectors. A GPT header says the sector size; an MBR does not,
-/// so its region is cut to 4096, which covers 512-byte and 4K-native disks alike.
 const MBR_ALIGNMENT: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootDecision {
     Unchanged,
-    /// Overwritten, or broken, while the partition layout is the one saved: put the saved copy back.
     Restore,
-    /// A different, valid partition layout. Someone repartitioned the disk; writing the old one
-    /// back would destroy it, so it is left alone.
     LayoutChanged,
 }
 
-/// Whether sector 0 holds a partition table Windows could boot from: the signature, sane boot
-/// flags, and at least one entry with a start and a length. Boot code written over sector 0
-/// rarely passes all three.
 pub fn partition_table_valid(region: &[u8]) -> bool {
     if region.len() < 512 || region[510..512] != [0x55, 0xAA] {
         return false;
@@ -53,7 +33,6 @@ pub fn partition_table_valid(region: &[u8]) -> bool {
     any
 }
 
-/// The GPT header and the sector size it implies, when the disk is GPT.
 fn gpt_header(region: &[u8]) -> Option<(&[u8], usize)> {
     [512usize, 4096].into_iter().find_map(|sector| {
         (region.len() >= sector + 92 && &region[sector..sector + 8] == b"EFI PART")
@@ -61,11 +40,8 @@ fn gpt_header(region: &[u8]) -> Option<(&[u8], usize)> {
     })
 }
 
-/// How much of the start of the disk belongs to no partition, from a healthy copy of it.
 pub fn boot_region_len(region: &[u8]) -> usize {
     if let Some((header, sector)) = gpt_header(region) {
-        // Every partition entry up to the first usable sector, so the entry array's checksum in
-        // the header still holds after a restore.
         let first_usable = u64::from_le_bytes(header[40..48].try_into().unwrap());
         let free =
             usize::try_from(first_usable.saturating_mul(sector as u64)).unwrap_or(usize::MAX);
@@ -84,7 +60,6 @@ pub fn boot_region_len(region: &[u8]) -> usize {
     free.min(BOOT_REGION_BYTES).min(region.len()) / MBR_ALIGNMENT * MBR_ALIGNMENT
 }
 
-/// Decides whether the saved start of the disk should replace what is there now.
 pub fn boot_decision(saved: &[u8], current: &[u8]) -> BootDecision {
     if saved == current {
         return BootDecision::Unchanged;
@@ -103,32 +78,21 @@ pub fn boot_decision(saved: &[u8], current: &[u8]) -> BootDecision {
     }
 }
 
-/// A registry key and everything below it, as read at one moment. Key paths are relative to the
-/// tree's root ("" is the root itself) and compared ignoring case, as the registry does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tree {
-    /// Lower-case path to the path as written.
     pub keys: std::collections::BTreeMap<String, String>,
-    /// (lower-case key, lower-case name) to the value as written.
     pub values: std::collections::BTreeMap<(String, String), TreeValue>,
-    /// False when the walk stopped at a size bound: an incomplete tree is never undone.
     pub complete: bool,
 }
 
-/// A value in a [`Tree`]: its key and name as written, its type and its data.
 pub type TreeValue = (String, String, u32, Vec<u8>);
 
-/// How much of a tree's change a hunt undoes.
 #[derive(Debug, Clone, Copy)]
 pub enum TreePolicy {
-    /// Everything: keys and values added are removed, changed and removed ones put back.
     UndoAll,
-    /// Only values added since the baseline whose data the test condemns; firewall rules, where
-    /// legitimate programs add their own too.
     RemoveAddedWhere(fn(&[u8]) -> bool),
 }
 
-/// One step of undoing a tree's change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeOp {
     DeleteKey(String),
@@ -145,9 +109,6 @@ fn parent_of(key: &str) -> Option<&str> {
     }
 }
 
-/// What it takes to turn `current` back into `baseline`. Added keys are removed from the top
-/// down, so a key added with children is one deletion; values are only touched in keys that
-/// existed before.
 pub fn tree_undo(baseline: &Tree, current: &Tree, policy: TreePolicy) -> Vec<TreeOp> {
     if !baseline.complete || !current.complete {
         return Vec::new();
@@ -202,8 +163,6 @@ pub fn tree_undo(baseline: &Tree, current: &Tree, policy: TreePolicy) -> Vec<Tre
     ops
 }
 
-/// A firewall rule (`v2.x|Action=Allow|...|App=C:\Users\...|...`) that lets in a program kept
-/// somewhere a user or download can put one.
 fn firewall_rule_for_user_writable_program(data: &[u8]) -> bool {
     let units: Vec<u16> = data
         .as_chunks::<2>()
@@ -222,13 +181,9 @@ fn firewall_rule_for_user_writable_program(data: &[u8]) -> bool {
         })
 }
 
-/// Everything recorded about the machine at one moment.
 struct Baseline {
-    /// The pause it was taken for, as `Settings::paused_at`.
     pause: DateTime<Utc>,
-    /// The boot disk's number and the start of it.
     boot: Option<(u32, Vec<u8>)>,
-    /// The hosts file, which malware rewrites to block security sites or redirect banks.
     hosts: Option<Vec<u8>>,
     #[cfg(windows)]
     registry: registry::Snapshot,
@@ -236,8 +191,6 @@ struct Baseline {
 
 static BASELINE: Mutex<Option<Baseline>> = Mutex::new(None);
 
-/// Records how the machine is now, for the pause that began at `pause`. Replaces any earlier
-/// baseline. A boot record that already looks broken is not recorded.
 pub fn take_baseline(pause: DateTime<Utc>) {
     let boot = boot_disk::read().ok().and_then(|(disk, region)| {
         if !partition_table_valid(&region) {
@@ -259,7 +212,6 @@ pub fn take_baseline(pause: DateTime<Utc>) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(baseline);
 }
 
-/// The boot disk's number and the first megabyte of it, for the bootkit scan.
 pub fn read_boot_region() -> Option<(u32, Vec<u8>)> {
     boot_disk::read().ok()
 }
@@ -274,9 +226,6 @@ fn hosts_path() -> Option<std::path::PathBuf> {
     })
 }
 
-/// Puts back whatever differs from the baseline taken when the pause that began at `pause`
-/// started, and describes each repair. The baseline is used up: a later hunt repairs nothing until
-/// the next pause.
 pub fn repair_after_pause(pause: DateTime<Utc>) -> Vec<String> {
     let baseline = {
         let mut slot = BASELINE
@@ -339,11 +288,9 @@ mod boot_disk {
         partition_number: u32,
     }
 
-    /// The number of the physical disk Windows booted from.
     fn system_disk() -> io::Result<u32> {
         use windows_sys::Win32::System::IO::DeviceIoControl;
         let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-        // No access is needed to ask a volume which disk it is on.
         let volume = OpenOptions::new()
             .access_mode(0)
             .open(format!(r"\\.\{drive}"))?;
@@ -385,7 +332,6 @@ mod boot_disk {
         Ok(region)
     }
 
-    /// Windows lets SYSTEM write the sectors before the first volume, which is all this writes.
     pub fn write(disk: u32, region: &[u8]) -> io::Result<()> {
         let mut file = open(disk, true)?;
         file.seek(SeekFrom::Start(0))?;
@@ -425,7 +371,6 @@ mod registry {
         HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY,
     };
 
-    /// Single values in the machine hive.
     const MACHINE_VALUES: &[(&str, &str)] = &[
         (
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
@@ -451,7 +396,6 @@ mod registry {
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
             "LoadAppInit_DLLs",
         ),
-        // What opens a program, script or text file: hijacked so every launch runs the malware.
         (r"SOFTWARE\Classes\exefile\shell\open\command", ""),
         (r"SOFTWARE\Classes\comfile\shell\open\command", ""),
         (r"SOFTWARE\Classes\batfile\shell\open\command", ""),
@@ -460,8 +404,6 @@ mod registry {
         (r"SOFTWARE\Classes\txtfile\shell\open\command", ""),
         (r"SOFTWARE\Classes\.exe", ""),
     ];
-    /// Single values in every user's hive: the wallpaper, and the proxy a banking trojan or
-    /// adware points the browser through.
     const USER_VALUES: &[(&str, &str)] = &[
         (r"Control Panel\Desktop", "Wallpaper"),
         (
@@ -481,7 +423,6 @@ mod registry {
             "AutoConfigURL",
         ),
     ];
-    /// Whole keys in the machine hive, put back as they were with everything below them.
     const MACHINE_TREES: &[(&str, &str, TreePolicy)] = &[
         (
             "Defender policies",
@@ -550,8 +491,6 @@ mod registry {
             TreePolicy::RemoveAddedWhere(super::firewall_rule_for_user_writable_program),
         ),
     ];
-    /// Whole keys in every user's hive. The `Classes` commands are the registrations UAC
-    /// bypasses write (fodhelper, Event Viewer, sdclt) and a per-user program-association hijack.
     const USER_TREES: &[(&str, &str, TreePolicy)] = &[
         (
             "policies",
@@ -590,7 +529,6 @@ mod registry {
         ),
     ];
     const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
-    /// Bounds on a tree walk; past them the tree is marked incomplete and left alone.
     const MAX_TREE_DEPTH: usize = 8;
     const MAX_TREE_KEYS: usize = 5_000;
     const MAX_TREE_VALUES: usize = 20_000;
@@ -617,24 +555,18 @@ mod registry {
     }
 
     type Location = (Root, String, String);
-    /// A value's type and bytes; `None` when it did not exist.
     type Value = Option<(u32, Vec<u8>)>;
 
     pub struct Snapshot {
         users: Vec<String>,
         values: BTreeMap<Location, Value>,
-        /// Each watched tree: its root, full path, label, policy and contents.
         trees: Vec<(Root, String, String, TreePolicy, Tree)>,
-        /// Values that could not be read when the snapshot was taken: there is nothing to put
-        /// back, so they are left alone.
         unreadable: Vec<Location>,
     }
 
-    /// Signed-in users' hives: `HKU\S-1-5-21-...`, not the service accounts or `_Classes`.
     fn user_sids() -> Vec<String> {
         subkeys(HKEY_USERS, "")
             .into_iter()
-            // Local and domain accounts, and Microsoft Entra (Azure AD) accounts.
             .filter(|sid| {
                 (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-"))
                     && !sid.ends_with("_Classes")
@@ -673,7 +605,6 @@ mod registry {
         all
     }
 
-    /// Every key and value under `path`, bounded.
     fn read_tree(root: Root, path: &str) -> Tree {
         use windows_sys::Win32::System::Registry::{RegEnumValueW, RegOpenKeyExW};
         const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -730,7 +661,6 @@ mod registry {
                     break;
                 }
                 if status != 0 || tree.values.len() >= MAX_TREE_VALUES {
-                    // A value too large to read, or too many: this tree is not undone.
                     tree.complete = false;
                     break;
                 }
@@ -780,7 +710,6 @@ mod registry {
                 if !emptied || !relative.is_empty() {
                     return emptied;
                 }
-                // For the tree's own root, RegDeleteTreeW leaves the key, empty; remove it too.
                 let Some((parent, name)) = path.rsplit_once('\\') else {
                     return true;
                 };
@@ -825,9 +754,6 @@ mod registry {
         }
     }
 
-    /// The value, `Ok(None)` when it does not exist, and `Err` for any other failure (access
-    /// denied, a damaged hive), so an unreadable value is never mistaken for an absent one and
-    /// deleted.
     fn read((root, path, name): &Location) -> Result<Value, u32> {
         use windows_sys::Win32::System::Registry::RegOpenKeyExW;
         const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -853,7 +779,6 @@ mod registry {
         let mut data = vec![0u8; 64 * 1024];
         let mut status = ERROR_MORE_DATA;
         let mut length = data.len() as u32;
-        // A value larger than the buffer is still a value; retried once at its size.
         for _ in 0..2 {
             length = data.len() as u32;
             status = unsafe {
@@ -887,12 +812,10 @@ mod registry {
         match value {
             None => {
                 let Some(key) = open(root.handle(), path, KEY_SET_VALUE) else {
-                    // No key, so no value: already as it was.
                     return true;
                 };
                 let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
                 unsafe { RegCloseKey(key) };
-                // ERROR_FILE_NOT_FOUND: already gone.
                 status == 0 || status == 2
             }
             Some((kind, data)) => {
@@ -957,8 +880,6 @@ mod registry {
         }
     }
 
-    /// Puts every watched value and tree back as the snapshot has it. Users who signed in after
-    /// the snapshot have no baseline and are left alone.
     pub fn restore(snapshot: &Snapshot) -> Vec<String> {
         let mut repairs = Vec::new();
         for (root, path, label, policy, baseline) in &snapshot.trees {
@@ -1007,7 +928,6 @@ mod registry {
 mod tests {
     use super::*;
 
-    /// A healthy MBR disk: one bootable NTFS partition starting at 1 MiB.
     fn mbr_disk() -> Vec<u8> {
         let mut region = vec![0u8; BOOT_REGION_BYTES];
         region[..4].copy_from_slice(b"\x33\xc0\x8e\xd0");
@@ -1021,7 +941,6 @@ mod tests {
         region
     }
 
-    /// A healthy GPT disk: protective MBR, header at LBA 1, first usable LBA 34.
     fn gpt_disk() -> Vec<u8> {
         let mut region = vec![0u8; BOOT_REGION_BYTES];
         let entry = &mut region[446..462];
@@ -1169,13 +1088,11 @@ mod tests {
         let saved = mbr_disk();
         assert_eq!(boot_decision(&saved, &saved), BootDecision::Unchanged);
 
-        // Boot code replaced, table untouched.
         let mut payload = saved.clone();
         payload[..440].fill(0xCC);
         payload[4096..8192].fill(0x90);
         assert_eq!(boot_decision(&saved, &payload), BootDecision::Restore);
 
-        // The whole first sector written over with code, signature and all.
         let mut wiped = saved.clone();
         wiped[..512].fill(0xEB);
         assert!(!partition_table_valid(&wiped));

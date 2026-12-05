@@ -1,14 +1,4 @@
 #Requires -RunAsAdministrator
-<#
-.SYNOPSIS
-  Diagnoses the filming VM's Online network and writes lab\state\network-report.txt.
-
-  Checks the host side (switch, NAT, firewall rules, port ACLs), then runs checks INSIDE the VM
-  over PowerShell Direct (host-initiated, needs the VM password from state\vm-credentials.txt).
-  If the VM is Online but can't reach the internet, it lifts each blocking layer for a single
-  test and puts it straight back, to name the layer at fault. That only runs while no 'ready'
-  checkpoint exists (nothing from a sample on the disk).
-#>
 [CmdletBinding()]
 param()
 Set-StrictMode -Version Latest
@@ -94,7 +84,6 @@ try {
             Out-Report 'Layer test' "Skipped: a 'ready' checkpoint exists, so layers are not lifted even briefly."
         }
         else {
-            # 1. Host firewall rules, off for one probe.
             $rules = Get-NetFirewallRule -Name 'blackshard-lab-*'
             try {
                 $rules | Disable-NetFirewallRule
@@ -103,7 +92,6 @@ try {
             }
             finally { $rules | Enable-NetFirewallRule }
 
-            # 2. Port ACLs, removed for one probe and re-added exactly.
             $acls = @(Get-VMNetworkAdapterAcl -VMNetworkAdapter $nic)
             try {
                 $acls | ForEach-Object { Remove-VMNetworkAdapterAcl -VMNetworkAdapter $nic -RemoteIPAddress $_.RemoteAddress -Direction $_.Direction -Action $_.Action }

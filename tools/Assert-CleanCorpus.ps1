@@ -1,9 +1,4 @@
 #Requires -Version 5.1
-<#
-.SYNOPSIS
-  Fails when a corpus report from a clean corpus holds any suspicious or malicious verdict, and
-  lists what was flagged and why.
-#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]

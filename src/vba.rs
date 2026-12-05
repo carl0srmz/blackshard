@@ -1,17 +1,9 @@
-//! Visual Basic for Applications projects in Office documents: their compression (MS-OVBA
-//! 2.4.1), and their `dir` stream, read as ClamAV reads it (libclamav/vba_extract.c), so that
-//! each module's source and ClamAV's text of the whole project can be matched against the
-//! signatures written for them.
-
-/// `input`, a compressed container, decompressed: all of it, or an error.
 pub fn decompress(input: &[u8], maximum_output: usize) -> Result<Vec<u8>, &'static str> {
     let mut output = Vec::new();
     inflate(input, maximum_output, &mut output)?;
     Ok(output)
 }
 
-/// `input` decompressed as far as it goes: a container damaged or cut short partway still gives
-/// what came before. `None` if it is no compressed container at all.
 pub fn decompress_partial(input: &[u8], maximum_output: usize) -> Option<Vec<u8>> {
     let mut output = Vec::new();
     match inflate(input, maximum_output, &mut output) {
@@ -107,18 +99,12 @@ fn inflate(input: &[u8], maximum_output: usize, output: &mut Vec<u8>) -> Result<
     Ok(())
 }
 
-/// The most a `dir` stream or a module's source is decompressed to.
 pub const MAX_DECOMPRESSED: usize = 4 << 20;
-/// The most modules a project is read for.
 const MAX_MODULES: usize = 4096;
 
-/// A VBA project, from its `dir` stream: where each module's source is, and the text ClamAV
-/// writes of the project ("extracted-vba-project", `cli_vba_readdir_new`), with a place after
-/// each module's description for that module's source.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Project {
     pub modules: Vec<Module>,
-    /// The code page of the project's strings and sources.
     pub codepage: u16,
     text: Vec<TextPart>,
 }
@@ -126,12 +112,9 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TextPart {
     Lines(Vec<u8>),
-    /// The source of `modules[n]`.
     Source(usize),
 }
 
-/// A module of a project: the stream of its VBA storage that holds it, and where in that stream
-/// its compressed source starts (after its compiled form).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Module {
     pub stream: String,
@@ -139,7 +122,6 @@ pub struct Module {
 }
 
 impl Project {
-    /// Reads `dir`, a decompressed `dir` stream (MS-OVBA 2.3.4.2). `None` if it holds no module.
     pub fn read(dir: &[u8]) -> Option<Self> {
         let mut project = Project {
             codepage: 1252,
@@ -150,7 +132,6 @@ impl Project {
         let mut at = 0usize;
         while let Some(head) = dir.get(at..at + 6) {
             let id = u16::from_le_bytes([head[0], head[1]]);
-            // PROJECTVERSION's size is reserved, always 4, and six bytes follow it.
             let size = match id {
                 0x0009 => 6,
                 _ => u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize,
@@ -243,7 +224,6 @@ impl Project {
                 }
                 0x0032 => {
                     let name = utf16_to_utf8(data);
-                    // The name the stream goes by in the storage, whatever the code page.
                     module.stream = String::from_utf8_lossy(&name).into_owned();
                     named(&mut lines, "\nREM MODULESTREAMNAMEUNICODE: ", &name, "");
                 }
@@ -273,7 +253,6 @@ impl Project {
                 0x0022 => lines.extend_from_slice(b"\nREM MODULETYPE: Class"),
                 0x0025 => lines.extend_from_slice(b"\nREM MODULEREADONLY"),
                 0x0028 => lines.extend_from_slice(b"\nREM MODULEPRIVATE"),
-                // The end of a module: its source follows the line of hashes.
                 0x002b => {
                     lines.extend_from_slice(
                         b"\nREM ##################################################\n",
@@ -287,9 +266,7 @@ impl Project {
                         break;
                     }
                 }
-                // The end of the project.
                 0x0010 => break,
-                // References, constants and the rest say nothing ClamAV writes.
                 _ => {}
             }
         }
@@ -300,8 +277,6 @@ impl Project {
         Some(project)
     }
 
-    /// ClamAV's text of the project, given the decompressed source of each module (`None` where
-    /// it could not be read): each source in UTF-8, normalized (see [`normalize`]).
     pub fn extracted_text(&self, sources: &[Option<Vec<u8>>]) -> Vec<u8> {
         let mut text = Vec::new();
         for part in &self.text {
@@ -350,8 +325,6 @@ fn utf16_to_utf8(data: &[u8]) -> Vec<u8> {
     String::from_utf16_lossy(&units).into_bytes()
 }
 
-/// `data`, text in Windows code page `codepage`, as UTF-8, as ClamAV converts it on Windows
-/// (`cli_codepage_to_utf8`, through `MultiByteToWideChar`).
 fn to_utf8(data: &[u8], codepage: u16) -> Vec<u8> {
     if data.is_ascii() {
         return data.to_vec();
@@ -366,7 +339,6 @@ fn to_utf8(data: &[u8], codepage: u16) -> Vec<u8> {
     if let Some(text) = windows_code_page_to_utf8(data, codepage) {
         return text;
     }
-    // Western European, as nearly every project is, or a guess.
     data.iter()
         .map(|&byte| char::from(byte))
         .collect::<String>()
@@ -377,8 +349,6 @@ fn to_utf8(data: &[u8], codepage: u16) -> Vec<u8> {
 fn windows_code_page_to_utf8(data: &[u8], codepage: u16) -> Option<Vec<u8>> {
     use windows_sys::Win32::Globalization::MultiByteToWideChar;
     let length = i32::try_from(data.len()).ok()?;
-    // SAFETY: `data` is valid for `length` bytes, and the output buffer for the count of UTF-16
-    // units the first call says it needs.
     let needed = unsafe {
         MultiByteToWideChar(
             u32::from(codepage),
@@ -410,11 +380,6 @@ fn windows_code_page_to_utf8(data: &[u8], codepage: u16) -> Option<Vec<u8>> {
     Some(String::from_utf16_lossy(&wide).into_bytes())
 }
 
-/// Normalizes a module's source in place as ClamAV does (`vba_normalize`) and returns its new
-/// length: outside string literals, letters are lowercased and runs of spaces and tabs become
-/// one space, and a line continuation (` _` before a line break) joins its lines. ClamAV's own
-/// quirks are kept: an underscore and carriage return not followed by a line feed leave the rest
-/// of the line as it is, and drop the last two bytes before the next line feed.
 pub fn normalize(buffer: &mut [u8]) -> usize {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
@@ -484,8 +449,6 @@ pub fn normalize(buffer: &mut [u8]) -> usize {
     out
 }
 
-/// `data` as a compressed container of literals alone, which [`decompress`] reads back: test
-/// projects are written with it.
 #[cfg(test)]
 pub(crate) fn compress_literally(data: &[u8]) -> Vec<u8> {
     let mut out = vec![1u8];
@@ -502,16 +465,11 @@ pub(crate) fn compress_literally(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A `dir` stream for a project of one module, `Module1`, whose source starts `offset` bytes
-/// into its stream.
 #[cfg(test)]
 pub(crate) fn test_dir(offset: u32) -> Vec<u8> {
     test_project_dir(&[("Module1", offset, false)])
 }
 
-/// A `dir` stream for a project of the modules given: each its name (its stream's too), where
-/// its source starts in its stream, and whether it is a document's or a class's module rather
-/// than a standard one.
 #[cfg(test)]
 pub(crate) fn test_project_dir(modules: &[(&str, u32, bool)]) -> Vec<u8> {
     fn record(id: u16, data: &[u8]) -> Vec<u8> {
@@ -533,12 +491,10 @@ pub(crate) fn test_project_dir(modules: &[(&str, u32, bool)]) -> Vec<u8> {
     dir.extend(record(0x003d, b""));
     dir.extend(record(0x0007, &0u32.to_le_bytes()));
     dir.extend(record(0x0008, &0u32.to_le_bytes()));
-    // PROJECTVERSION: a reserved size of 4, then six bytes.
     dir.extend_from_slice(&0x0009u16.to_le_bytes());
     dir.extend_from_slice(&4u32.to_le_bytes());
     dir.extend_from_slice(&1234u32.to_le_bytes());
     dir.extend_from_slice(&5u16.to_le_bytes());
-    // A reference, which says nothing ClamAV writes.
     dir.extend(record(0x0016, b"stdole"));
     dir.extend(record(0x003e, &wide("stdole")));
     dir.extend(record(0x000f, &(modules.len() as u16).to_le_bytes()));
@@ -578,10 +534,7 @@ mod tests {
             normalized(b"MsgBox  \"Hello  WORLD\"\r\n"),
             "msgbox \"Hello  WORLD\"\r\n"
         );
-        // An underscore with no space before it continues nothing.
         assert_eq!(normalized(b"a_\nB"), "a_\nb");
-        // ClamAV's quirk: after an underscore and a lone carriage return, the line is copied as
-        // it is, and the two bytes before its line feed are dropped.
         assert_eq!(normalized(b"a _\rfoo\nB"), "a _\rfb");
     }
 
@@ -626,10 +579,8 @@ mod tests {
             \nREM ##################################################\n\
             attribute vb_name = \"Module1\"\r\nsub hello()\r\n msgbox \"Hi  there\"\r\nend sub\r\n";
         assert_eq!(String::from_utf8(text).unwrap(), expected);
-        // A module whose source could not be read leaves its description alone.
         let text = project.extracted_text(&[None]);
         assert!(text.ends_with(b"REM ##################################################\n"));
-        // Something else than a `dir` stream is no project.
         assert_eq!(Project::read(b"not a dir stream at all"), None);
     }
 

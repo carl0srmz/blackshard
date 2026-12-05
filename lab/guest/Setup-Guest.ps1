@@ -1,7 +1,3 @@
-<#
-  Runs once INSIDE the filming VM, at first sign-in (FirstLogonCommands in autounattend.xml).
-  Log: C:\lab\setup.log
-#>
 param([Parameter(Mandatory)][string]$PayloadRoot)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
@@ -33,7 +29,6 @@ Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block
 Get-NetFirewallRule -Name 'blackshard-lab-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 New-NetFirewallRule -Name 'blackshard-lab-no-lan' -DisplayName 'blackshard lab: no LAN' -Direction Outbound -Action Block `
     -RemoteAddress '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '224.0.0.0/4' | Out-Null
-# LLMNR and NetBIOS name broadcasts: off.
 New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Force | Out-Null
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Name EnableMulticast -Value 0 -Type DWord
 Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE' | ForEach-Object { $null = $_ | Invoke-CimMethod -MethodName SetTcpipNetbios -Arguments @{ TcpipNetbiosOptions = [uint32]2 } }
@@ -65,7 +60,6 @@ if (Test-Path -LiteralPath $dist) {
     & C:\blackshard-dist\enable-test-signing.ps1
 }
 else {
-    # No local build: take the testing build from the release (the VM is online and sample-free now).
     Step 'No dist\ on the payload: downloading the testing build, then test-signing'
     try { & C:\lab\Get-BlackshardRelease.ps1 }
     catch { Write-Host "    Download failed ($($_.Exception.Message)). Run C:\lab\Get-BlackshardRelease.ps1 later." -ForegroundColor Yellow }

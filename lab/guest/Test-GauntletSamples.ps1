@@ -1,14 +1,3 @@
-<#
-.SYNOPSIS
-  Checks that the gauntlet folder holds one whole, unopened zip for every family before the
-  `ready` checkpoint is taken. Nothing is extracted or run.
-
-.DESCRIPTION
-  For each row of gauntlet-sources.csv (next to this script) it checks that exactly one
-  NNN-Name.zip exists, that it is a complete zip (its central directory reads and lists at least
-  one entry), and that manifest.csv records it under the same name. Anything else in the folder
-  is listed too.
-#>
 param(
     [string]$Folder = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'gauntlet')
 )

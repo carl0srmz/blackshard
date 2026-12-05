@@ -1,17 +1,7 @@
 #Requires -RunAsAdministrator
-<#
-.SYNOPSIS
-  Moves the filming VM between networks. Run with no -Mode to see the current one.
-
-  Isolated  private switch: no host, no LAN, no internet. The ONLY mode for samples.
-  Online    NAT to the internet only (host and LAN denied by switch-port ACLs). For Windows setup,
-            blackshard definitions and downloading still-zipped samples. Never with samples unpacked.
-  Off       adapter disconnected.
-#>
 [CmdletBinding()]
 param(
     [ValidateSet('Isolated', 'Online', 'Off')][string]$Mode,
-    # Go online even though a 'ready' checkpoint exists and the VM isn't running from 'base'.
     [switch]$Force
 )
 Set-StrictMode -Version Latest
@@ -49,7 +39,5 @@ switch ($Mode) {
     'Online'   { Connect-VMNetworkAdapter -VMNetworkAdapter $nic -SwitchName $c.OnlineSwitch }
     'Off'      { Disconnect-VMNetworkAdapter -VMNetworkAdapter $nic }
 }
-# Every change re-applies the port ACLs, so a VM made by an older version of these scripts (or
-# with hand-edited ACLs) always ends up with the current set.
 Set-LabPortAcl -VMNetworkAdapter (Get-VMNetworkAdapter -VM $vm)
 Show-State

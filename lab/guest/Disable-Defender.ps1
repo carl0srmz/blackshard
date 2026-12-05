@@ -1,15 +1,4 @@
 #Requires -RunAsAdministrator
-<#
-  Inside the VM only. Turns every Microsoft Defender Antivirus feature off so blackshard is the
-  one acting on camera, and makes sure no sample is uploaded to Microsoft: real-time, behavior,
-  download, script and network scanning, cloud protection and sample submission, PUA blocking,
-  network protection, controlled folder access, scheduled scans and SmartScreen.
-  First turn OFF "Tamper Protection" in Windows Security > Virus & threat protection settings,
-  or Windows silently ignores all of this.
-
-  The Defender service itself cannot be stopped from a running Windows. Its engine is left with
-  nothing to do: every drive is excluded, so even a manual or scheduled scan skips the samples.
-#>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -29,7 +18,6 @@ Set-MpPreference `
     -RemediationScheduleDay 8 -SignatureScheduleDay 8 `
     -ExclusionPath $drives
 
-# Policies make it survive restarts and checkpoint reverts.
 $root = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
 $values = @{
     $root                        = @{ DisableAntiSpyware = 1; DisableAntiVirus = 1; ServiceKeepAlive = 0; PUAProtection = 0 }
@@ -48,7 +36,6 @@ foreach ($key in $values.Keys) {
 }
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -Name SmartScreenEnabled -Value Off
 
-# Defender's own scheduled scans, cache maintenance, cleanup and verification.
 Get-ScheduledTask -TaskPath '\Microsoft\Windows\Windows Defender\' -ErrorAction SilentlyContinue |
     Disable-ScheduledTask | Out-Null
 

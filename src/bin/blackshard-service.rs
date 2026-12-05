@@ -165,10 +165,8 @@ struct CorpusFileResult {
     sha256: Option<String>,
     file_size: u64,
     elapsed_micros: u64,
-    /// How much of the file the analysis covered (`Complete`, `PrefixOnly`, `TimedOut`, ...).
     completeness: String,
     container_findings: usize,
-    /// What scored, for anything not clean: `code (points): description`.
     reasons: Vec<String>,
     error: Option<String>,
 }
@@ -193,8 +191,6 @@ struct CorpusReport {
     results: Vec<CorpusFileResult>,
 }
 
-/// `--clamav-load-report <unpacked databases>`: loads them and prints how many body and logical
-/// signatures loaded, and why the rest were skipped, most common first, to show what to model next.
 fn clamav_load_report_exit_code() -> Option<i32> {
     let mut arguments = std::env::args_os();
     arguments.next();
@@ -237,7 +233,6 @@ fn corpus_evaluation_exit_code() -> Option<i32> {
     let (Some(root), Some(output)) = (arguments.next(), arguments.next()) else {
         return Some(2);
     };
-    // Optionally the unpacked ClamAV databases to evaluate with, as `--update-definitions` reports.
     let signatures = arguments.next();
     if arguments.next().is_some() {
         return Some(2);
@@ -257,8 +252,6 @@ fn corpus_evaluation_exit_code() -> Option<i32> {
     )
 }
 
-/// How fast the signature matcher alone reads the corpus, apart from everything else a scan does,
-/// so a slowdown can be told from a slower matcher.
 fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::path::Path) {
     use std::io::Read;
     const SAMPLE_BYTES: u64 = 64 * 1024 * 1024;
@@ -305,7 +298,6 @@ fn report_matcher_speed(index: &clamdb::native_index::NativeIndex, root: &std::p
         checks as f64 / mib.max(f64::EPSILON)
     );
     println!("Hottest anchors (occurrences x signatures behind them):");
-    // Read again file by file, so the report costs one file's memory, not the corpus's.
     let samples =
         files_in().filter_map(|entry| read_sample(entry.path()).map(|(_, sample)| sample));
     for (anchor, occurrences, signatures, name) in index.hottest_anchors(samples, 15) {
@@ -537,10 +529,8 @@ fn driver_change_exit_code(install: bool) -> i32 {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // Before anything can load a DLL by name.
     let dll_search_restricted = blackshard::dll_search::restrict();
     if requested_mode().as_deref() == Some(SERVICE_ARGUMENT) {
-        // Started by the service control manager: there is no console, so stderr goes nowhere.
         service_log::init(service_log::default_path())?;
     } else {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -587,8 +577,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .ok_or("usage: blackshard-service --update-definitions <blackshard data path>")?;
             let active = clamdb::downloader::download_databases(&destination)?;
 
-            // Load the databases straight back so the command fails loudly if a container was
-            // fetched and unpacked but turns out to hold nothing blackshard can evaluate.
             let mut index = clamdb::native_index::NativeIndex::new();
             let stats = index.load_from_directory(
                 &active.unpacked_path,

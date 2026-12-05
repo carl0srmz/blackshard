@@ -59,15 +59,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      # Installs the release rust-toolchain.toml names, with its components and targets.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
 
-      # build-driver.ps1 downloads a pinned, hash-checked WDK package when the runner has no WDK.
       - name: Cache the Windows Driver Kit package
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/wdk-nuget
           key: wdk-${{ hashFiles('build-driver.ps1') }}
@@ -87,7 +85,6 @@ jobs:
 
       - run: cargo test --workspace --all-targets
 
-      # Fails on any finding in the driver's own source; the WDK headers' warnings are ignored.
       - name: Analyze the driver
         shell: pwsh
         run: .\build-driver.ps1 -Analyze
@@ -97,15 +94,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          # Published builds ship a service optimised with its own scan profile (about 40% faster
-          # on the scan corpus); pull requests skip the two extra builds that takes.
           .\deploy.ps1 -ProfileGuided:($env:GITHUB_EVENT_NAME -ne 'pull_request')
           Set-Content -LiteralPath .\dist\VERSION.txt -Value $env:BLACKSHARD_VERSION -Encoding ascii
 
-      # The runner's own Windows and developer tools are a clean corpus nobody here wrote. A
-      # detection on any of it is a false positive until proven otherwise. blackshard's own files
-      # go in too: its service and UI once carried the built-in rules in the clear and were
-      # convicted by them the moment they opened.
       - name: Scan clean Windows files for false positives
         shell: pwsh
         run: |
@@ -242,14 +233,9 @@ jobs:
             throw "blackshard rejected the compact MalwareBazaar historical corpus."
           }
 
-      # Runs the installer's own script the way the setup UI does, on this throwaway runner, then
-      # removes everything again. Last in the job, because the AMSI provider it registers is loaded
-      # into every PowerShell started while it is installed.
       - name: Install, verify and uninstall the driverless build
         shell: pwsh
         env:
-          # Refuses at once, so CI never downloads the ClamAV databases from Cisco. The service
-          # keeps running without them, which is all this step needs.
           BLACKSHARD_CLAMAV_MIRROR: https://127.0.0.1:9
         run: |
           $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -280,7 +266,6 @@ jobs:
             throw "The driverless install registered the kernel driver."
           }
 
-          # Again over the top, as an upgrade would: the AMSI provider is loaded by then.
           & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $payload "vm-setup.ps1") -UiMode
           if ($LASTEXITCODE -ne 0) { throw "Reinstalling over an existing install failed with exit code $LASTEXITCODE." }
           if ((Get-Service $service).Status -ne "Running") { throw "The protection service is not running after the upgrade." }
@@ -348,7 +333,7 @@ jobs:
           Get-Content release/SHA256SUMS.txt
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: |
             release/blackshard-setup.exe
@@ -366,7 +351,6 @@ jobs:
             exit 0
           }
 
-          # A rolling prerelease: move its tag so the source archives match these binaries.
           gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$env:RELEASE_TAG" `
             -f sha=$env:GITHUB_SHA -F force=true | Out-Null
           if ($LASTEXITCODE -ne 0) {
@@ -378,8 +362,6 @@ jobs:
             Select-Object -First 1
           $sums = Get-Content release/SHA256SUMS.txt -Raw
 
-          # The prototype banner heads every testing candidate's notes. It is pinned to this
-          # commit, and a release without it is not published.
           $banner = "assets/proto.png"
           gh api "repos/$env:GITHUB_REPOSITORY/contents/$banner`?ref=$env:GITHUB_SHA" --jq .sha | Out-Null
           if ($LASTEXITCODE -ne 0) {
@@ -420,9 +402,6 @@ jobs:
           gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY `
             --prerelease --title "testing candidate ($version)" --notes-file notes.md
 
-  # The engine is platform independent, so it is built and tested on Linux as well: minutes
-  # instead of the Windows job's half hour, which makes it the quick signal. The Windows job
-  # remains the gate; this one covers everything in the library that is not Windows-only.
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -433,7 +412,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           cache-on-failure: false
 
@@ -452,24 +431,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          # The base commit, to tell whether this change touched Cargo.lock.
           fetch-depth: 0
 
-      # Installs the release rust-toolchain.toml names, with its components and targets.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad
         with:
           tool: cargo-audit
 
-      # Ignored advisories, each with the reason it does not apply, live in .cargo/audit.toml.
-      #
-      # Advisories are published every day against crates that have not changed, so failing on
-      # every one turned unrelated pushes and every nightly run red. A change that updates
-      # Cargo.lock into an advisory still fails here. An advisory against dependencies the change
-      # did not touch is reported as a warning instead: it reaches you as a Dependabot alert and a
-      # security update pull request, which is where it gets fixed.
       - name: Run cargo audit
         shell: bash
         env:
@@ -498,7 +468,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      # Installs the release rust-toolchain.toml names, with its components and targets.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
@@ -507,8 +476,6 @@ jobs:
       - name: Download and index the live ClamAV databases
         shell: pwsh
         run: |
-          # Exercises the whole native path end to end: HTTPS fetch, CVD header and MD5
-          # verification, tar extraction and signature indexing, with no ClamAV binaries present.
           $data = Join-Path $env:RUNNER_TEMP "definitions"
           New-Item -ItemType Directory -Path $data -Force | Out-Null
           .\target\release\blackshard-service.exe --update-definitions $data
@@ -516,13 +483,10 @@ jobs:
             throw "The native definition pipeline failed with exit code $LASTEXITCODE."
           }
 
-      # The same clean files, now against every signature ClamAV publishes that blackshard
-      # understands: this is where a loose signature or a matcher bug would convict clean software.
       - name: Scan clean Windows files against the live signatures
         shell: pwsh
         run: |
           $data = Join-Path $env:RUNNER_TEMP "definitions"
-          # A second update finds the generation current and reports where it is unpacked.
           $report = & .\target\release\blackshard-service.exe --update-definitions $data
           if ($LASTEXITCODE -ne 0) { throw "The definition update failed with exit code $LASTEXITCODE." }
           $report | Write-Host
@@ -554,18 +518,14 @@ jobs:
           toolchain: nightly
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad
         with:
           tool: cargo-fuzz
 
-      # Every target runs even when an earlier one fails, so one report covers them all.
       - name: Fuzz every target
         id: fuzz
         shell: pwsh
         run: |
-          # cargo-fuzz builds with MSVC's address sanitizer, so it needs the Visual Studio developer
-          # environment. vswhere finds the installation whatever its edition, and the environment
-          # is loaded into this session once instead of being re-entered per target.
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $loader = Join-Path $env:RUNNER_TEMP "vs-environment.cmd"
@@ -582,7 +542,6 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += $target }
           }
           "failed=$($failed -join ', ')" >> $env:GITHUB_OUTPUT
-          # The report step below fails the job; the last target's exit code must not decide it here.
           exit 0
 
       - name: Upload fuzz failure reproducers

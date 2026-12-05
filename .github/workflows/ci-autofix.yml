@@ -1,22 +1,10 @@
 name: ci-autofix
 
-# When security-ci or performance fails, tools/Repair-FailedRun.ps1 repairs what is mechanical
-# (formatting, machine-fixable lints, dependencies with a fixed release, one rerun for runner or
-# network trouble) as a pull request from autofix/<branch>, and writes up the rest with the error
-# lines pulled from the log: on the run's pull request, or as an issue that the second job closes
-# once the branch is green. Nothing merges on its own.
-#
-# No AI and no secrets: only the workflow's own token. Its pull requests start no CI by themselves,
-# so the script dispatches security-ci on the repair branch. The tooling runs from the default
-# branch; only the repairs touch the failed commit. Forks are never processed. The job that runs
-# the failed commit's code (compute) can read but not write; the job that writes (apply) runs none.
-
 on:
   workflow_run:
     workflows: ["security-ci", "performance"]
     types: [completed]
 
-# Each job asks for what it needs; close-resolved below only touches issues.
 permissions:
   issues: write
 
@@ -25,10 +13,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Runs cargo on the failed commit, which executes that commit's build scripts and proc macros.
-  # Those are code from a branch (a Dependabot one included), so this job holds no token that can
-  # write, keeps no credentials in the checkouts, and saves no cache into the default branch's
-  # scope. It hands its repair over as a patch.
   compute:
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
@@ -40,7 +24,6 @@ jobs:
       actions: read
       contents: read
     env:
-      # Untracked, beside the checkouts; job-level env cannot see the runner context.
       STATE: ${{ github.workspace }}/repair-state
 
     steps:
@@ -54,7 +37,6 @@ jobs:
           path: failed
           persist-credentials: false
 
-      # The only step with a token, and it runs nothing from the failed commit.
       - name: Read the failed run
         shell: pwsh
         env:
@@ -63,18 +45,16 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: .\tools\Repair-FailedRun.ps1 -Mode Collect -RunId $env:RUN_ID -StateDirectory $env:STATE
 
-      # The release the failed commit pins; an older commit without rust-toolchain.toml gets the
-      # runner's stable, which ships rustfmt and clippy.
       - name: Install the failed commit's Rust toolchain
         working-directory: failed
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           workspaces: failed
           save-if: false
 
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad
         with:
           tool: cargo-audit
 
@@ -88,8 +68,6 @@ jobs:
           path: ${{ env.STATE }}
           retention-days: 3
 
-  # Pushes the repair and reports. It compiles nothing: the patch is applied as text, and only
-  # if it changes nothing but Rust sources and Cargo.lock.
   apply:
     needs: compute
     runs-on: windows-2022
@@ -102,7 +80,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      # Untracked, beside the checkouts; job-level env cannot see the runner context.
       STATE: ${{ github.workspace }}/repair-state
 
     steps:

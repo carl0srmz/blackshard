@@ -4,9 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use yara_x::{Compiler, Rules, Scanner};
 
-/// The built-in rules as written. Only ever read at compile time, to build `BUILTIN_RULES_MASKED`:
-/// a program carrying this text in the clear carries every string the rules look for, side by
-/// side, and blackshard's own service and UI were convicted by their own rules.
 const BUILTIN_RULES: &str = r#"
 rule blackshard_harmless_self_test {
     strings:
@@ -27,9 +24,6 @@ rule blackshard_powershell_obfuscated_download_execute {
         $execute1 = "Invoke-Expression" ascii wide nocase
         $execute2 = "IEX(" ascii wide nocase
     condition:
-        // A script's words. Programs that handle PowerShell (blackshard's own command-line
-        // rules among them) carry all four as ordinary strings; a program that runs such a
-        // script is judged by its command line when it does.
         not (uint16(0) == 0x5A4D)
             and 1 of ($ps*) and 1 of ($encode*) and 1 of ($download*) and 1 of ($execute*)
 }
@@ -43,9 +37,6 @@ rule blackshard_powershell_amsi_bypass_sequence {
         $tamper2 = "GetProcAddress" ascii wide nocase
         $reflect = "GetField" ascii wide nocase
     condition:
-        // A script's words too. PowerShell's own engine (System.Management.Automation.dll)
-        // holds the AMSI code these name, so as an executable it always matched; scripts that
-        // tamper with AMSI are still seen as text, through AMSI itself.
         not (uint16(0) == 0x5A4D)
             and 2 of ($amsi*) and 1 of ($tamper*) and $reflect
 }
@@ -82,17 +73,11 @@ rule blackshard_office_macro_autoexec_shell_chain {
         $vba2 = "End Function" ascii wide nocase
         $vba3 = "Attribute VB_" ascii wide
     condition:
-        // Executables mention these words as ordinary strings, and so do large scripts and
-        // bundles; the macro text this looks for is a few kilobytes of Visual Basic, which ends
-        // its procedures and names its modules as no JavaScript does (Windows' own Cortana
-        // scripts have an `autoOpen`, a `createObject` and a `rundll32` between them).
         not (uint16(0) == 0x5A4D) and filesize < 1MB
             and 1 of ($auto*) and 1 of ($shell*) and 1 of ($payload*) and 1 of ($vba*)
 }
 "#;
 
-/// `BUILTIN_RULES` as it is stored in the binary: each byte XORed with a mask that changes with
-/// its position, so no run of rule text, ASCII or UTF-16, survives in the file.
 const BUILTIN_RULES_MASKED: [u8; BUILTIN_RULES.len()] = mask_rules(BUILTIN_RULES.as_bytes());
 
 const fn rule_mask(index: usize) -> u8 {
@@ -173,15 +158,6 @@ pub struct RuleEngine {
     policies: Arc<HashMap<String, RulePolicy>>,
 }
 
-/// How long the rules may take over one file.
-///
-/// YARA-X counts time in whole seconds: a background thread ticks once a second, and a scan's
-/// deadline is the current tick plus its timeout rounded up to whole seconds. A timeout of 250 ms
-/// was therefore one tick, and ran out at the next tick, wherever that fell: anywhere from at once
-/// to a second later. Scans of a few milliseconds timed out at random (2 of 7,738 clean files in
-/// one run, 16 ms and 47 ms in), losing what the rules would have found and leaving a verdict that
-/// is never cached. Two ticks give every scan at least a full second, far more than the rules take
-/// over the largest file read (60 ms for 64 MB on two cores).
 const RULE_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl RuleEngine {
@@ -219,8 +195,6 @@ impl RuleEngine {
     }
 
     pub fn scan(&self, bytes: &[u8]) -> Result<Vec<RuleMatch>, String> {
-        // Making a scanner builds a WebAssembly store, which costs more than scanning a small
-        // file, so each thread keeps its scanner for as long as it scans with the same rules.
         SCANNER.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot
@@ -277,19 +251,13 @@ impl RuleEngine {
     }
 }
 
-/// A scanner together with the rules it borrows from.
 struct CachedScanner {
-    // Declared first so it is dropped first: it points into `rules`.
     scanner: Scanner<'static>,
     rules: Arc<Rules>,
 }
 
 impl CachedScanner {
     fn new(rules: Arc<Rules>) -> Self {
-        // SAFETY: the scanner borrows the `Rules` inside the `Arc`, which this struct keeps alive
-        // for as long as the scanner exists (fields drop in declaration order, scanner first), and
-        // `Rules` is never mutated once built. The borrow is extended to 'static only so the two
-        // can be stored together; nothing outside this struct ever sees the extended lifetime.
         let scanner = Scanner::new(unsafe { &*Arc::as_ptr(&rules) });
         Self { scanner, rules }
     }
@@ -404,8 +372,6 @@ mod tests {
     fn built_in_rules_are_stored_masked_and_read_back_whole() {
         assert_eq!(builtin_rules_source(), BUILTIN_RULES);
 
-        // What the binary carries must not match the rules: neither the words they look for nor
-        // the rule text itself, in either of the encodings the rules search.
         let stored = BUILTIN_RULES_MASKED.as_slice();
         let folded = stored.to_ascii_lowercase();
         for word in [
@@ -560,17 +526,14 @@ mod tests {
                 .any(|found| found.identifier == "blackshard_office_macro_autoexec_shell_chain")
         };
         assert!(matched(macro_text.as_bytes()));
-        // The same words inside an executable, or in two megabytes of other text.
         let mut executable = b"MZ".to_vec();
         executable.extend_from_slice(macro_text.as_bytes());
         assert!(!matched(&executable));
         let mut large = macro_text.as_bytes().to_vec();
         large.resize(2 << 20, b' ');
         assert!(!matched(&large));
-        // A script naming the same things, as Windows' own Cortana scripts do: no Visual Basic.
         let script = b"function autoOpen(){var s=createObject('x');run('rundll32 a.dll')}";
         assert!(!matched(script));
-        // A module as Office stores it, once decompressed, names itself.
         let module = b"Attribute VB_Name = \"Module1\"\r\nSub Document_Open()\r\n\
             CreateObject(\"Shell.Application\").ShellExecute \"mshta\", u\r\n";
         assert!(matched(module));
@@ -578,9 +541,6 @@ mod tests {
 
     #[test]
     fn a_scan_is_not_cut_short_by_the_next_tick_of_the_timeout_clock() {
-        // YARA-X times scans out at the ticks of a clock that ticks once a second. Scanning back
-        // to back for over two seconds, some scan is running at each tick; with a timeout of one
-        // tick, that scan failed however quickly it would have finished.
         let engine = RuleEngine::builtin().unwrap();
         let text =
             b"Set objShell = CreateObject(\"WScript.Shell\") ' harmless test text\n".repeat(4096);

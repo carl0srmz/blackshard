@@ -1,41 +1,5 @@
 #Requires -Version 5.1
 
-<#
-.SYNOPSIS
-Imports a YARA-Forge rule package into a blackshard definition bundle.
-
-.DESCRIPTION
-YARA-Forge aggregates the public YARA rule repositories into deduplicated, quality graded packages
-that are guaranteed to compile. It is preferred over importing each upstream repository separately
-because it tracks the licence of every rule and lets the restrictive ones be excluded.
-
-Three tiers are published:
-
-  core      highest confidence, lowest false positive risk, and the default here
-  extended  broader coverage with a correspondingly higher false positive rate
-  full      everything, including rules that are noisy or expensive to evaluate
-
-Only the release asset is downloaded; its SHA-256 is recorded in the bundle provenance so a later
-build can prove which package it consumed. The resulting rules are handed to Import-YaraSource.ps1,
-which performs the actual bundle merge.
-
-.PARAMETER Tier
-Which YARA-Forge package to import. Defaults to 'core'.
-
-.PARAMETER Tag
-A specific YARA-Forge release tag, for example '20260913'. Defaults to the latest release.
-
-.PARAMETER ExcludeLicensePattern
-A regular expression matched against each rule's `license` metadata. Any rule that matches is
-dropped before import. Nothing is excluded by default.
-
-The core tier is dominated by the Detection Rule License 1.1, which permits commercial use with
-attribution, alongside Apache-2.0, BSD-2-Clause, MIT and CC BY 4.0. None of these forbid commercial
-use, so no exclusion is needed for a straightforward deployment. Use this parameter if a specific
-licence is incompatible with how you intend to redistribute the bundle; the extended and full tiers
-draw from a wider set of sources than core, so review their mix before shipping them.
-#>
-
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -65,15 +29,6 @@ $repository = 'YARAHQ/yara-forge'
 $headers = @{ 'User-Agent' = 'blackshard-yara-forge-importer' }
 
 function Remove-RulesByLicense {
-    <#
-    .SYNOPSIS
-    Copies a rule file, omitting every rule whose license metadata matches a pattern.
-
-    .DESCRIPTION
-    Rules are delimited by a top level `rule` keyword, so the file is walked a line at a time while
-    tracking brace depth. Anything outside a rule body, such as the import statements, is always
-    preserved.
-    #>
     param(
         [Parameter(Mandatory)][string]$InputPath,
         [Parameter(Mandatory)][string]$OutputPath,

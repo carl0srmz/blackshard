@@ -1,25 +1,3 @@
-//! Native reader for the ClamAV signature databases blackshard consumes directly.
-//!
-//! The hash families are handled here directly, and `.ndb` body signatures and `.ldb` logical
-//! signatures through the matcher in [`super::pattern`]. Bytecode is not evaluated yet:
-//!
-//! | Extension       | Layout                               | Meaning                       |
-//! |-----------------|--------------------------------------|-------------------------------|
-//! | `.hdb` / `.hdu` | `MD5:FileSize:Name`                  | whole file MD5                |
-//! | `.hsb` / `.hsu` | `SHA:FileSize:Name`                  | whole file SHA-256            |
-//! | `.mdb` / `.mdu` | `PESectionSize:MD5:Name`             | PE section MD5                |
-//! | `.msb` / `.msu` | `PESectionSize:SHA256:Name`          | PE section SHA-256            |
-//! | `.ndb`          | `Name:Target:Offset:HexSignature`    | byte pattern in the file      |
-//! | `.ldb`          | `Name;Target;Expression;Sub;Sub...`  | several patterns and a rule   |
-//! | `.fp`           | `MD5:FileSize:Name`                  | allowlist, suppresses matches |
-//! | `.sfp`          | `SHA:FileSize:Name`                  | allowlist, suppresses matches |
-//!
-//! Note that the section families put the size *first*; this is a genuine quirk of the format and
-//! not a transcription error. A size of `*` matches any size.
-//!
-//! The `u`-suffixed variants hold potentially unwanted applications and are only loaded when the
-//! caller opts in, since convicting PUA by default produces false positives on legitimate software.
-
 use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -27,40 +5,24 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-/// Longest line accepted from a database file, guarding against a corrupt or hostile feed.
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
-/// A database file is read this much at a time, and each batch parsed on every core at once, so a
-/// load holds at most this much of a file's text while the lines are turned into signatures.
 const BATCH_BYTES: usize = 32 << 20;
 
-/// A batch is not split into parts smaller than this, which would cost more to hand to a thread
-/// than to parse.
 const MIN_PART_BYTES: usize = 1 << 20;
 
-/// The size an entry with the `*` wildcard records: it matches a subject of any size.
 const ANY_SIZE: u32 = u32::MAX;
 
-/// How many distinct name stems a table can hold: the low 24 bits of [`HashEntry::stem`].
 const MAX_STEMS: u32 = 1 << 24;
 
-/// One hash signature, kept small: there are millions. 28 bytes for an MD5, 44 for a SHA-256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HashEntry<const N: usize> {
     hash: [u8; N],
-    /// [`ANY_SIZE`] for the `*` wildcard. No ClamAV hash signature names a size of 4 GiB or more,
-    /// and one that did would not be loaded.
     size: u32,
-    /// The name, which is nearly always `Family-Number` or `Family-Number-Revision`: the family,
-    /// shared by every signature that names it, as an index into the table's stems in the low 24
-    /// bits; above them how the name goes on, as [`split_name`] tells.
     stem: u32,
     number: u32,
 }
 
-/// A threat name as `(stem, form, number)`: `form` 0 is the whole name in the stem, 1 is
-/// `stem-number`, and 2 to 255 are `stem-number-revision` with the revision `form - 2`. Only a
-/// name written exactly so, without leading zeros, is split, so every name reads back as it was.
 fn split_name(name: &str) -> (&str, u8, u32) {
     let number = |digits: &str| -> Option<u32> {
         let plain = !digits.is_empty()
@@ -85,19 +47,11 @@ fn split_name(name: &str) -> (&str, u8, u32) {
     (name, 0, 0)
 }
 
-/// A sorted, binary searchable table of fixed width digests.
-///
-/// Each entry used to carry its own `String` and an `Option<u64>`: about 104 bytes, with an
-/// allocation, for each of the 3.2 million hashes in the ClamAV database. Names were then kept end
-/// to end in one string, 23 bytes each on average; now only the 265 thousand distinct families
-/// are, and an entry holds the number that tells its name from the others of its family.
 #[derive(Debug, Clone)]
 pub struct HashTable<const N: usize> {
     entries: Vec<HashEntry<N>>,
-    /// Stem `n` is `stems[stem_starts[n]..stem_starts[n + 1]]`.
     stems: String,
     stem_starts: Vec<u32>,
-    /// Finds a stem already held while a load is under way; emptied once it is over.
     interned: std::collections::HashMap<Box<str>, u32>,
 }
 
@@ -130,7 +84,6 @@ impl<const N: usize> HashTable<N> {
         &self.stems[self.stem_starts[index] as usize..self.stem_starts[index + 1] as usize]
     }
 
-    /// The index of `stem`, added if new; `None` once the table holds [`MAX_STEMS`].
     fn intern(&mut self, stem: &str) -> Option<u32> {
         if let Some(index) = self.interned.get(stem) {
             return Some(*index);
@@ -145,7 +98,6 @@ impl<const N: usize> HashTable<N> {
         Some(index)
     }
 
-    /// Adds a signature; `false` if it cannot be held.
     fn push(&mut self, hash: [u8; N], size: Option<u64>, name: &str) -> bool {
         let size = match size {
             None => ANY_SIZE,
@@ -167,7 +119,6 @@ impl<const N: usize> HashTable<N> {
         true
     }
 
-    /// Moves `other`'s entries, read from a later part of the same load, to the end of this one.
     fn append(&mut self, other: Self) {
         let moved: Vec<Option<u32>> = (0..other.stem_starts.len() as u32 - 1)
             .map(|index| self.intern(other.stem(index)))
@@ -197,15 +148,12 @@ impl<const N: usize> HashTable<N> {
         }
     }
 
-    /// Returns the threat name recorded for `hash`, provided the declared size also matches.
     pub fn lookup(&self, hash: &[u8; N], size: Option<u64>) -> Option<String> {
         let found = self
             .entries
             .binary_search_by(|entry| entry.hash.cmp(hash))
             .ok()?;
 
-        // Several signatures may share a digest while pinning different sizes, so walk outwards
-        // from the hit until the digest changes.
         let mut low = found;
         while low > 0 && self.entries[low - 1].hash == *hash {
             low -= 1;
@@ -229,7 +177,6 @@ fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
-/// Calls `each` with the text of `path`, a batch of whole lines at a time.
 fn for_each_batch(path: &Path, mut each: impl FnMut(&str)) -> io::Result<()> {
     let mut file = File::open(path)?;
     let mut pending: Vec<u8> = Vec::new();
@@ -241,7 +188,6 @@ fn for_each_batch(path: &Path, mut each: impl FnMut(&str)) -> io::Result<()> {
         } else {
             match pending.iter().rposition(|byte| *byte == b'\n') {
                 Some(newline) => newline + 1,
-                // One line longer than a batch: keep reading until it ends.
                 None => continue,
             }
         };
@@ -256,8 +202,6 @@ fn for_each_batch(path: &Path, mut each: impl FnMut(&str)) -> io::Result<()> {
     }
 }
 
-/// The signature lines in `text`, skipping blank lines and comments. A line too long to be a
-/// signature is `None`, so it can be counted.
 fn signature_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
     text.split('\n').filter_map(|line| {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -269,9 +213,6 @@ fn signature_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
     })
 }
 
-/// Splits `text` at line ends into parts and runs `parse` on them on every core at once, returning
-/// the results in the order of the text. There are several parts per core, taken in turn, so a
-/// core that drew slow lines does not hold the others up.
 fn parse_parts<T: Send>(text: &str, parse: impl Fn(&str) -> T + Sync) -> Vec<T> {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let count = (text.len() / MIN_PART_BYTES).clamp(1, cores * 4);
@@ -324,9 +265,6 @@ fn parse_parts<T: Send>(text: &str, parse: impl Fn(&str) -> T + Sync) -> Vec<T> 
     done.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Reads `path` a batch at a time, parses each batch on every core with `parse`, and hands the
-/// results to `merge` in order on a thread of its own, so one batch is merged while the next is
-/// read and parsed.
 fn load_lines<T: Send>(
     path: &Path,
     parse: impl Fn(&str) -> T + Sync,
@@ -340,7 +278,6 @@ fn load_lines<T: Send>(
             }
         });
         let read = for_each_batch(path, |text| {
-            // The merger only stops early by panicking, which the join below passes on.
             let _ = sender.send(parse_parts(text, &parse));
         });
         drop(sender);
@@ -353,15 +290,12 @@ fn load_lines<T: Send>(
 
 fn size_matches(signature_size: Option<u64>, subject_size: Option<u64>) -> bool {
     match (signature_size, subject_size) {
-        // A `*` wildcard in the signature matches regardless of what the subject reports.
         (None, _) => true,
         (Some(expected), Some(actual)) => expected == actual,
-        // The signature pins a size but the subject's is unknown, so it cannot be confirmed.
         (Some(_), None) => false,
     }
 }
 
-/// The digests of one PE section, used to query the `.mdb` and `.msb` families.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionDigest {
     pub size: u64,
@@ -369,33 +303,25 @@ pub struct SectionDigest {
     pub sha256: [u8; 32],
 }
 
-/// A detection produced by the native index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMatch {
     pub threat_name: String,
     pub origin: MatchOrigin,
 }
 
-/// What looking for body signatures in a file came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternOutcome {
     pub matched: Option<IndexMatch>,
-    /// Whether every candidate was checked; see [`super::pattern::Scanned::complete`]. A file
-    /// that was not completely checked must not be taken for clean.
     pub complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchOrigin {
-    /// A whole file digest matched.
     WholeFile,
-    /// An individual PE section digest matched, which also catches repacked variants.
     PeSection,
-    /// A byte pattern matched inside the file, which catches a family rather than one sample.
     Pattern,
 }
 
-/// Every hash family blackshard loads out of an unpacked ClamAV database directory.
 #[derive(Debug, Clone, Default)]
 pub struct NativeIndex {
     file_sha256: HashTable<32>,
@@ -404,39 +330,26 @@ pub struct NativeIndex {
     section_md5: HashTable<16>,
     allow_sha256: HashSet<[u8; 32]>,
     allow_md5: HashSet<[u8; 16]>,
-    /// File sizes named by whole-file MD5 signatures and MD5 allowlist entries, so a caller can
-    /// skip hashing a large file with MD5 when no MD5 entry could possibly match it.
     md5_sizes: HashSet<u64>,
-    /// Set when some MD5 entry uses the `*` size wildcard, which could match a file of any size.
     md5_any_size: bool,
-    /// Section sizes named by section signatures, so only sections that could match are hashed.
     section_sizes: HashSet<u64>,
-    /// Set when some section signature uses the `*` size wildcard.
     section_any_size: bool,
     patterns: super::pattern::PatternSet,
-    /// Which files ClamAV normalizes as text; see `filetypes`.
     file_types: super::filetypes::FileTypes,
 }
 
-/// Which database families a load should consider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadOptions {
-    /// Include the `u`-suffixed potentially unwanted application databases. Off by default, since
-    /// convicting PUA without the user asking produces false positives on legitimate software.
     pub include_pua: bool,
 }
 
-/// How many signatures a load added, broken down by family.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadStats {
     pub file_hashes: usize,
     pub section_hashes: usize,
     pub allowlist_entries: usize,
-    /// `.ndb` body signatures kept.
     pub patterns: usize,
-    /// `.ndb` lines that use features the matcher does not model, or are too weak to convict on.
     pub patterns_skipped: usize,
-    /// How many of the skipped lines each unmodelled feature accounts for.
     pub pattern_skip_reasons: std::collections::BTreeMap<&'static str, usize>,
 }
 
@@ -458,7 +371,6 @@ impl NativeIndex {
         Self::default()
     }
 
-    /// Total number of convicting signatures held, excluding allowlist entries.
     pub fn len(&self) -> usize {
         self.file_sha256.len()
             + self.file_md5.len()
@@ -475,7 +387,6 @@ impl NativeIndex {
         self.allow_sha256.len() + self.allow_md5.len()
     }
 
-    /// Loads every recognised database file beneath `root`.
     pub fn load_from_directory<P: AsRef<Path>>(
         &mut self,
         root: P,
@@ -512,15 +423,12 @@ impl NativeIndex {
         Ok(stats)
     }
 
-    /// Loads one database file, dispatching on its extension.
     pub fn load_from_file<P: AsRef<Path>>(&mut self, path: P) -> io::Result<LoadStats> {
         let stats = self.load_file(path.as_ref())?;
         self.finish();
         Ok(stats)
     }
 
-    /// Reads one database file, dispatching on its extension. The caller sorts and builds the
-    /// indexes with [`NativeIndex::finish`] once every file is in.
     fn load_file(&mut self, path: &Path) -> io::Result<LoadStats> {
         let extension = path
             .extension()
@@ -569,7 +477,6 @@ impl NativeIndex {
         Ok(stats)
     }
 
-    /// Adds the hashes of `other`, read from a later part of the same load.
     fn absorb(&mut self, other: NativeIndex) {
         self.file_sha256.append(other.file_sha256);
         self.file_md5.append(other.file_md5);
@@ -621,12 +528,10 @@ impl NativeIndex {
         })
     }
 
-    /// `(anchor occurrences, whole-signature checks)` the body matcher has done so far.
     pub fn pattern_work(&self) -> (u64, u64) {
         self.patterns.work()
     }
 
-    /// See [`crate::clamdb::pattern::PatternSet::costliest_signatures`].
     pub fn costliest_signatures<T: AsRef<[u8]>>(
         &self,
         texts: impl Iterator<Item = T>,
@@ -635,7 +540,6 @@ impl NativeIndex {
         self.patterns.costliest_signatures(texts, top)
     }
 
-    /// See [`crate::clamdb::pattern::PatternSet::hottest_anchors`].
     pub fn hottest_anchors<T: AsRef<[u8]>>(
         &self,
         texts: impl Iterator<Item = T>,
@@ -644,8 +548,6 @@ impl NativeIndex {
         self.patterns.hottest_anchors(texts, top)
     }
 
-    /// Looks for a body signature in `sample`, the start of a file of `file_size` bytes. Files
-    /// vouched for by the allowlists are never convicted.
     pub fn evaluate_patterns(
         &self,
         sample: &[u8],
@@ -656,8 +558,6 @@ impl NativeIndex {
         self.evaluate_patterns_in(sample, file_size, sha256, md5, None)
     }
 
-    /// [`NativeIndex::evaluate_patterns`] for a file that came out of `container`, which the
-    /// signatures that hold only inside one are judged by.
     pub fn evaluate_patterns_in(
         &self,
         sample: &[u8],
@@ -677,7 +577,6 @@ impl NativeIndex {
             threat_name: name.to_owned(),
             origin: MatchOrigin::Pattern,
         };
-        // Text ClamAV extracts is matched as the type it hands it over as, untyped and as it is.
         if let Some(kind) = super::container::extracted() {
             let scanned = self.patterns.scan_extracted(sample, kind, container);
             return PatternOutcome {
@@ -685,10 +584,8 @@ impl NativeIndex {
                 complete: scanned.complete,
             };
         }
-        // Typed once: a page or text is normalized only when all of it is here, and not too big.
         let whole = !truncated && file_size <= super::htmlnorm::MAX_NORMALIZED_PAGE;
         let typing = self.file_types.classify(sample, whole);
-        // A mail message is matched as it is against the signatures for mail.
         let raw = self
             .patterns
             .scan_typed(sample, file_size, truncated, container, typing.mail);
@@ -700,8 +597,6 @@ impl NativeIndex {
         }
         let mut complete = raw.complete;
         if typing.html {
-            // A page is matched against HTML signatures only as ClamAV normalizes it: its text
-            // without comments, then (for a page of up to 2 MB) its text without tags.
             let page = super::htmlnorm::normalize(sample);
             let mut texts = vec![&page.nocomment];
             if file_size <= super::htmlnorm::MAX_NOTAGS_PAGE {
@@ -717,7 +612,6 @@ impl NativeIndex {
                     };
                 }
             }
-            // A page is not normalized as text too: ClamAV leaves it to the HTML signatures.
         }
         if file_size > super::textnorm::MAX_NORMALIZED_FILE || !typing.text {
             return PatternOutcome {
@@ -725,8 +619,6 @@ impl NativeIndex {
                 complete,
             };
         }
-        // Text ClamAV would normalize is matched again, normalized, against the signatures
-        // written for normalized text and those for any file.
         let normalized = super::textnorm::normalize(sample);
         let text = self.patterns.scan_normalized_text(&normalized, container);
         PatternOutcome {
@@ -735,10 +627,6 @@ impl NativeIndex {
         }
     }
 
-    /// Parses one signature line. Returns whether it was understood and stored.
-    ///
-    /// `hash_first` distinguishes the whole file families (`hash:size:name`) from the PE section
-    /// families, which invert the first two fields (`size:hash:name`).
     fn ingest(&mut self, line: &str, family: Family, hash_first: bool) -> bool {
         let mut parts = line.splitn(3, ':');
         let (Some(first), Some(second), Some(name)) = (parts.next(), parts.next(), parts.next())
@@ -750,8 +638,6 @@ impl NativeIndex {
         } else {
             (second.trim(), first.trim())
         };
-        // A trailing number is a fourth field, the oldest engine the signature is for, not part
-        // of the name, which may itself hold colons.
         let name = name.trim();
         let name = match name.rsplit_once(':') {
             Some((head, level))
@@ -823,8 +709,6 @@ impl NativeIndex {
                 self.allow_md5.insert(hash);
                 self.note_md5_size(size);
             }
-            // SHA-1 signatures also appear in `.hsb`; blackshard does not compute SHA-1, so they
-            // are skipped rather than stored where they could never match.
             _ => return false,
         }
         true
@@ -848,11 +732,6 @@ impl NativeIndex {
         }
     }
 
-    /// The digests of the PE sections in `bytes` that a section signature could match.
-    ///
-    /// Hashing every section of every executable twice was the costliest part of a lookup, and
-    /// usually for nothing: with no section signatures loaded nothing is parsed at all, and
-    /// otherwise only sections of a size some signature names are hashed.
     pub fn section_digests(&self, bytes: &[u8]) -> Vec<SectionDigest> {
         if self.section_sha256.is_empty() && self.section_md5.is_empty() {
             return Vec::new();
@@ -862,10 +741,6 @@ impl NativeIndex {
         })
     }
 
-    /// Whether a whole-file MD5 of a file this size could match anything in the index.
-    ///
-    /// MD5 is the slower of the two digests, and for a multi-gigabyte file it dominates the scan,
-    /// so callers only compute it when this says it can matter.
     pub fn wants_file_md5(&self, file_size: u64) -> bool {
         self.md5_any_size || self.md5_sizes.contains(&file_size)
     }
@@ -875,7 +750,6 @@ impl NativeIndex {
         self.file_sha256.sort();
     }
 
-    /// Sorts the hash tables and builds the pattern index, all at once.
     fn finish(&mut self) {
         let Self {
             file_sha256,
@@ -896,16 +770,11 @@ impl NativeIndex {
         });
     }
 
-    /// True when ClamAV's own false positive lists vouch for this file.
     pub fn is_allowlisted(&self, sha256: &[u8; 32], md5: Option<&[u8; 16]>) -> bool {
         self.allow_sha256.contains(sha256)
             || md5.is_some_and(|digest| self.allow_md5.contains(digest))
     }
 
-    /// Evaluates a whole file digest against the hash databases.
-    ///
-    /// Retained for callers that only have a SHA-256 to hand; prefer [`NativeIndex::evaluate`],
-    /// which also consults the section databases and the allowlists.
     pub fn evaluate_sha256(&self, sha256: &[u8], file_size: Option<u64>) -> Option<String> {
         let hash: [u8; 32] = sha256.try_into().ok()?;
         if self.allow_sha256.contains(&hash) {
@@ -914,11 +783,6 @@ impl NativeIndex {
         self.file_sha256.lookup(&hash, file_size)
     }
 
-    /// Full evaluation of one sample.
-    ///
-    /// The allowlists are consulted first and short circuit everything else, so a file vouched for
-    /// by ClamAV's own false positive lists can never be convicted here. Whole file hashes are
-    /// checked before section hashes because they are the more specific claim.
     pub fn evaluate(
         &self,
         sha256: &[u8; 32],
@@ -963,11 +827,6 @@ impl NativeIndex {
     }
 }
 
-/// Computes the MD5 and SHA-256 of every PE section present in `bytes`.
-///
-/// Sections whose declared extent falls outside the buffer are skipped, so a truncated or
-/// malformed sample simply yields fewer digests rather than an error. Zero length sections carry
-/// no distinguishing content and are ignored.
 pub fn pe_section_digests(bytes: &[u8]) -> Vec<SectionDigest> {
     section_digests_where(bytes, |_| true)
 }
@@ -1092,7 +951,6 @@ mod tests {
             .matched
             .is_none());
 
-        // A file ClamAV vouches for is never convicted by a pattern.
         write(
             directory.path(),
             "daily.fp",
@@ -1416,7 +1274,6 @@ mod tests {
             .is_none());
     }
 
-    /// Builds a 64 bit PE with a single 0x1000 byte section starting at file offset 0x200.
     fn minimal_pe(section_body: u8) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x1200];
         bytes[0..2].copy_from_slice(b"MZ");
@@ -1498,8 +1355,6 @@ mod tests {
         let original = minimal_pe(0xc3);
         let section = pe_section_digests(&original).remove(0);
 
-        // The section body is unchanged but the file as a whole is not, which is exactly the case
-        // whole file hashing misses and section hashing is meant to catch.
         let mut repacked = original.clone();
         repacked.extend_from_slice(b"appended packer stub");
         assert_ne!(
@@ -1553,7 +1408,6 @@ mod tests {
             .load_from_directory(directory.path(), LoadOptions::default())
             .unwrap();
         assert!(index.wants_file_md5(4096));
-        // A SHA-256 wildcard does not make MD5 worth computing.
         assert!(!index.wants_file_md5(5 * 1024 * 1024 * 1024));
 
         write(
@@ -1594,12 +1448,8 @@ mod tests {
         assert!(pe_section_digests(b"not an executable at all").is_empty());
     }
 
-    /// A database of signatures written against normalized text, and file type magic that makes
-    /// mail and HTML something else.
     fn text_index() -> NativeIndex {
         let directory = tempfile::tempdir().unwrap();
-        // "vssadmin delete shadows /all /quiet", and a logical one for "iex (new-object" and
-        // "downloadstring(".
         write(
             directory.path(),
             "daily.ndb",
@@ -1644,7 +1494,6 @@ mod tests {
         let index = text_index();
         let script = b"@echo off\r\nVSSADMIN   Delete\tShadows /ALL /Quiet\r\nexit\r\n";
         assert_eq!(matched(&index, script).as_deref(), Some("Win.Test.Shadows"));
-        // UTF-16 with a byte order mark reads as the ASCII it spells.
         let wide: Vec<u8> = [0xff, 0xfe]
             .into_iter()
             .chain(
@@ -1654,12 +1503,10 @@ mod tests {
             )
             .collect();
         assert_eq!(matched(&index, &wide).as_deref(), Some("Win.Test.Cradle"));
-        // A signature for any file is matched against the normalized text too.
         assert_eq!(
             matched(&index, b"FORMAT   C: /FS:NTFS /Q /Y\r\n").as_deref(),
             Some("Win.Test.AnyFile")
         );
-        // The raw bytes of a file, text or not, never match a signature for normalized text.
         let mut program = b"MZ\x90\x00".to_vec();
         program.extend_from_slice(b"vssadmin delete shadows /all /quiet");
         assert_eq!(matched(&index, &program), None);
@@ -1669,7 +1516,6 @@ mod tests {
     fn mail_html_and_partly_read_files_are_not_normalized_as_text() {
         let index = text_index();
         let line = b"vssadmin delete shadows /all /quiet\r\n";
-        // Mail by its magic, HTML by its tags anywhere.
         assert_eq!(
             matched(&index, &[b"From: x\r\n".as_slice(), line].concat()),
             None
@@ -1678,10 +1524,8 @@ mod tests {
             matched(&index, &[line.as_slice(), b"<html>"].concat()),
             None
         );
-        // Only the start of a larger file was read.
         let outcome = index.evaluate_patterns(line, 1 << 20, &sha("ab"), None);
         assert!(outcome.matched.is_none());
-        // Text past what ClamAV normalizes.
         let mut big = line.to_vec();
         big.resize(
             super::super::textnorm::MAX_NORMALIZED_FILE as usize + 1,
@@ -1690,8 +1534,6 @@ mod tests {
         assert_eq!(matched(&index, &big), None);
     }
 
-    /// A database of signatures written against normalized HTML, with the magic that types a
-    /// page.
     fn html_index() -> NativeIndex {
         let directory = tempfile::tempdir().unwrap();
         write(
@@ -1721,18 +1563,15 @@ Html.Test.Words:3:*:{}",
     #[test]
     fn html_signatures_match_pages_as_clamav_normalizes_them() {
         let index = html_index();
-        // The link, written in capitals and quoted with apostrophes, as a page would.
         let page = b"<html><body><!-- tracking -->
 <A HREF='HTTP://Login-Verify.Example.TEST/secure?id=1'>                     Sign in</A></body></html>";
         assert_eq!(
             matched(&index, page).as_deref(),
             Some("Html.Test.PhishLink")
         );
-        // Words split over lines, with a character reference in them.
         let warning = b"<html>Your  account
  will be&#32;SUSPENDED today</html>";
         assert_eq!(matched(&index, warning).as_deref(), Some("Html.Test.Words"));
-        // The same bytes in a file that is no page, or as a page's raw bytes only: nothing.
         let plain = b"http://login-verify.example.test/secure is in this text file";
         assert_eq!(matched(&index, plain), None);
         let commented = b"<html><!-- your account will be suspended --></html>";
@@ -1772,7 +1611,6 @@ From: it@example.test
             matched(&index, message.as_bytes()).as_deref(),
             Some("Email.Test.Lure")
         );
-        // The same words in a file that is no message.
         let note = format!(
             "notes
 {lure}

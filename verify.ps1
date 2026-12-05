@@ -2,8 +2,6 @@
 [CmdletBinding()]
 param(
     [switch]$DevelopmentVm,
-    # Verify a driverless install: the service runs in the userland tier and no minifilter is
-    # expected. Definitions may still be downloading, so readiness is reported but not required.
     [switch]$Userland,
     [switch]$NoExit,
     [ValidateRange(0, 600)]
@@ -57,7 +55,6 @@ if ($loaded) {
     $instanceOutput = & fltmc.exe instances -f $driverName 2>&1
     $instanceExitCode = $LASTEXITCODE
     $instanceOutput | Out-Host
-    # `fltmc instances -f` can omit the filter column, so the instance name counts too.
     $instancesHealthy = ($instanceExitCode -eq 0 -and (($instanceOutput | Out-String) -match "(?im)^\s*blackshard\s+|blackshard Instance"))
 }
 
@@ -186,7 +183,6 @@ elseif ($null -ne $healthError) {
     Write-Host $healthError -ForegroundColor Red
 }
 
-# Named so a failure says which check it was.
 $checks = if ($Userland) {
     [ordered]@{
         "no kernel minifilter service is registered"      = -not $driverService.Exists
@@ -215,7 +211,6 @@ $passed = $failedChecks.Count -eq 0
 if ($passed) {
     if ($Userland) {
         Write-Host "`n[PASS] The protection service is running without the kernel minifilter." -ForegroundColor Green
-        # Readiness is a plain string when ready and an object named after the state otherwise.
         $readiness = if ($null -eq $health) { "unknown" }
             elseif ($health.readiness -is [string]) { $health.readiness }
             else { @($health.readiness.PSObject.Properties.Name) -join ", " }

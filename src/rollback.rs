@@ -1,14 +1,3 @@
-//! A safety copy of user documents, so ransomware's damage can be undone.
-//!
-//! Ransomware deletes shadow copies before it starts, so blackshard keeps its own. The first time
-//! an unsigned or unknown program touches a protected document, the service saves the original
-//! here, before the driver lets the write, rename or delete through. If the program is then
-//! convicted as ransomware, [`RollbackVault::restore`] puts every saved file back.
-//!
-//! The vault lives in the administrator-only `State` folder and is bounded in every direction:
-//! file size, files and bytes per program, total bytes, and age. It is a short-lived safety net,
-//! not a backup.
-
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -18,17 +7,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
-/// A file larger than this is not saved: the copy happens while the driver waits for a reply.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-/// A fast encryptor (WannaCry) gets through hundreds of files before the heuristic convicts it;
-/// the decoys usually stop it sooner, and these bounds keep the rest of its damage undoable.
 const MAX_FILES_PER_PROCESS: usize = 2_048;
 const MAX_BYTES_PER_PROCESS: u64 = 1024 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 const COPY_BUFFER: usize = 128 * 1024;
 
-/// A program, as the driver names it: process ID plus the start key that tells apart a reused ID.
 pub type ProcessKey = (u32, u64);
 
 #[derive(Debug, Clone)]
@@ -43,7 +28,6 @@ struct Entry {
 #[derive(Default)]
 struct Index {
     by_process: HashMap<ProcessKey, Vec<Entry>>,
-    /// Paths already saved or being saved for a program, so each is saved once.
     claimed: HashMap<ProcessKey, HashSet<PathBuf>>,
     process_bytes: HashMap<ProcessKey, u64>,
     total_bytes: u64,
@@ -51,11 +35,8 @@ struct Index {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RestoreSummary {
-    /// Files put back as they were.
     pub restored: usize,
-    /// Files that were already as saved, so nothing was needed.
     pub unchanged: usize,
-    /// Files that could not be put back; the saved copy was kept in the vault.
     pub failed: usize,
 }
 
@@ -65,8 +46,6 @@ pub struct RollbackVault {
 }
 
 impl RollbackVault {
-    /// Opens the vault at `root`, discarding anything left from a previous run: the programs it
-    /// was saved for are gone, and a conviction after a restart has nothing to match.
     pub fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
@@ -91,9 +70,6 @@ impl RollbackVault {
         self.root.join(format!("{id}.bin"))
     }
 
-    /// Saves the current contents of `path` for `process`, once. Returns whether a copy was made;
-    /// a file that is missing, too large, unreadable, or over a quota is skipped, never an error
-    /// worth delaying the driver for.
     pub fn preserve(&self, process: ProcessKey, path: &Path) -> bool {
         let Ok(metadata) = fs::symlink_metadata(path) else {
             return false;
@@ -128,7 +104,6 @@ impl RollbackVault {
         match copy_with_digest(path, &self.data_path(id)) {
             Ok((sha256, copied)) => {
                 let mut index = self.lock();
-                // The file may have changed size between the check and the copy.
                 index.total_bytes = index.total_bytes - size + copied;
                 if let Some(bytes) = index.process_bytes.get_mut(&process) {
                     *bytes = *bytes - size + copied;
@@ -157,13 +132,6 @@ impl RollbackVault {
         }
     }
 
-    /// Puts back every file saved for `process`.
-    ///
-    /// `verify_parent` is called with each file's folder before anything is written there, and what
-    /// it returns is held until that file is restored, so a pin it takes lasts the whole write: restore
-    /// runs as SYSTEM into folders a standard user controls, so the caller supplies the same
-    /// junction check quarantine restore uses. A file whose current contents differ from the saved
-    /// ones is kept beside the saved copy in the vault, not destroyed.
     pub fn restore<G>(
         &self,
         process: ProcessKey,
@@ -203,9 +171,6 @@ impl RollbackVault {
         summary
     }
 
-    /// Puts back every file saved for a program known only by its process ID, as user mode sees
-    /// it: the driver's start key is not available there. Only copies saved after `created_at`
-    /// count, so a program that held the same ID earlier is not mistaken for this one.
     pub fn restore_process_id<G>(
         &self,
         process_id: u32,
@@ -240,7 +205,6 @@ impl RollbackVault {
             .original
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent folder"))?;
-        // Held to the end: the folder cannot be swapped for a junction while it is pinned.
         let _pinned = verify_parent(parent)?;
 
         let current = match fs::symlink_metadata(&entry.original) {
@@ -258,7 +222,6 @@ impl RollbackVault {
             return Ok(false);
         }
 
-        // What is there now is what the program left. Keep it, in case it is not what we think.
         if current.is_some() {
             fs::copy(
                 &entry.original,
@@ -276,12 +239,10 @@ impl RollbackVault {
         let temporary = parent.join(format!(".blackshard-restore-{}.tmp", entry.id));
         let result = (|| -> io::Result<()> {
             fs::copy(&saved, &temporary)?;
-            // FlushFileBuffers needs a handle opened for writing; a read-only one fails on Windows.
             OpenOptions::new()
                 .write(true)
                 .open(&temporary)?
                 .sync_all()?;
-            // Replaces the damaged file, or creates the file a program deleted or renamed away.
             fs::rename(&temporary, &entry.original)
         })();
         if result.is_err() {
@@ -297,7 +258,6 @@ impl RollbackVault {
         Ok(true)
     }
 
-    /// Drops what is older than the vault keeps. Called now and then by the service.
     pub fn purge_expired(&self) {
         let now = SystemTime::now();
         let mut expired = Vec::new();
@@ -318,7 +278,6 @@ impl RollbackVault {
             }
             index.by_process.retain(|_, entries| !entries.is_empty());
             index.total_bytes = index.total_bytes.saturating_sub(freed);
-            // The claims and per-program byte counts of programs with nothing left go too.
             let live: HashSet<ProcessKey> = index.by_process.keys().copied().collect();
             index.claimed.retain(|process, _| live.contains(process));
             index
@@ -328,8 +287,6 @@ impl RollbackVault {
         for id in expired {
             let _ = fs::remove_file(self.data_path(id));
         }
-        // What a restore found in place of a document is kept beside the vault for a person to
-        // look at, for as long as the vault keeps anything, and no longer.
         for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
             let path = entry.path();
             let old = entry
@@ -396,7 +353,6 @@ fn digest_of(path: &Path) -> io::Result<[u8; 32]> {
 
 static VAULT: OnceLock<RollbackVault> = OnceLock::new();
 
-/// Opens the service's vault. Until this is called, [`global`] is `None` and nothing is saved.
 pub fn init(root: impl Into<PathBuf>) -> io::Result<()> {
     let vault = RollbackVault::new(root)?;
     let _ = VAULT.set(vault);
@@ -433,7 +389,6 @@ mod tests {
         fs::write(&report, b"quarterly numbers").unwrap();
 
         assert!(vault.preserve(WRITER, &report));
-        // The program encrypts it in place.
         fs::write(&report, b"\x13\x99 ciphertext \xfe").unwrap();
 
         let summary = vault.restore(WRITER, allow);
@@ -446,7 +401,6 @@ mod tests {
             }
         );
         assert_eq!(fs::read(&report).unwrap(), b"quarterly numbers");
-        // What the program wrote is kept, not destroyed.
         let kept = fs::read_dir(directory.path().join("vault"))
             .unwrap()
             .flatten()
@@ -516,7 +470,6 @@ mod tests {
         let note = directory.path().join("note.txt");
         fs::write(&note, b"first").unwrap();
         assert!(vault.preserve(WRITER, &note));
-        // A second write by the same program must not overwrite the original with its own output.
         fs::write(&note, b"already modified").unwrap();
         assert!(!vault.preserve(WRITER, &note));
         assert!(vault.preserve(OTHER, &note));
@@ -561,7 +514,6 @@ mod tests {
         });
         assert_eq!(summary.failed, 1);
         assert_eq!(fs::read(&file).unwrap(), b"ciphertext");
-        // The saved copy is still there for a person to recover.
         assert!(fs::read_dir(directory.path().join("vault"))
             .unwrap()
             .flatten()

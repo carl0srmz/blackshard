@@ -3,14 +3,8 @@
 param(
     [switch]$Uninstall,
     [switch]$AllowUnsigned,
-    # Install without the kernel minifilter. Real-time coverage then comes from AMSI, which needs
-    # no kernel code and therefore no EV certificate or test-signing.
     [switch]$SkipDriver,
-    # Leave Windows' own defences as they are: by default the install turns on Microsoft's
-    # vulnerable driver blocklist and, on Windows 11 22H2 and later, LSA protection.
     [switch]$SkipSystemHardening,
-    # Where the service downloads ClamAV definitions from, for a private mirror. Also settable
-    # through the BLACKSHARD_CLAMAV_MIRROR environment variable of the installing process.
     [string]$DefinitionMirror = $env:BLACKSHARD_CLAMAV_MIRROR
 )
 
@@ -31,12 +25,8 @@ $destinationService = Join-Path $agentDirectory "blackshard-service.exe"
 $destinationUi = Join-Path $agentDirectory "blackshard-ui.exe"
 $destinationAmsiX64 = Join-Path $agentDirectory "blackshard-amsi-x64.dll"
 $destinationAmsiX86 = Join-Path $agentDirectory "blackshard-amsi-x86.dll"
-# deploy.ps1 makes the icon; an older dist\ without it still installs, with the shortcuts using
-# blackshard-ui.exe's (default) icon.
 $sourceIcon = Join-Path $PSScriptRoot "blackshard.ico"
 $destinationIcon = Join-Path $agentDirectory "blackshard.ico"
-# The same shortcuts, at the same paths, as the setup installer (installer\development\vm-setup.ps1),
-# so either one replaces the other's instead of adding a second.
 $startMenuShortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\blackshard.lnk"
 $commonDesktopDirectory = [Environment]::GetFolderPath("CommonDesktopDirectory")
 if ([string]::IsNullOrWhiteSpace($commonDesktopDirectory)) {
@@ -48,31 +38,20 @@ $amsiClsid = "{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"
 $runKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run"
 $notificationRunValue = "blackshard-notification-agent"
 $serviceRegistryPath = "HKLM:\System\CurrentControlSet\Services\$driverName"
-# Safe Mode starts only the drivers and services listed here. Without an entry, rebooting into Safe
-# Mode is a way around blackshard; some ransomware does exactly that.
 $safeBootRoots = @(
     "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal",
     "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network"
 )
 
-# The owner of a file or folder, as a SID, whatever language Windows speaks.
 function Get-OwnerSid([string]$Path) {
     return (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
 }
 
-# Whether $Path is a link of some kind (junction, symbolic link, mount point), even one whose
-# target is gone.
 function Test-ReparsePoint([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     return ($null -ne $item) -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
-# A standard user can make ProgramData\blackshard before blackshard is installed: as a link to a
-# folder of their own, which the ACLs set below would never reach (icacls changes the link, not
-# its target, and does not follow it), or as a folder of their own with links inside. Either way
-# the service would keep its settings, keys and quarantine where that user can change them. Such a
-# folder is moved aside, untouched, and a new one made. A folder blackshard made before is owned
-# by SYSTEM or the administrators, and is kept.
 function Move-UntrustedDataDirectory([string]$Path) {
     if (-not (Test-ReparsePoint $Path) -and -not (Test-Path -LiteralPath $Path)) {
         return $null
@@ -87,8 +66,6 @@ function Move-UntrustedDataDirectory([string]$Path) {
     return (Join-Path (Split-Path -Parent $Path) $aside)
 }
 
-# A link where blackshard expects one of its own folders is removed (the link only: rmdir without
-# /s never touches what a link points to), so the folder made in its place is a real one.
 function Remove-LinkInPlace([string]$Path) {
     if (Test-ReparsePoint $Path) {
         & cmd.exe /c rmdir "$Path"
@@ -147,9 +124,6 @@ function Stop-blackshardServiceForReplacement([string]$Name) {
     throw "The $Name service registration could not be removed before replacement."
 }
 
-# Every PowerShell, Office and script host loads the AMSI provider at startup, including the
-# PowerShell running this script, and Windows will not delete or overwrite a loaded DLL. It
-# will rename one, so a file in use is moved aside and deleted at the next restart.
 if (-not ("blackshard.NativeFile" -as [type])) {
 Add-Type -Namespace blackshard -Name NativeFile -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
@@ -213,15 +187,6 @@ function Get-DriverLoadDiagnostics {
 $ciConfigKey = "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config"
 $lsaKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
 
-# Turns on two of Windows' own defences against what blackshard cannot stop from user mode, and
-# notes in the service's Parameters key which ones it turned on, so uninstalling turns off only
-# those:
-# - Microsoft's vulnerable driver blocklist, which refuses the signed-but-exploitable drivers
-#   "bring your own vulnerable driver" tools (AuKill, Terminator) load to kill security software.
-# - LSA protection, which runs lsass.exe as a protected process so credential dumpers (Mimikatz)
-#   cannot read it. Only on Windows 11 22H2 and later, where value 2 enables it without a UEFI
-#   lock; on older Windows the only setting locks it into firmware, which an installer should not
-#   do on its own.
 function Enable-SystemHardening([string]$ParametersKey) {
     $blocklist = (Get-ItemProperty -Path $ciConfigKey -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue)
     if (-not $blocklist -or $blocklist.VulnerableDriverBlocklistEnable -ne 1) {
@@ -244,7 +209,6 @@ function Enable-SystemHardening([string]$ParametersKey) {
     }
 }
 
-# Turns off only what Enable-SystemHardening turned on.
 function Disable-SystemHardening([string]$ParametersKey) {
     $markers = Get-ItemProperty -Path $ParametersKey -ErrorAction SilentlyContinue
     if (-not $markers) {
@@ -274,11 +238,8 @@ function Remove-blackshardInstallation {
     foreach ($serviceName in @($protectionServiceName, $legacyProtectionServiceName)) {
         Stop-blackshardServiceForReplacement -Name $serviceName
     }
-    # Read before the service, and its Parameters key with the markers, is deleted.
     Disable-SystemHardening -ParametersKey "HKLM:\SYSTEM\CurrentControlSet\Services\$protectionServiceName\Parameters"
 
-    # Writable now: the protection service stopped on purpose above, which lifts the driver's
-    # registry protection.
     foreach ($safeBootRoot in $safeBootRoots) {
         foreach ($name in @($driverName, $protectionServiceName)) {
             Remove-Item -LiteralPath (Join-Path $safeBootRoot $name) -Recurse -Force -ErrorAction SilentlyContinue
@@ -294,9 +255,6 @@ function Remove-blackshardInstallation {
         Where-Object { $_.Path -and $_.Path.Equals($destinationService, [StringComparison]::OrdinalIgnoreCase) } |
         Stop-Process -Force -ErrorAction SilentlyContinue
 
-    # The minifilter refuses to unload, so a loaded one is only marked for deletion here and its
-    # file moved aside: it does not load at the next restart, and Windows removes both then.
-    # Its registry key is writable now because the protection service stopped on purpose above.
     $driverStillLoaded = [bool](Test-blackshardFilterLoaded)
     & sc.exe delete $driverName 2>$null | Out-Host
     Start-Sleep -Seconds 1
@@ -304,7 +262,6 @@ function Remove-blackshardInstallation {
     Remove-Item -LiteralPath $startMenuShortcut, $desktopShortcut -Force -ErrorAction SilentlyContinue
 
     Remove-FileNowOrAtRestart $destinationDriver
-    # Only blackshard writes here (the directory is administrator-only), so everything in it goes.
     if (Test-Path -LiteralPath $agentDirectory -PathType Container) {
         foreach ($installedFile in @(Get-ChildItem -LiteralPath $agentDirectory -File -Force)) {
             Remove-FileNowOrAtRestart $installedFile.FullName
@@ -313,7 +270,6 @@ function Remove-blackshardInstallation {
             Remove-Item -LiteralPath $agentDirectory -Force
         }
         else {
-            # Only files moved aside remain. Windows deletes them at restart, then the directory.
             [void][blackshard.NativeFile]::MoveFileEx($agentDirectory, $null, 4)
         }
     }
@@ -352,8 +308,6 @@ foreach ($sourceArtifact in @(
 if ($installDriver) {
     $signature = Get-AuthenticodeSignature -LiteralPath $sourceDriver
     if ($signature.Status -ne "Valid" -and -not $AllowUnsigned) {
-        # Windows would refuse to load it anyway, so fall back rather than abort. The agent is
-        # still useful without the driver; it just cannot mediate file system operations.
         Write-Warning @"
 blackshard.sys does not have a trusted signature (status: $($signature.Status)), so the kernel
 minifilter will not be installed. blackshard will run with AMSI coverage for scripts and macros,
@@ -368,8 +322,6 @@ enable-test-signing.ps1, reboot, and re-run install.ps1 with -AllowUnsigned.
     }
 }
 
-# The service only answers its own UI when both are Authenticode-signed, unless the installer
-# records otherwise in the service's registry key (writable by administrators alone).
 $unsignedComponents = $false
 foreach ($sourceExecutable in @($sourceService, $sourceUi)) {
     $executableSignature = Get-AuthenticodeSignature -LiteralPath $sourceExecutable
@@ -389,7 +341,6 @@ foreach ($component in @(
     @{ Source = $sourceAmsiX64; Destination = $destinationAmsiX64 },
     @{ Source = $sourceAmsiX86; Destination = $destinationAmsiX86 }
 )) {
-    # An upgrade finds the old AMSI provider loaded in running processes, and the UI may be open.
     Remove-FileNowOrAtRestart $component.Destination
     Copy-Item -LiteralPath $component.Source -Destination $component.Destination -Force
 }
@@ -407,10 +358,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "Could not apply the protected Program Files ACL."
 }
 
-# ProgramData is writable by standard users, so the directory may already exist with an owner and
-# access entries someone else chose. One that is a link, or that blackshard did not make, is moved
-# aside first. Then take ownership, strip every explicit entry below it, and set the protected ACL
-# that everything inside inherits.
 Move-UntrustedDataDirectory $dataDirectory | Out-Null
 New-Item -ItemType Directory -Path $dataDirectory -Force | Out-Null
 & icacls.exe $dataDirectory "/setowner" "*S-1-5-32-544" "/T" "/C" "/Q" | Out-Host
@@ -452,9 +399,6 @@ foreach ($provider in @(
     if ($LASTEXITCODE -ne 0) { throw "Could not register the $($provider.View)-bit AMSI provider." }
 }
 
-# Drivers since self-protection refuse to unload (`fltmc unload` and `sc stop` both fail), so an
-# upgrade over one replaces the file in place and the new driver loads at the next restart. An
-# older driver still unloads, and is then reinstalled from scratch as before.
 $driverReplacedForRestart = $false
 if ($installDriver -and (Test-blackshardFilterLoaded)) {
     & fltmc.exe unload $driverName 2>&1 | Out-Host
@@ -584,9 +528,6 @@ foreach ($safeBootRoot in $safeBootRoots) {
     }
 }
 
-# The notification helper pops up a warning when a threat is stopped. It starts at every sign-in,
-# through the windowless UI program so no console flashes up. The driver guards this value while
-# the service runs, so it is written before the service starts.
 New-ItemProperty -Path $runKey -Name $notificationRunValue `
     -Value "`"$destinationUi`" --notification-agent" -PropertyType String -Force | Out-Null
 Start-Service -Name $protectionServiceName

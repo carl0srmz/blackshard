@@ -10,11 +10,8 @@ use blackshard::ipc::{AmsiIpcClient, DetectionVerdictView, SERVICE_AMSI_APP_NAME
 
 const MY_CLSID: GUID = GUID::from_u128(0x73a5a75d_bf05_4a2c_8c51_64c1ec8b5c92);
 
-/// Live COM objects plus `LockServer` locks. COM unloads the DLL when `DllCanUnloadNow` says so,
-/// and unloading it under a live object would leave the host calling into unmapped code.
 static OUTSTANDING: AtomicUsize = AtomicUsize::new(0);
 
-/// Held by every object this DLL hands out, so it counts toward `OUTSTANDING` until dropped.
 struct ModuleReference;
 
 impl ModuleReference {
@@ -37,8 +34,6 @@ struct BlackshardAmsiProvider {
 
 impl IAntimalwareProvider_Impl for BlackshardAmsiProvider {
     fn Scan(&self, stream: Option<&IAmsiStream>) -> Result<AMSI_RESULT> {
-        // This runs inside PowerShell, Office and every other AMSI host; a panic unwinding across
-        // the COM boundary would abort the host process.
         catch_unwind(AssertUnwindSafe(|| scan(stream))).unwrap_or(Ok(AMSI_RESULT_NOT_DETECTED))
     }
 
@@ -67,13 +62,9 @@ fn scan(stream: Option<&IAmsiStream>) -> Result<AMSI_RESULT> {
 
     let app_name = read_string_attribute(stream, AMSI_ATTRIBUTE_APP_NAME, "Unknown");
     if app_name == SERVICE_AMSI_APP_NAME {
-        // blackshard's service already scanned this content itself; sending it back would scan it
-        // twice and apply the rules meant for code about to run to a file at rest.
         return Ok(AMSI_RESULT_NOT_DETECTED);
     }
 
-    // The service takes at most this much. A larger script is read at both ends: reading only the
-    // start let a payload hide behind a few megabytes of padding.
     const LIMIT: usize = 4 * 1024 * 1024;
     let mut content = Vec::new();
     match read_size_attribute(stream) {
@@ -96,7 +87,6 @@ fn scan(stream: Option<&IAmsiStream>) -> Result<AMSI_RESULT> {
     }
 }
 
-/// Appends up to `length` bytes of the stream, starting at `start`, to `content`.
 fn read_range(
     stream: &IAmsiStream,
     start: u64,
@@ -123,7 +113,6 @@ fn read_range(
     Ok(())
 }
 
-/// The whole content's size, which the host reports as a 64-bit number.
 fn read_size_attribute(stream: &IAmsiStream) -> Option<u64> {
     let mut data = [0u8; 8];
     let mut read = 0u32;
@@ -180,8 +169,6 @@ impl IClassFactory_Impl for ProviderFactory {
         if lock.as_bool() {
             OUTSTANDING.fetch_add(1, Ordering::SeqCst);
         } else {
-            // An unbalanced unlock from a buggy host must not wrap the count below zero, which
-            // would keep the DLL loaded for good.
             let mut count = OUTSTANDING.load(Ordering::SeqCst);
             while count > 0 {
                 match OUTSTANDING.compare_exchange_weak(

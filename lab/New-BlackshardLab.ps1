@@ -1,15 +1,7 @@
 #Requires -RunAsAdministrator
-<#
-.SYNOPSIS
-  Creates the isolated blackshard filming VM (Gen 1 / BIOS, Windows 10) and its two networks.
-
-.EXAMPLE
-  .\New-BlackshardLab.ps1 -WindowsIso D:\iso\Win10_22H2_English_x64.iso -DistPath C:\src\blackshard\dist
-#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$WindowsIso,
-    # blackshard's dist\ from deploy.ps1. Optional now; add it later with Update-LabPayload.ps1.
     [string]$DistPath,
     [string]$Edition = 'Windows 10 Pro',
     [switch]$NoStart
@@ -26,7 +18,6 @@ if (Get-VM -Name $c.VmName -ErrorAction SilentlyContinue) {
     throw "A VM named $($c.VmName) already exists. Remove it first (Remove-VM, then delete $($c.VmRoot))."
 }
 
-# --- 1. Inspect the Windows ISO ---------------------------------------------------------------
 $WindowsIso = (Resolve-Path -LiteralPath $WindowsIso).Path
 Write-Host "[*] Reading $WindowsIso..." -ForegroundColor Cyan
 $mounted = Mount-DiskImage -ImagePath $WindowsIso -PassThru -Access ReadOnly -StorageType ISO
@@ -43,7 +34,7 @@ try {
     $detail = Get-WindowsImage -ImagePath $wim -Index $image.ImageIndex
     $build = [version]$detail.Version
     if ($build.Build -ge 22000) {
-        throw "This is Windows 11 (build $($build.Build)). FILMING.md needs Windows 10 on a Gen 1/BIOS VM; Windows 11 won't install without TPM/UEFI."
+        throw "This is Windows 11 (build $($build.Build)). The filming lab needs Windows 10 on a Gen 1/BIOS VM; Windows 11 won't install without TPM/UEFI."
     }
     $language = @($detail.Languages)[0]
 }
@@ -52,8 +43,6 @@ finally {
 }
 Write-Host "    $Edition, build $build, $language (index $($image.ImageIndex))"
 
-# Microsoft's published generic (KMS client) setup keys: they let Setup run unattended and
-# leave Windows unactivated. Activate with your own key if the watermark bothers you on camera.
 $keys = @{
     'Windows 10 Pro'          = 'W269N-WFGWX-YVC9B-4J6C9-T83GX'
     'Windows 10 Pro N'        = 'MH37W-N47XK-V7XM9-C7227-GCQG9'
@@ -65,7 +54,6 @@ if ($keys.ContainsKey($Edition)) {
     $productKeyBlock = "<ProductKey><Key>$($keys[$Edition])</Key><WillShowUI>OnError</WillShowUI></ProductKey>"
 }
 
-# --- 2. Guest account + unattend ----------------------------------------------------------------
 $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'.ToCharArray()
 $bytes = New-Object byte[] 24
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -87,7 +75,6 @@ password: $password
 (The VM signs in automatically. This password exists nowhere else; it is not used on the host.)
 "@ | Set-Content -LiteralPath $credFile -Encoding UTF8
 
-# --- 3. Networks ------------------------------------------------------------------------------
 $clash = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -like (($c.NatPrefix -split '\.')[0..2] -join '.') + '.*' -and $_.InterfaceAlias -notlike "*$($c.OnlineSwitch)*" }
 if ($clash) { throw "$($c.NatPrefix) is already used on this host ($($clash.InterfaceAlias)). Change NatPrefix/HostNatIp/GuestIp in LabCommon.psm1." }
@@ -105,7 +92,6 @@ $hostIf = Get-NetAdapter -Name "vEthernet ($($c.OnlineSwitch))"
 if (-not (Get-NetIPAddress -InterfaceIndex $hostIf.ifIndex -IPAddress $c.HostNatIp -ErrorAction SilentlyContinue)) {
     New-NetIPAddress -InterfaceIndex $hostIf.ifIndex -IPAddress $c.HostNatIp -PrefixLength $c.PrefixLength | Out-Null
 }
-# Nothing on the host needs IPv6 on this adapter.
 Disable-NetAdapterBinding -Name $hostIf.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
 if (-not (Get-NetNat -Name $c.NatName -ErrorAction SilentlyContinue)) {
     try {
@@ -116,7 +102,6 @@ if (-not (Get-NetNat -Name $c.NatName -ErrorAction SilentlyContinue)) {
     }
 }
 
-# Host firewall: the VM may never open connections to the host itself (any protocol, v4 or v6).
 $ruleName = 'blackshard-lab-block-vm-to-host'
 if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
     New-NetFirewallRule -Name $ruleName -DisplayName 'blackshard lab: block filming VM -> host' `
@@ -128,11 +113,8 @@ if (-not (Get-NetFirewallRule -Name $ruleName2 -ErrorAction SilentlyContinue)) {
         -Direction Inbound -Action Block -Profile Any -RemoteAddress $c.NatPrefix | Out-Null
 }
 
-# No enhanced session: that path carries clipboard, drives and devices between host and VM.
-# This is a host-wide Hyper-V setting.
 Set-VMHost -EnableEnhancedSessionMode $false
 
-# --- 4. The VM --------------------------------------------------------------------------------
 Write-Host "[*] Creating VM $($c.VmName) in $($c.VmRoot)..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $c.VmRoot | Out-Null
 $osDisk = Join-Path $c.VmRoot "$($c.VmName).vhdx"
@@ -146,35 +128,27 @@ Set-VM -VM $vm -ProcessorCount $c.ProcessorCount -StaticMemory `
     -Notes 'blackshard filming VM. Runs live malware. Never connect to an external switch.'
 Set-VMProcessor -VM $vm -ExposeVirtualizationExtensions $false
 
-# Integration services that move data between host and guest: off.
 $disable = @(
-    '6C09BB55-D683-4DA0-8931-C9BF705F6480',  # Guest Service Interface (Copy-VMFile)
-    '2A34B1C2-FD73-4043-8A5B-DD2159BC743F',  # Key-Value Pair Exchange
-    '5CED1297-4598-4915-A5FC-AD21BB4D02A4'   # VSS / Backup
+    '6C09BB55-D683-4DA0-8931-C9BF705F6480',
+    '2A34B1C2-FD73-4043-8A5B-DD2159BC743F',
+    '5CED1297-4598-4915-A5FC-AD21BB4D02A4'
 )
 Get-VMIntegrationService -VM $vm | Where-Object {
     $id = ($_.Id -split '\\')[-1]; $disable -contains $id.ToUpperInvariant()
 } | Disable-VMIntegrationService
 
-# Network adapter: guards on, and host-enforced ACLs that deny every private/link-local/multicast
-# destination. These live on the Hyper-V switch port, so nothing inside the guest can lift them.
 $nic = Get-VMNetworkAdapter -VM $vm
 Set-VMNetworkAdapter -VMNetworkAdapter $nic -DhcpGuard On -RouterGuard On -MacAddressSpoofing Off
 Set-LabPortAcl -VMNetworkAdapter $nic
 
-# DVDs: Windows ISO on IDE 1:0, lab payload on IDE 1:1.
 $payloadIso = New-LabPayload -DistPath $DistPath -UnattendXml $unattend
 $dvd = Get-VMDvdDrive -VM $vm | Where-Object { $_.ControllerNumber -eq 1 -and $_.ControllerLocation -eq 0 }
 if ($dvd) { Set-VMDvdDrive -VMDvdDrive $dvd -Path $WindowsIso }
 else { Add-VMDvdDrive -VM $vm -ControllerNumber 1 -ControllerLocation 0 -Path $WindowsIso }
 Add-VMDvdDrive -VM $vm -ControllerNumber 1 -ControllerLocation 1 -Path $payloadIso
 
-# Hard disk first: a blank disk falls through to the DVD, and later boots never show
-# "press any key to boot from CD" on camera.
 Set-VMBios -VM $vm -StartupOrder @('IDE', 'CD', 'LegacyNetworkAdapter', 'Floppy')
 
-# Outbox: a small data disk the guest writes logs/reports to. The host reads it read-only with
-# Export-LabOutbox.ps1 while the VM is off. Attached on SCSI so the OS disk stays Disk 0.
 $outbox = Join-Path $c.VmRoot 'outbox.vhdx'
 New-VHD -Path $outbox -SizeBytes $c.OutboxDiskBytes -Dynamic | Out-Null
 $disk = Mount-VHD -Path $outbox -Passthru -NoDriveLetter | Get-Disk

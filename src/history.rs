@@ -24,7 +24,6 @@ pub enum EventKind {
     UpdateInstalled,
     UpdateFailed,
     Error,
-    /// The history was cleared; the first entry afterwards, naming who cleared it.
     ActivityCleared,
 }
 
@@ -67,8 +66,6 @@ impl EventHistory {
         }
     }
 
-    /// In the private `State` folder: it holds full paths from every profile on the machine.
-    /// Clients read it through the service, which trims what a standard user sees.
     pub fn default_for_machine() -> Self {
         Self::new(crate::paths::state_dir().join("history.jsonl"))
     }

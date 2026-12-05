@@ -89,10 +89,6 @@ impl DetectionReport {
         }
     }
 
-    /// A real-time scan whose deadline came before the file was even read whole: nothing was
-    /// found in what was read, but the whole-file hashes were never taken, so no finding stands.
-    /// The driver gets an answer instead of waiting itself out, the verdict is never cached, and
-    /// the file is analysed in full afterwards (see `crate::realtime`).
     pub(crate) fn cut_short(file_size: u64, bytes_read: usize, elapsed: Duration) -> Self {
         Self {
             verdict: DetectionVerdict::Clean,
@@ -138,7 +134,6 @@ impl DetectionReport {
     }
 }
 
-/// Built-in rules that convict content submitted through AMSI; see `scan_amsi_submission`.
 const AMSI_CONVICTING_RULES: &[&str] = &[
     "blackshard_powershell_obfuscated_download_execute",
     "blackshard_powershell_amsi_bypass_sequence",
@@ -146,20 +141,16 @@ const AMSI_CONVICTING_RULES: &[&str] = &[
     "blackshard_office_macro_autoexec_shell_chain",
 ];
 
-/// Whether a scan may hand content to the Windows AMSI for a second opinion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemAmsi {
     Consult,
     Skip,
 }
 
-/// Numbers engines in the order they are made; see [`DetectionEngine::identity`].
 static NEXT_ENGINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// Counts the times the shared ClamAV index was replaced.
 static NATIVE_INDEX_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct DetectionEngine {
-    /// This engine's number, never reused in the process.
     id: u64,
     static_engine: ScanEngine,
     rules: RuleEngine,
@@ -210,9 +201,6 @@ impl DetectionEngine {
         }
     }
 
-    /// Which definitions this engine judges by: its own number, and the generation of the ClamAV
-    /// index every engine shares. Any change of definitions makes a new engine or replaces that
-    /// index, so two verdicts with one identity came from the same definitions.
     pub fn identity(&self) -> crate::clean_digests::EngineIdentity {
         (
             self.id,
@@ -220,14 +208,6 @@ impl DetectionEngine {
         )
     }
 
-    /// Evaluates a sample against the natively parsed ClamAV hash databases.
-    ///
-    /// The whole file digests are only trustworthy when the static engine hashed the complete
-    /// file, so a missing `sha256` (which it omits for truncated reads) skips the lookup entirely
-    /// rather than risking a match against a prefix.
-    ///
-    /// Returns the match, and whether the byte patterns were checked completely: see
-    /// [`record_pattern_give_up`].
     fn evaluate_native_index(
         &self,
         sample: &[u8],
@@ -248,7 +228,6 @@ impl DetectionEngine {
         let Ok(index) = self.native_index.read() else {
             return (None, true);
         };
-        // Section digests only mean anything for a PE, and parsing is skipped otherwise.
         let sections = if matches!(
             static_report.content_type,
             ContentType::Pe32 | ContentType::Pe64 | ContentType::PeUnknown
@@ -257,11 +236,9 @@ impl DetectionEngine {
         } else {
             Vec::new()
         };
-        // Hashes first, being exact; a byte pattern only when no hash recognised the file.
         if let Some(matched) = index.evaluate(&sha256, md5_ref, Some(declared_size), &sections) {
             return (Some(matched), true);
         }
-        // Inside an archive or document, the inspection says which container the sample came from.
         let container = crate::clamdb::container::current();
         let patterns =
             index.evaluate_patterns_in(sample, declared_size, &sha256, md5_ref, container);
@@ -302,14 +279,10 @@ impl DetectionEngine {
         self.scan_open_file(&file)
     }
 
-    /// [`DetectionEngine::scan_path`] that skips the analysis of contents `clean` holds as found
-    /// clean by this engine, and adds contents it finds clean, completely, to it. The file is
-    /// still read and hashed, which is what proves its contents are the same.
     pub fn scan_path_remembering(&self, path: &Path, clean: &CleanDigests) -> DetectionReport {
         let started = Instant::now();
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-            // Whatever it is, the ordinary scan says so.
             _ => return self.scan_path(path),
         }
         match open_candidate_file(path) {
@@ -322,8 +295,6 @@ impl DetectionEngine {
         contain_panics(Instant::now(), || self.analyze_open_file(file, None))
     }
 
-    /// [`DetectionEngine::scan_open_file`] with the memory of contents found clean; see
-    /// [`DetectionEngine::scan_path_remembering`].
     pub fn scan_open_file_remembering(&self, file: &File, clean: &CleanDigests) -> DetectionReport {
         contain_panics(Instant::now(), || self.analyze_open_file(file, Some(clean)))
     }
@@ -366,10 +337,6 @@ impl DetectionEngine {
             .native_index
             .read()
             .is_ok_and(|index| index.wants_file_md5(before.len()));
-        // MD5 costs three times what SHA-256 does here (613 against 1,870 MiB/s), and ClamAV's
-        // MD5 signatures of any size make it wanted for every file. A file that fits in the sample
-        // is whole in memory after the read, so its MD5 is taken from there, and only once it is
-        // known to be needed: not for contents found clean before.
         let md5_while_reading = with_md5 && before.len() > sample_limit as u64;
         let (sample, mut digests) =
             match read_and_hash(&mut reader, sample_limit, md5_while_reading) {
@@ -390,8 +357,6 @@ impl DetectionEngine {
                 )
             }
         };
-        // Length and mtime miss a same-size rewrite that lands in the same mtime tick or sets the
-        // mtime back. The change time moves on every write, so it catches those as well.
         if before.len() != after.len()
             || before.modified().ok() != after.modified().ok()
             || change_time_before != opened_change_time(file)
@@ -485,22 +450,10 @@ impl DetectionEngine {
         self.scan_bytes_with(bytes, SystemAmsi::Consult)
     }
 
-    /// Scans a region of a running program's memory. The system AMSI is not asked: it judges
-    /// scripts, and handing it megabytes of machine code only costs time.
     pub fn scan_memory(&self, bytes: &[u8]) -> DetectionReport {
         self.scan_bytes_with(bytes, SystemAmsi::Skip)
     }
 
-    /// Scans content that reached the service *through* AMSI, from blackshard's own provider.
-    ///
-    /// Windows has already dispatched that content to every registered AMSI provider, so handing
-    /// it back to the system AMSI would be redundant. It would also recurse: the system AMSI calls
-    /// blackshard's provider, which calls this service, which calls the system AMSI again, each
-    /// level holding a pipe instance until they run out and the innermost call fails open.
-    ///
-    /// Content arriving here is about to run, already deobfuscated, so the built-in rules that
-    /// describe what a script *does* convict it. On disk the same rules only raise suspicion,
-    /// because documentation, research notes and detection rules quote the same strings.
     pub fn scan_amsi_submission(&self, bytes: &[u8]) -> DetectionReport {
         let mut report = self.scan_bytes_with(bytes, SystemAmsi::Skip);
         if matches!(
@@ -590,21 +543,12 @@ impl DetectionEngine {
         report
     }
 
-    /// Marks a report whose system AMSI scan failed as not repeatable. AMSI was asked because the
-    /// content is a script, an Office document or matched a rule, and its answer could have
-    /// convicted it, so a clean result without that answer is not cached: the next open asks
-    /// again. An AMSI that never initialised is not a failure of this scan; it is missing for the
-    /// life of the service, and every scan comes to the same result without it.
     fn record_amsi_failure(&self, report: &mut DetectionReport) {
         if report.amsi_error.is_some() && self.amsi.is_some() {
             report.analysis_completeness = crate::engine::AnalysisCompleteness::TimedOut;
         }
     }
 
-    /// Runs the YARA rules. A failure, usually the per-scan timeout on a large file, yields no rule
-    /// matches rather than ending the analysis: everything else the cascade knows still counts.
-    /// Ending it turned a hash conviction into a scan error, which real-time protection allows, so
-    /// padding a known sample until YARA gave up was enough to run it.
     fn scan_rules(&self, bytes: &[u8]) -> (Vec<RuleMatch>, Option<String>) {
         match self.rules.scan(bytes) {
             Ok(matches) => (self.apply_external_rule_circuit_breaker(matches), None),
@@ -623,8 +567,6 @@ impl DetectionEngine {
             .static_report
             .as_ref()
             .map(|static_report| static_report.content_type);
-        // A program or document with an archive appended (a self-extractor, a polyglot) is
-        // opened by an archiver from the end, so it is inspected as the archive it also is.
         if !report.truncated
             && !matches!(
                 content_type,
@@ -634,7 +576,6 @@ impl DetectionEngine {
         {
             content_type = Some(ContentType::Zip);
         }
-        // Saved mail, by the magic ClamAV types it by: text, or binary for its 8-bit parts.
         let mail = !report.truncated
             && matches!(
                 content_type,
@@ -662,9 +603,6 @@ impl DetectionEngine {
             return report;
         }
 
-        // Whether any entry's own analysis gave up for a reason a rescan might not repeat (a rule
-        // timed out on it, AMSI failed). Its finding then says less than it seems to, and so does
-        // the container's verdict.
         let mut entry_gave_up = false;
         let mut scan_entry = |entry: &[u8]| {
             let entry_report = self.scan_leaf_bytes_with(entry, system_amsi);
@@ -816,22 +754,13 @@ impl DetectionEngine {
     }
 }
 
-/// Digests of an entire file, however large.
 struct WholeFileDigests {
-    /// False when this thread's scan deadline came before the end of the file: the digests are
-    /// then of a prefix, and must not be looked up as the file's.
     whole: bool,
     sha256: [u8; 32],
-    /// Only computed when the native index could use it; see `NativeIndex::wants_file_md5`.
     md5: Option<[u8; 16]>,
     length: u64,
 }
 
-/// Reads the whole file once: the first `limit` bytes are kept for analysis, and every byte goes
-/// through the hashers.
-///
-/// Analysis is what is expensive, and it stays bounded. Hashing is cheap, so it covers the whole
-/// file, and a known sample padded past the analysis limit is still recognised by its digest.
 fn read_and_hash(
     reader: &mut impl Read,
     limit: usize,
@@ -844,8 +773,6 @@ fn read_and_hash(
     let mut length = 0u64;
     let mut whole = true;
     loop {
-        // On a real-time scan whose deadline has come, the rest is left for the follow-up: every
-        // later check would stop at once anyway, and the driver is better served by an answer.
         if crate::scan_budget::past_deadline() {
             whole = false;
             break;
@@ -876,15 +803,6 @@ fn read_and_hash(
     ))
 }
 
-/// Runs one analysis, turning a panic anywhere in it into an error verdict.
-///
-/// Every parser here is memory-safe Rust working on a bounded sample, so what malformed input can
-/// realistically cause is a panic, not memory corruption. Containing it keeps one bad file from
-/// killing the scanning thread, and with it real-time protection.
-///
-/// ponytail: no hang protection. A parser stuck in a loop holds its thread until the service
-/// restarts; an out-of-process worker pool with per-request timeouts is the upgrade, and becomes
-/// necessary if a parser written in an unsafe language (libclamav, say) is ever linked in.
 fn contain_panics(started: Instant, analysis: impl FnOnce() -> DetectionReport) -> DetectionReport {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(analysis)).unwrap_or_else(|_| {
         DetectionReport::error("the analysis panicked on this input", started.elapsed())
@@ -900,8 +818,6 @@ pub(crate) fn open_candidate_file(path: &Path) -> io::Result<File> {
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    // With SeBackupPrivilege enabled (the service enables it at start), this opens the file
-    // whatever its permissions say: a payload whose owner denied SYSTEM read access is still read.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
     OpenOptions::new()
@@ -979,10 +895,6 @@ pub(crate) fn opened_file_identity(file: &File) -> io::Result<OpenedFileIdentity
     })
 }
 
-/// The file's change time (`FILE_BASIC_INFO::ChangeTime`), which the file system moves on every
-/// content or metadata change, including the mapped and kernel-mode writes the driver's generation
-/// counter misses. `None` when it cannot be read; callers then compare `None == None`, which is
-/// no worse than not checking it.
 #[cfg(windows)]
 pub(crate) fn opened_change_time(file: &File) -> Option<i64> {
     use std::os::windows::io::AsRawHandle;
@@ -1015,20 +927,11 @@ pub(crate) fn opened_file_id(_file: &File) -> io::Result<u64> {
     ))
 }
 
-/// Whether a ClamAV signature name is one of its "potentially unwanted program" signatures, the
-/// ones loaded only when adware detection is on. ClamAV names every one of them `PUA.`.
 fn is_unwanted_program_signature(name: &str) -> bool {
     name.get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PUA."))
 }
 
-/// Drops a "potentially unwanted program" match on a file Microsoft itself signed.
-///
-/// Those signatures are loose by design: `PUA.Win.File.Pemalform` matched Windows' own
-/// mswsock.dll, and every program that opened a network socket was then refused, and
-/// `PUA.Win.Packer.Lzexe` matched Defender's engine. Microsoft's own code is never adware.
-/// Malware signatures are kept whatever signs the file, because vulnerable signed drivers are
-/// real threats. `microsoft_signed` is only asked when a PUA signature matched.
 fn spare_windows_own_files(
     matched: Option<IndexMatch>,
     microsoft_signed: impl FnOnce() -> bool,
@@ -1044,9 +947,7 @@ fn spare_windows_own_files(
 
 pub struct EvidenceCascade {
     pub static_report: ScanReport,
-    /// A hit from the natively parsed ClamAV hash databases, if any.
     pub native_index_match: Option<IndexMatch>,
-    /// The threat name of a shard this machine learned for the file's digest, if any.
     pub learned_shard: Option<String>,
     pub rule_matches: Vec<RuleMatch>,
     pub similarity_matches: Vec<SimilarityMatch>,
@@ -1056,13 +957,6 @@ pub struct EvidenceCascade {
 
 impl EvidenceCascade {
     pub fn resolve(self, elapsed: Duration) -> DetectionReport {
-        // `sha256` is only ever the digest of the entire file, so an exact match convicts the file
-        // itself even when the rest of the analysis was bounded to a prefix. Every conviction that
-        // names this file, by its whole digest or by a ClamAV section digest, removes it: blocking
-        // only its execution would leave a live sample on disk for the next double-click, archive
-        // tool or copy. Quarantine is encrypted and restorable, so a false positive costs a click.
-        // Rule, similarity and AMSI verdicts describe content rather than identify a file, and
-        // the historical reputation corpus carries mis-submitted benign files, so those only block.
         let automatic_quarantine_eligible = self.static_report.sha256.is_some()
             && ((self.static_report.verdict == StaticVerdict::Malicious
                 && self
@@ -1128,9 +1022,6 @@ impl EvidenceCascade {
             block_eligible = true;
         } else if let Some(matched) = self.native_index_match {
             verdict = DetectionVerdict::Malicious;
-            // A whole file digest identifies one exact sample. A section digest is a slightly
-            // weaker claim, because a section can in principle be shared with benign code, so it
-            // convicts at the same tier the ClamAV sidecar used to occupy.
             let (score, certainty) = match matched.origin {
                 MatchOrigin::WholeFile => (100, 100),
                 MatchOrigin::PeSection => (95, 95),
@@ -1202,7 +1093,6 @@ impl EvidenceCascade {
                         .map(|matched| matched.threat_name.clone())
                 })
                 .or_else(|| {
-                    // A finding that says what the file is doing names it.
                     self.static_report
                         .evidence
                         .iter()
@@ -1247,8 +1137,6 @@ impl EvidenceCascade {
     }
 }
 
-/// Marks a report whose rules did not finish, so its verdict is never cached or treated as a
-/// complete clean bill of health.
 fn record_rule_failure(report: &mut DetectionReport, failure: Option<String>) {
     if let Some(failure) = failure {
         report.analysis_completeness = crate::engine::AnalysisCompleteness::TimedOut;
@@ -1256,10 +1144,6 @@ fn record_rule_failure(report: &mut DetectionReport, failure: Option<String>) {
     }
 }
 
-/// Marks a report whose byte-pattern scan stopped before it had checked every candidate, because
-/// the file would have cost more than any file is allowed. Such a file was built to be slow, or is
-/// pathological; either way "no signature found" is not a finding, so its verdict is not cached
-/// as clean or taken as a complete analysis, and the next open or scan tries again.
 fn record_pattern_give_up(report: &mut DetectionReport, complete: bool) {
     if !complete {
         log::warn!(
@@ -1270,19 +1154,8 @@ fn record_pattern_give_up(report: &mut DetectionReport, complete: bool) {
     }
 }
 
-/// The time budget archive.rs gives one container inspection (`MAX_INSPECTION_TIME` there).
-/// It must not be longer than that budget; a test reads archive.rs to make sure.
 const ARCHIVE_INSPECTION_TIME_BUDGET: Duration = Duration::from_millis(750);
 
-/// How complete a container's analysis was, given how its inspection went.
-///
-/// An inspection stops early for one of two kinds of reason. Its entry, size and expansion limits
-/// count entries and bytes, so the same container always stops at the same place: that is
-/// `ResourceLimitReached`, and a rescan would repeat it. Its time budget depends on how busy the
-/// machine is: a rescan may read further and find what this one did not, so that is `TimedOut`.
-/// The inspection does not say which stopped it, but it only checks the time budget against its
-/// own clock, started after `elapsed` began, so an inspection that took no longer than the budget
-/// cannot have run out of time.
 fn container_completeness(
     current: crate::engine::AnalysisCompleteness,
     incomplete: bool,
@@ -1291,20 +1164,15 @@ fn container_completeness(
 ) -> crate::engine::AnalysisCompleteness {
     use crate::engine::AnalysisCompleteness;
     let budget = ARCHIVE_INSPECTION_TIME_BUDGET * crate::scan_budget::factor();
-    // A real-time deadline can cut the inspection shorter than its own budget (see
-    // `archive::inspection_time`); it has come by the time the inspection returns.
     if entry_gave_up || (incomplete && (elapsed >= budget || crate::scan_budget::past_deadline())) {
         AnalysisCompleteness::TimedOut
     } else if incomplete && current == AnalysisCompleteness::Complete {
-        // Part of the container went unread, so a clean result says less than it seems to.
         AnalysisCompleteness::ResourceLimitReached
     } else {
         current
     }
 }
 
-/// The report for contents found clean before by the same definitions: what reading and hashing
-/// them established, and the verdict it stands in for.
 fn remembered_clean(
     sample: &[u8],
     file_size: u64,
@@ -1347,13 +1215,9 @@ fn learned_shard(static_report: &ScanReport) -> Option<String> {
         .and_then(crate::shards::lookup)
 }
 
-/// Whether `bytes` end with a well-formed ZIP end-of-central-directory record, whatever comes
-/// before the archive. The record must be the last thing in the file (apart from its own comment)
-/// and point at a central directory that lies before it.
 fn has_trailing_zip(bytes: &[u8]) -> bool {
     const SIGNATURE: &[u8] = b"PK\x05\x06";
     const RECORD: usize = 22;
-    // The comment is at most 65,535 bytes.
     let window_start = bytes.len().saturating_sub(RECORD + u16::MAX as usize);
     let Some(tail) = bytes.get(window_start..) else {
         return false;
@@ -1428,7 +1292,6 @@ mod tests {
         let archive = zip_of(&[("payload.txt", crate::self_test::PAYLOAD)]);
         assert!(has_trailing_zip(&archive));
 
-        // A self-extractor shape: something that is not a zip, then a zip.
         let mut program = b"MZ\x90\x00".to_vec();
         program.extend(std::iter::repeat_n(0x90u8, 4096));
         program.extend_from_slice(&archive);
@@ -1436,7 +1299,6 @@ mod tests {
         let report = engine.scan_bytes(&program);
         assert_eq!(report.verdict, DetectionVerdict::Malicious, "{report:?}");
 
-        // Nothing appended, or garbage that only mentions the signature, is not an archive.
         assert!(!has_trailing_zip(b"MZ plain program"));
         let mut mention = vec![0u8; 100];
         mention.extend_from_slice(b"PK\x05\x06");
@@ -1494,7 +1356,6 @@ mod tests {
         fs::write(&path, &padded).unwrap();
         let report = engine.scan_path(&path);
 
-        // The analysed prefix is 16 bytes, but the digest is of all 4096.
         assert!(report.truncated);
         assert_eq!(
             report.sha256.as_deref(),
@@ -1620,10 +1481,8 @@ mod tests {
         let system = std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
             .unwrap();
-        // Catalog-signed, like most of System32.
         let mswsock = File::open(system.join(r"System32\mswsock.dll")).unwrap();
         assert!(crate::trust::microsoft_signed(&mswsock));
-        // Signed directly: Defender's own service, wherever Defender is installed.
         let platform = std::path::Path::new(r"C:\ProgramData\Microsoft\Windows Defender\Platform");
         if let Some(engine) = fs::read_dir(platform)
             .into_iter()
@@ -1693,7 +1552,6 @@ mod tests {
 
     #[test]
     fn a_rule_timeout_does_not_discard_a_hash_conviction() {
-        // A sample the exact-hash list knows, scanned by rules that cannot finish in time.
         let rules = RuleEngine::compile(&[crate::rules::RuleBundle {
             namespace: "slow".to_owned(),
             source: r#"rule slow { condition: for all i in (0..400000000) : (uint8(i % filesize) != 7) }"#
@@ -1714,7 +1572,6 @@ mod tests {
             report.analysis_completeness,
             crate::engine::AnalysisCompleteness::TimedOut
         );
-        // The conviction stands, so it is remembered even though the rules did not finish.
         assert!(crate::verdict_cache::CachedVerdict::from_report(&report, 1).is_cacheable());
     }
 
@@ -1745,7 +1602,6 @@ mod tests {
             AnalysisCompleteness::PrefixAndTargetedRegions
         );
         assert!(first.sha256.is_some());
-        // The same bytes under the same engine: the same analysis.
         assert_eq!(first.verdict, second.verdict);
         assert_eq!(first.risk_score, second.risk_score);
         assert_eq!(first.sha256, second.sha256);
@@ -1757,8 +1613,6 @@ mod tests {
 
     #[test]
     fn a_rule_timeout_inside_an_archive_entry_makes_the_archive_uncacheable() {
-        // Slow only on content that is not itself a zip, so the archive's own rule scan finishes
-        // and only the entry's times out.
         let rules = RuleEngine::compile(&[crate::rules::RuleBundle {
             namespace: "slow".to_owned(),
             source: r#"rule slow_entry { condition: uint16(0) != 0x4B50 and for all i in (0..400000000) : (uint8(i % filesize) != 7) }"#
@@ -1803,7 +1657,6 @@ mod tests {
             container_completeness(complete, false, fast, true),
             AnalysisCompleteness::TimedOut
         );
-        // Never upgraded: a report whose rules already gave up stays given up on.
         assert_eq!(
             container_completeness(AnalysisCompleteness::TimedOut, true, fast, false),
             AnalysisCompleteness::TimedOut
@@ -1812,8 +1665,6 @@ mod tests {
 
     #[test]
     fn the_archive_time_budget_is_not_shorter_than_assumed() {
-        // `container_completeness` reasons that an inspection that took less than this cannot
-        // have run out of time. That holds only while archive.rs allows it at least as long.
         let source = include_str!("archive.rs");
         let declaration = source
             .lines()
@@ -1845,11 +1696,9 @@ mod tests {
         assert_eq!(again.verdict, DetectionVerdict::Clean);
         assert!(again.from_cache);
         assert_eq!(again.sha256, first.sha256);
-        // The same contents anywhere else are the same contents.
         let copy = folder.path().join("copy.txt");
         fs::copy(&path, &copy).unwrap();
         assert!(engine.scan_path_remembering(&copy, &clean).from_cache);
-        // A byte changed, whatever its timestamps say, is analysed afresh.
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, b"a harmless note, analysed twice").unwrap();
         fs::File::options()
@@ -1859,14 +1708,12 @@ mod tests {
             .set_modified(modified)
             .unwrap();
         assert!(!engine.scan_path_remembering(&path, &clean).from_cache);
-        // A real-time open of the same contents is answered from the same memory.
         let opened = open_candidate_file(&copy).unwrap();
         assert!(
             engine
                 .scan_open_file_remembering(&opened, &clean)
                 .from_cache
         );
-        // Another engine, as after a definitions update, analyses everything afresh.
         let updated = DetectionEngine::builtin().unwrap();
         assert_ne!(updated.identity(), engine.identity());
         assert!(!updated.scan_path_remembering(&copy, &clean).from_cache);

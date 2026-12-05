@@ -23,13 +23,6 @@
 #define BLACKSHARD_ENTROPY_NORMAL 2UL
 #define BLACKSHARD_ENTROPY_HIGH 3UL
 
-//
-// How long each operation waits for the service. An execution waits as long as a scan of a large
-// program can take: the image section cannot be created without the verdict, and this FsFilter
-// operation cannot be pended to a worker (only IRP-based operations can), so the thread creating
-// the section waits here. A protected write waits for the service to copy the original document
-// (at most 16 MB) to the rollback vault before the write may change it. An open only audits.
-//
 #define BLACKSHARD_FEATURE_HANDLE_PROTECTION 0x1UL
 #define BLACKSHARD_FEATURE_REGISTRY_PROTECTION 0x2UL
 #define BLACKSHARD_FEATURE_PROCESS_NOTIFY 0x4UL
@@ -64,27 +57,12 @@
 #define THREAD_SET_CONTEXT 0x0010
 #endif
 
-//
-// Rights other processes, administrators included, never get on the service: enough to kill,
-// freeze or inject into it. Its threads are covered too, or killing each thread would do. Copying
-// its handles is refused as well: a copy of its port to this driver would let another process
-// answer the driver's questions in its place.
-//
 #define BLACKSHARD_DENIED_PROCESS_ACCESS \
     (PROCESS_TERMINATE | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | \
      PROCESS_SUSPEND_RESUME | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE)
 #define BLACKSHARD_DENIED_THREAD_ACCESS \
     (THREAD_TERMINATE | THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT)
 
-//
-// The UI and the notification helper show the user what blackshard found. Another process may
-// not inject into them or freeze them, so a sample cannot make the real window say all is well
-// or keep a warning from appearing. Ending them stays allowed: Windows does it at sign-out, and a
-// window that vanishes is not reassuring. Handle duplication stays allowed too: the elevation
-// service hands the UI its elevated helper's process handle that way, and every administrator
-// action the UI asks for goes through it. A process younger than the grace period is left alone
-// while whoever started it finishes setting it up.
-//
 #define BLACKSHARD_DENIED_COMPANION_PROCESS_ACCESS \
     (PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_SUSPEND_RESUME | \
      PROCESS_CREATE_THREAD)
@@ -93,10 +71,6 @@
 #define BLACKSHARD_MAX_COMPANIONS 32
 #define BLACKSHARD_COMPANION_GRACE_100NS (2LL * 10000000LL)
 
-//
-// Opening one of blackshard's own files with any of these could change it. MAXIMUM_ALLOWED is
-// counted because it grants whatever the file's ACL allows, write included.
-//
 #define BLACKSHARD_FILE_CHANGE_ACCESS \
     (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | \
      FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL | \
@@ -105,8 +79,6 @@
 #define BLACKSHARD_EXECUTE_TIMEOUT_MS 30000LL
 #define BLACKSHARD_PROTECTED_TIMEOUT_MS 5000LL
 #define BLACKSHARD_OPEN_TIMEOUT_MS 1500LL
-// The image was already judged when its section was created; this second look is usually a cache
-// hit, and a slow one lets the process start rather than hold up its parent.
 #define BLACKSHARD_PROCESS_TIMEOUT_MS 10000LL
 
 typedef enum _BLACKSHARD_OPERATIONAL_PHASE {
@@ -252,10 +224,6 @@ typedef struct _BLACKSHARD_DATA {
     volatile LONG OperationalPhase;
     volatile LONG EverReady;
     PFLT_VOLUME SystemVolume;
-    //
-    // The UI and notification-helper processes running from blackshard's folder, each holding a
-    // reference until it exits. Slots are claimed and freed with compare-exchange.
-    //
     PEPROCESS volatile Companions[BLACKSHARD_MAX_COMPANIONS];
 } BLACKSHARD_DATA, *PBLACKSHARD_DATA;
 
@@ -624,10 +592,6 @@ CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
     { IRP_MJ_OPERATION_END }
 };
 
-//
-// Not stoppable through the service control manager, and the unload callback refuses every
-// unload it may refuse, so `sc stop` and `fltmc unload` both fail. A new driver loads at restart.
-//
 CONST FLT_REGISTRATION FilterRegistration = {
     sizeof(FLT_REGISTRATION),
     FLT_REGISTRATION_VERSION,
@@ -788,12 +752,6 @@ BlackshardFailsClosed (
     VOID
     )
 {
-    //
-    // Once protection has been established this boot, an execution the service cannot judge is
-    // refused: a hung, crashed or killed service must not open the door. Before that (early boot,
-    // or a service that never got ready) nothing was promised, and an orderly stop through the
-    // service control manager announces itself as Stopping and keeps the old allow behaviour.
-    //
     return (BOOLEAN)(
         InterlockedCompareExchange(&gBlackshardData.EverReady, 0, 0) != 0 &&
         InterlockedCompareExchange(&gBlackshardData.OperationalPhase, 0, 0) !=
@@ -856,12 +814,6 @@ BlackshardApplyFailurePolicy (
         0,
         0
         );
-    //
-    // A path of MAX_FILE_PATH_LENGTH characters or more cannot be sent to the service, so
-    // nothing could ever scan it; allowing it would let any program hide at a long enough
-    // path. A legitimate image at such a path is essentially nonexistent (the loader and
-    // most tools cannot open one), so an image load there is blocked once the filter is ready.
-    //
     if (phase == BlackshardPhaseReady &&
         (Reason == BlackshardFailureContentRace ||
          Reason == BlackshardFailurePathTooLong)) {
@@ -869,10 +821,6 @@ BlackshardApplyFailurePolicy (
         return BlackshardFailureBlock;
     }
 
-    //
-    // Windows' own folders and Program Files stay runnable without a verdict, so the service can
-    // restart and the desktop keeps working while it does; standard users cannot write there.
-    //
     if (!AdministratorOnlyImage &&
         BlackshardFailsClosed() &&
         (Reason == BlackshardFailureServiceUnavailable ||
@@ -952,10 +900,6 @@ BlackshardPreCreate (
         *CompletionContext = NULL;
     }
 
-    //
-    // Before anything else, and for folders and rename targets too: nobody but the service
-    // changes blackshard's own files while it runs.
-    //
     if (BlackshardRefusesOwnFileOpen(Data, FltObjects)) {
         Data->IoStatus.Status = STATUS_ACCESS_DENIED;
         Data->IoStatus.Information = 0;
@@ -980,11 +924,6 @@ BlackshardPreCreate (
     if (createDisposition == FILE_SUPERSEDE ||
         createDisposition == FILE_OVERWRITE ||
         createDisposition == FILE_OVERWRITE_IF) {
-        //
-        // An open that replaces a file empties it before any write is seen, so a protected
-        // document is reported (and copied to the rollback vault) now. A file being replaced is
-        // not scanned.
-        //
         if (gBlackshardData.ClientPort != NULL &&
             KeGetCurrentIrql() == PASSIVE_LEVEL &&
             !KeAreAllApcsDisabled() &&
@@ -1059,10 +998,6 @@ BlackshardPostCreate (
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
-    //
-    // A delete-on-close open deletes the file when its last handle closes, so it is reported as a
-    // deletion now, while the document can still be copied and the open still refused.
-    //
     if (FlagOn(Data->Iopb->Parameters.Create.Options, FILE_DELETE_ON_CLOSE) &&
         BlackshardEvaluateOpenedObject(
             Data,
@@ -1134,12 +1069,6 @@ BlackshardPreWrite (
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    //
-    // Paging writes (a mapped view being flushed, or the cache writing out earlier writes) are
-    // made by the system, not the program. The program was reported when it wrote through the
-    // cache or mapped the file for writing; here the content still changes, so any verdict
-    // cached for the old content stops matching.
-    //
     if (Data->RequestorMode != UserMode) {
         if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO) &&
             NT_SUCCESS(FltGetStreamContext(
@@ -1306,11 +1235,6 @@ BlackshardPreSetInformation (
 
     informationClass =
         Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
-    //
-    // Shrinking a file through its end or its allocation destroys content like a write does. A
-    // hard link to a document gives it a second name, outside the protected folders, that later
-    // writes would go through unseen, so it counts with renames and deletions.
-    //
     truncation = (BOOLEAN)(
         informationClass == FileEndOfFileInformation ||
         informationClass == FileAllocationInformation
@@ -1339,10 +1263,6 @@ BlackshardPreSetInformation (
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    //
-    // Deleting, renaming, shrinking or linking one of blackshard's own files, or renaming or
-    // linking another file into its folders, through a handle the open checks did not see.
-    //
     if (BlackshardRefusesOwnFileChange(Data, FltObjects, informationClass)) {
         Data->IoStatus.Status = STATUS_ACCESS_DENIED;
         Data->IoStatus.Information = 0;
@@ -1398,11 +1318,6 @@ BlackshardPreAcquireForSectionSynchronization (
           PAGE_EXECUTE_READ |
           PAGE_EXECUTE_READWRITE |
           PAGE_EXECUTE_WRITECOPY)) == 0) {
-        //
-        // A program that maps a document for writing changes it through the view, and those
-        // changes reach the disk later as paging writes the system makes. The mapping is the
-        // last point where the program is known and the document is still intact.
-        //
         if ((pageProtection & PAGE_READWRITE) == 0 ||
             !FltObjects->FileObject->WriteAccess ||
             gBlackshardData.ClientPort == NULL ||
@@ -1427,10 +1342,6 @@ BlackshardPreAcquireForSectionSynchronization (
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    //
-    // Without the service an image is allowed unless protection was already established. When it
-    // was, the image's location decides, so the name is resolved below before refusing it.
-    //
     if (gBlackshardData.ClientPort == NULL && !BlackshardFailsClosed()) {
         (VOID)BlackshardApplyFailurePolicy(
             BlackshardFailureServiceUnavailable,
@@ -1851,7 +1762,6 @@ BlackshardShouldScanName (
         RTL_CONSTANT_STRING(L"rtf"), RTL_CONSTANT_STRING(L"pdf"),
         RTL_CONSTANT_STRING(L"zip"), RTL_CONSTANT_STRING(L"rar"),
         RTL_CONSTANT_STRING(L"7z"),  RTL_CONSTANT_STRING(L"iso"),
-        /* Run by an interpreter that only reads them, so no executable section is ever made. */
         RTL_CONSTANT_STRING(L"jar"), RTL_CONSTANT_STRING(L"chm"),
         RTL_CONSTANT_STRING(L"one"), RTL_CONSTANT_STRING(L"msc"),
         RTL_CONSTANT_STRING(L"sct"), RTL_CONSTANT_STRING(L"wsc")
@@ -1864,10 +1774,6 @@ BlackshardShouldScanName (
         return TRUE;
     }
 
-    //
-    // A browser's saved passwords, cookies and keys: the service judges who is opening them
-    // rather than scanning them. Several have no extension, so this comes first.
-    //
     if (BlackshardIsCredentialStoreName(NameInfo)) {
         return TRUE;
     }
@@ -2012,7 +1918,6 @@ BlackshardIsAdministratorOnlyImage (
         RTL_CONSTANT_STRING(L"\\Program Files\\"),
         RTL_CONSTANT_STRING(L"\\Program Files (x86)\\")
     };
-    /* Folders below \Windows that standard users can create files in. */
     static const UNICODE_STRING userWritable[] = {
         RTL_CONSTANT_STRING(L"\\Temp\\"), RTL_CONSTANT_STRING(L"\\Tasks\\"),
         RTL_CONSTANT_STRING(L"\\tracing\\"), RTL_CONSTANT_STRING(L"\\CRMLog\\"),
@@ -2029,11 +1934,6 @@ BlackshardIsAdministratorOnlyImage (
     if (NameInfo->Name.Length <= NameInfo->Volume.Length) {
         return FALSE;
     }
-    //
-    // Anyone can create \Windows on a USB stick or a second disk. Only the volume Windows runs
-    // from counts; if it could not be found at load, the folder test alone decides rather than
-    // refusing Windows itself whenever the service is down.
-    //
     if (gBlackshardData.SystemVolume != NULL &&
         FltObjects->Volume != gBlackshardData.SystemVolume) {
         return FALSE;
@@ -2099,12 +1999,6 @@ BlackshardNameContainsInsensitive (
     return FALSE;
 }
 
-//
-// blackshard's own folders, from the root of the system volume. Under ProgramData: settings
-// (exclusions among them), history, quarantine, signatures, keys and the status the UI shows.
-// Under Program Files: the programs, so the UI cannot be swapped for one that always says all is
-// well, nor given a DLL to load.
-//
 static const UNICODE_STRING BlackshardOwnFolders[] = {
     RTL_CONSTANT_STRING(L"\\ProgramData\\blackshard"),
     RTL_CONSTANT_STRING(L"\\Program Files\\blackshard")
@@ -2115,10 +2009,6 @@ BlackshardGuardsOwnObjects (
     VOID
     )
 {
-    //
-    // While the service is connected and has not said it is stopping. An install or uninstall
-    // stops it first, through the service manager, and then may change everything.
-    //
     return (BOOLEAN)(
         InterlockedCompareExchangePointer(
             (PVOID volatile *)&gBlackshardData.ClientProcess,
@@ -2144,10 +2034,6 @@ BlackshardIsOwnRelativePath (
         if (!RtlPrefixUnicodeString(&BlackshardOwnFolders[index], Relative, TRUE)) {
             continue;
         }
-        //
-        // The folder itself, a file in it, or one of its streams; not a sibling that only
-        // starts with the same name.
-        //
         if (Relative->Length == BlackshardOwnFolders[index].Length) {
             return TRUE;
         }
@@ -2194,11 +2080,6 @@ BlackshardRequestIsForOwnFile (
 
     PAGED_CODE();
 
-    //
-    // The normalized name has short names expanded, so PROGRA~3\BLACKS~1 is recognised. If the
-    // name cannot be had at all the request is let through: refusing every open whose name a
-    // file system will not give would break Windows, not just a sample.
-    //
     nameInfo = NULL;
     if (!NT_SUCCESS(FltGetFileNameInformation(
             Data,
@@ -2248,10 +2129,6 @@ BlackshardRefusesOwnFileOpen (
         return FALSE;
     }
 
-    //
-    // Reading stays open to everyone the folder ACL allows: the UI reads the status this way.
-    // Anything that could change a file, create one, or delete one on close is refused.
-    //
     desiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
     createDisposition = (UCHAR)(Data->Iopb->Parameters.Create.Options >> 24);
     if ((desiredAccess & BLACKSHARD_FILE_CHANGE_ACCESS) == 0 &&
@@ -2297,10 +2174,6 @@ BlackshardRefusesOwnFileChange (
         return FALSE;
     }
 
-    //
-    // FILE_LINK_INFORMATION has the same layout up to the name. The I/O manager has already
-    // copied the buffer into system memory.
-    //
     destination = (PFILE_RENAME_INFORMATION)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
     if (destination == NULL) {
         return FALSE;
@@ -2344,10 +2217,6 @@ BlackshardIsOwnImage (
     if (CreateInfo->ImageFileName == NULL || CreateInfo->ImageFileName->Buffer == NULL) {
         return FALSE;
     }
-    //
-    // Only the copy on the Windows volume: anyone may create \Program Files\blackshard on a
-    // second disk, and a program there must not be shielded like blackshard's own.
-    //
     if (CreateInfo->FileObject != NULL && gBlackshardData.SystemVolume != NULL) {
         if (!NT_SUCCESS(FltGetVolumeFromFileObject(
                 gBlackshardData.FilterHandle,
@@ -2363,10 +2232,6 @@ BlackshardIsOwnImage (
         }
     }
 
-    //
-    // The path arrives as \??\C:\... or \Device\HarddiskVolumeN\...; what follows the volume
-    // must be the program folder.
-    //
     rest = *CreateInfo->ImageFileName;
     characters = rest.Length / sizeof(WCHAR);
     if (RtlPrefixUnicodeString(&dosPrefix, &rest, FALSE) &&
@@ -2404,10 +2269,6 @@ BlackshardGuardCompanion (
             return;
         }
     }
-    //
-    // More copies running than slots: this one goes unshielded rather than unrecorded with a
-    // reference held.
-    //
     ObDereferenceObject(Process);
 }
 
@@ -2538,10 +2399,6 @@ BlackshardPortDisconnect (
         ObDereferenceObject(clientProcess);
     }
     InterlockedExchange64(&gBlackshardData.ReadyGeneration, 0);
-    //
-    // A service that said it was stopping left on purpose; any other disconnect is a crash or a
-    // kill, and executions stay refused until it is back.
-    //
     if (InterlockedCompareExchange(&gBlackshardData.OperationalPhase, 0, 0) !=
         BlackshardPhaseStopping) {
         InterlockedExchange(
@@ -2707,10 +2564,6 @@ BlackshardRegisterSelfProtection (
     UNICODE_STRING altitude = RTL_CONSTANT_STRING(BLACKSHARD_CALLBACK_ALTITUDE);
     NTSTATUS status;
 
-    //
-    // Each part is optional: a driver that loads without one still filters files, and the
-    // service logs which parts the health reply says are missing.
-    //
     RtlZeroMemory(operations, sizeof(operations));
     operations[0].ObjectType = PsProcessType;
     operations[0].Operations = OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE;
@@ -2769,11 +2622,6 @@ BlackshardSelfProtectionActive (
 {
     LONG phase;
 
-    //
-    // Off before the service first connects this boot and after it stopped on purpose, so a
-    // broken install can still be repaired and an uninstall can run. On while it runs, and
-    // after it crashed or was killed until it is back.
-    //
     phase = InterlockedCompareExchange(&gBlackshardData.OperationalPhase, 0, 0);
     return (BOOLEAN)(
         phase == BlackshardPhaseStarting ||
@@ -2851,10 +2699,6 @@ BlackshardRegistryCallback (
 
     PAGED_CODE();
 
-    //
-    // Kernel-mode callers are not refused: the I/O manager records the driver's Enum key itself,
-    // and kernel code could undo this callback anyway.
-    //
     if (Argument2 == NULL ||
         ExGetPreviousMode() == KernelMode ||
         !BlackshardSelfProtectionActive()) {
@@ -2923,11 +2767,6 @@ BlackshardIsProtectedRegistryValue (
     _In_opt_ PCUNICODE_STRING ValueName
     )
 {
-    //
-    // The Run key is shared with every other program, so only blackshard's value in it is
-    // guarded: without it the notification helper would not start at sign-in, and nothing would
-    // pop up when a threat is stopped.
-    //
     static const UNICODE_STRING runKey = RTL_CONSTANT_STRING(
         L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
     static const UNICODE_STRING helperValue = RTL_CONSTANT_STRING(L"blackshard-notification-agent");
@@ -2947,11 +2786,6 @@ BlackshardIsProtectedRegistryKey (
     )
 {
     static const UNICODE_STRING systemHive = RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SYSTEM\\");
-    /*
-     * Below a control set, so ControlSet001, ControlSet002 and CurrentControlSet all match. The
-     * Safe Mode entries are covered too: removing them and rebooting into Safe Mode would start
-     * Windows without blackshard.
-     */
     static const UNICODE_STRING protectedKeys[] = {
         RTL_CONSTANT_STRING(L"\\Services\\blackshard"),
         RTL_CONSTANT_STRING(L"\\Services\\blackshard-protection-service"),
@@ -2960,10 +2794,6 @@ BlackshardIsProtectedRegistryKey (
         RTL_CONSTANT_STRING(L"\\Control\\SafeBoot\\Network\\blackshard"),
         RTL_CONSTANT_STRING(L"\\Control\\SafeBoot\\Network\\blackshard-protection-service")
     };
-    /*
-     * blackshard's AMSI provider: its registration and its COM class, in both registry views.
-     * Without them Windows stops handing scripts to blackshard, and nothing says so.
-     */
     static const UNICODE_STRING softwareKeys[] = {
         RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\AMSI\\Providers\\{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"),
         RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\AMSI\\Providers\\{73A5A75D-BF05-4A2C-8C51-64C1EC8B5C92}"),
@@ -3011,10 +2841,6 @@ BlackshardIsProtectedRegistryKey (
     return FALSE;
 }
 
-//
-// The notification is over 6 KB, too much for a kernel stack several filters deep, so it comes
-// from pool. The path must already fit; callers check its length.
-//
 PBLACKSHARD_NOTIFICATION
 BlackshardAllocateNotification (
     _In_ ULONG Operation,
@@ -3055,10 +2881,6 @@ BlackshardRegisterProcessNotifications (
     if (NT_SUCCESS(PsSetCreateProcessNotifyRoutineEx(BlackshardProcessNotify, FALSE))) {
         gBlackshardData.Features |= BLACKSHARD_FEATURE_PROCESS_NOTIFY;
     }
-    //
-    // Also reports images of the other architecture (the 64-bit system DLLs a 32-bit process
-    // maps), so nothing a process loads is left out.
-    //
     if (NT_SUCCESS(PsSetLoadImageNotifyRoutineEx(
             BlackshardLoadImageNotify,
             PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE
@@ -3103,10 +2925,6 @@ BlackshardProcessNotify (
 
     PAGED_CODE();
 
-    //
-    // blackshard's UI and notification helper are recorded whether or not the service is up yet,
-    // so they are shielded from the moment it is.
-    //
     if (CreateInfo == NULL) {
         BlackshardForgetCompanion(Process);
         return;
@@ -3123,10 +2941,6 @@ BlackshardProcessNotify (
         return;
     }
 
-    //
-    // The section scan that just let this image map left its file ID and content generation in
-    // the stream context; sending them lets the service answer from its verdict cache.
-    //
     volume = NULL;
     instance = NULL;
     nameInformation = NULL;
@@ -3230,11 +3044,6 @@ BlackshardLoadImageNotify (
     ULONGLONG processStartKey;
     LARGE_INTEGER timeout;
 
-    //
-    // Telemetry only: this routine cannot refuse the load, and it can run with all kernel APCs
-    // disabled, so it neither waits for the service nor queries file names. A message the
-    // service is not ready to receive at once is dropped.
-    //
     if (FullImageName == NULL ||
         ImageInfo->SystemModeImage ||
         ProcessId == NULL ||
@@ -3273,10 +3082,6 @@ BlackshardLoadImageNotify (
     ExFreePoolWithTag(notification, BLACKSHARD_NOTIFICATION_TAG);
 }
 
-//
-// Sends a notification and waits for the service's verdict, freeing the notification. FALSE
-// means there was no usable answer, and Failure says why, for the caller's failure policy.
-//
 BOOLEAN
 BlackshardAskService (
     _In_ __drv_freesMem(Mem) PBLACKSHARD_NOTIFICATION Notification,
@@ -3331,10 +3136,6 @@ BlackshardAskService (
     return TRUE;
 }
 
-//
-// A truncating open is judged before the file exists as an open object, so only its name and
-// the requesting process are known; the service needs no more to copy and count the document.
-//
 BOOLEAN
 BlackshardEvaluateTruncatingOpen (
     _Inout_ PFLT_CALLBACK_DATA Data

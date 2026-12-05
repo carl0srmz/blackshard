@@ -1,12 +1,4 @@
 #Requires -RunAsAdministrator
-<#
-.SYNOPSIS
-  Copies text reports (service.log, report.json, ...) out of the VM's OUTBOX disk.
-
-  The VM must be off. The disk is mounted read-only with no drive letter, only plain-text file
-  types under 50 MB are copied, and nothing on it is ever executed. Do this BEFORE reverting a
-  checkpoint: reverting also rolls the outbox back.
-#>
 [CmdletBinding()]
 param(
     [string]$Destination = (Join-Path $PSScriptRoot "exports\$(Get-Date -Format 'yyyyMMdd-HHmmss')")
@@ -21,7 +13,6 @@ $c = Get-LabConfig
 $vm = Get-VM -Name $c.VmName
 if ($vm.State -ne 'Off') { throw "Shut the VM down first (it is $($vm.State))." }
 
-# With checkpoints, the outbox's current contents live in its newest differencing disk (.avhdx).
 $outbox = Get-VMHardDiskDrive -VM $vm -ControllerType SCSI | Where-Object { $_.Path -match 'outbox' } | Select-Object -First 1
 if (-not $outbox) { throw 'The VM has no outbox disk.' }
 

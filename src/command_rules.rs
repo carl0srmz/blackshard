@@ -1,40 +1,14 @@
-//! Rules on how programs are started.
-//!
-//! Much of what modern malware does runs through programs Windows ships: `vssadmin` deletes the
-//! shadow copies ransomware does not want restored, `mshta` and `rundll32` run script fetched
-//! from the web or stored in the registry, Office documents start PowerShell, and a command pasted
-//! into the Run box (the "ClickFix" lure) downloads and runs a stealer. Every one of those
-//! binaries is signed by Microsoft, so a signature or a file scan says nothing; the command line
-//! does.
-//!
-//! The driver reports each process start with its command line and the process that created it.
-//! [`judge_launch`] decides whether to refuse it. [`judge_autostart`] applies the same rules to a
-//! command something registered to run at sign-in, which is where fileless malware such as
-//! Poweliks and Kovter lives.
-//!
-//! Every rule is narrow on purpose: it names a binary and the arguments that make it harmful, not
-//! the binary alone. Someone who really means to delete shadow copies can pause protection first.
-
-/// A program about to start.
 #[derive(Debug, Clone, Copy)]
 pub struct Launch<'a> {
-    /// Full path of the program being started.
     pub image: &'a str,
-    /// Its whole command line, as the driver reported it.
     pub command_line: &'a str,
-    /// Full path of the program that created it, when known.
     pub creator_image: Option<&'a str>,
 }
 
-/// Why a start is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleHit {
-    /// The name shown as the threat, in the engine's `Family.Platform.Name` style.
     pub name: &'static str,
-    /// One plain sentence for the history and the notification.
     pub reason: &'static str,
-    /// The program that asked for this is itself the threat: ransomware getting ready to encrypt,
-    /// or malware switching off defences. It is stopped and removed too, not just refused.
     pub convict_launcher: bool,
 }
 
@@ -157,7 +131,6 @@ const BROWSER_HIJACK: RuleHit = hit(
     false,
 );
 
-/// Shells and script hosts: a document or a loader starting one of these is how code runs.
 const SHELLS_AND_HOSTS: &[&str] = &[
     "cmd.exe",
     "powershell.exe",
@@ -192,7 +165,6 @@ const OFFICE: &[&str] = &[
     "eqnedt32.exe",
 ];
 
-/// The services and drivers whose stopping is an attack on the machine's defences.
 const DEFENCES: &[&str] = &[
     "blackshard",
     "windefend",
@@ -204,7 +176,6 @@ const DEFENCES: &[&str] = &[
     "securityhealthservice",
 ];
 
-/// The lower-case file name of a path, with or without quotes around it.
 fn file_name(path: &str) -> String {
     let trimmed = path.trim().trim_matches('"');
     trimmed
@@ -214,8 +185,6 @@ fn file_name(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Splits a command line into lower-case words, keeping quoted runs together and dropping the
-/// quotes. Approximate, but these rules only look for words and phrases.
 fn words(command_line: &str) -> Vec<String> {
     split_keeping_case(command_line)
         .into_iter()
@@ -223,9 +192,6 @@ fn words(command_line: &str) -> Vec<String> {
         .collect()
 }
 
-/// The command line without the program's own path, lower case, with runs of spaces collapsed
-/// and the quotes and carets cmd.exe would remove taken out, so `"delete"  shadows` and
-/// `del^ete shadows` read as `delete shadows`.
 fn arguments(command_line: &str) -> String {
     let words = words(&command_line.replace('^', ""));
     words.get(1..).unwrap_or_default().join(" ")
@@ -235,7 +201,6 @@ fn has_web_address(text: &str) -> bool {
     text.contains("http://") || text.contains("https://") || text.contains("ftp://")
 }
 
-/// Any of `options`, written with `/` or `-`.
 fn has_option(arguments: &str, options: &[&str]) -> bool {
     options.iter().any(|option| {
         arguments.split(' ').any(|word| {
@@ -264,11 +229,9 @@ fn in_downloads_or_temp(path: &str) -> bool {
         "\\downloads\\",
         "\\appdata\\local\\temp\\",
         "\\windows\\temp\\",
-        // Opening a script from inside a zip in Explorer extracts it here first.
         "\\temp1_",
         ".zip\\",
         "\\inetcache\\",
-        // A WebDAV path, as SocGholish-style lures use.
         "@ssl\\",
         "\\davwwwroot\\",
     ]
@@ -277,7 +240,6 @@ fn in_downloads_or_temp(path: &str) -> bool {
         || path.starts_with("\\\\")
 }
 
-/// PowerShell text that both fetches something from the web and runs what it fetched.
 fn powershell_downloads_and_runs(text: &str) -> bool {
     let fetches = [
         "downloadstring",
@@ -307,8 +269,6 @@ fn powershell_downloads_and_runs(text: &str) -> bool {
     fetches && runs
 }
 
-/// PowerShell text that decodes a program and loads it into memory, as AsyncRAT and AgentTesla
-/// loaders do.
 fn powershell_loads_from_memory(text: &str) -> bool {
     text.contains("frombase64string")
         && (text.contains("reflection.assembly")
@@ -317,12 +277,10 @@ fn powershell_loads_from_memory(text: &str) -> bool {
             || text.contains("virtualalloc"))
 }
 
-/// The script inside `-EncodedCommand`, which PowerShell takes as base64 of UTF-16LE.
 fn decoded_powershell(arguments: &str) -> Option<String> {
     let words: Vec<&str> = arguments.split(' ').collect();
     let position = words.iter().position(|word| {
         let option = word.trim_start_matches(['/', '-']);
-        // -e, -ec, -enc ... -encodedcommand: PowerShell takes any unambiguous prefix, and -ec.
         option == "ec" || (option.starts_with('e') && "encodedcommand".starts_with(option))
     })?;
     let encoded = words.get(position + 1)?;
@@ -336,13 +294,11 @@ fn decoded_powershell(arguments: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&units).to_ascii_lowercase())
 }
 
-/// Base64 is case-sensitive, so the caller passes text whose case was kept.
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(text).ok()
 }
 
-/// Decides whether a program start is refused.
 pub fn judge_launch(launch: &Launch<'_>) -> Option<RuleHit> {
     let program = file_name(launch.image);
     let arguments = arguments(launch.command_line);
@@ -533,7 +489,6 @@ pub fn judge_launch(launch: &Launch<'_>) -> Option<RuleHit> {
             if arguments.contains("comsvcs") && arguments.contains("minidump") {
                 return Some(CREDENTIAL_DUMP);
             }
-            // The file rundll32 loads: what comes before the comma.
             let library = arguments.split(',').next().unwrap_or_default().trim();
             let extension = library
                 .rsplit_once('.')
@@ -638,7 +593,6 @@ pub fn judge_launch(launch: &Launch<'_>) -> Option<RuleHit> {
             {
                 return Some(LATERAL_MOVEMENT);
             }
-            // A task that would run something these rules refuse is refused when it is made.
             if let Some(action) = option_value(launch.command_line, "tr") {
                 if let Some(hit) = judge_autostart(&action) {
                     return Some(hit);
@@ -650,9 +604,6 @@ pub fn judge_launch(launch: &Launch<'_>) -> Option<RuleHit> {
     None
 }
 
-/// Judges script text kept somewhere to run later, such as a WMI `ActiveScriptEventConsumer`:
-/// PowerShell that downloads and runs or loads code into memory, and VBScript or JScript that
-/// starts programs or fetches from the web. The text is lower case.
 pub fn judge_script(text: &str) -> Option<RuleHit> {
     if let Some(hit) = judge_powershell(text) {
         return Some(hit);
@@ -702,8 +653,6 @@ fn judge_powershell(text: &str) -> Option<RuleHit> {
     None
 }
 
-/// The arguments with options (`-EncodedCommand`) lower-cased and every other word, such as
-/// base64, left as it is.
 fn arguments_preserving_case(command_line: &str) -> String {
     split_keeping_case(command_line)
         .get(1..)
@@ -720,8 +669,6 @@ fn arguments_preserving_case(command_line: &str) -> String {
         .join(" ")
 }
 
-/// Splits a command line into words, keeping quoted runs together, dropping the quotes and
-/// keeping case.
 fn split_keeping_case(command_line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
@@ -743,7 +690,6 @@ fn split_keeping_case(command_line: &str) -> Vec<String> {
     words
 }
 
-/// The value after `/name` or `-name` in a command line, with quotes removed.
 fn option_value(command_line: &str, name: &str) -> Option<String> {
     let words = split_keeping_case(command_line);
     let position = words.iter().position(|word| {
@@ -753,15 +699,11 @@ fn option_value(command_line: &str, name: &str) -> Option<String> {
     words.get(position + 1).cloned()
 }
 
-/// Applies the rules to a command registered to run by itself: a Run value, a scheduled task's
-/// action, a service's image or a WMI consumer's command. The program is taken from the start
-/// of the command, and nothing is known about who will start it.
 pub fn judge_autostart(command: &str) -> Option<RuleHit> {
     let command = command.trim();
     let image = if let Some(rest) = command.strip_prefix('"') {
         rest.split('"').next().unwrap_or(rest)
     } else {
-        // Unquoted: the program ends at the first ".exe" or, failing that, the first space.
         let lower = command.to_ascii_lowercase();
         match lower.find(".exe") {
             Some(end) => &command[..end + 4],
@@ -780,8 +722,6 @@ pub fn judge_autostart(command: &str) -> Option<RuleHit> {
     })
 }
 
-/// System DLLs loaders put next to a signed program so that the program loads theirs instead of
-/// Windows' copy. None of these is a KnownDLL, which Windows would always load from System32.
 const SIDE_LOADED_NAMES: &[&str] = &[
     "version.dll",
     "dbghelp.dll",
@@ -812,9 +752,6 @@ const SIDE_LOADED_NAMES: &[&str] = &[
     "mscoree.dll",
 ];
 
-/// Whether loading `dll` into `host` looks like side-loading: the DLL has the name of a Windows
-/// system DLL, sits in the same folder as the program, and that folder is one a user or a
-/// download can write. The caller also checks that the program is signed and the DLL is not.
 pub fn looks_side_loaded(dll: &str, host: &str) -> bool {
     let folder = |path: &str| {
         let path = path
@@ -831,10 +768,6 @@ pub fn looks_side_loaded(dll: &str, host: &str) -> bool {
         && in_user_writable_place(&format!("{dll_folder}\\"))
 }
 
-/// Whether a path is a browser's saved passwords, cookies or keys, as the driver reports opens of
-/// them: Chromium browsers keep `Login Data`, `Cookies`, `Web Data` and `Local State` under
-/// `User Data`, Firefox and Thunderbird keep `logins.json`, `key4.db` and `cookies.sqlite` in
-/// their profiles.
 pub fn is_credential_store(path: &str) -> bool {
     let lower = path.to_ascii_lowercase().replace('/', "\\");
     let name = file_name(&lower);
@@ -847,9 +780,6 @@ pub fn is_credential_store(path: &str) -> bool {
             && matches!(name.as_str(), "logins.json" | "key4.db" | "cookies.sqlite"))
 }
 
-/// The programs that open a browser's credential stores in normal use: the browsers themselves,
-/// their embedded web views, Chrome's elevation service (app-bound encryption) and mail clients
-/// built on Firefox.
 const CREDENTIAL_STORE_OWNERS: &[&str] = &[
     "chrome.exe",
     "msedge.exe",
@@ -864,7 +794,6 @@ const CREDENTIAL_STORE_OWNERS: &[&str] = &[
     "chromium.exe",
 ];
 
-/// Whether `requester` is a browser opening its own credential store.
 pub fn owns_credential_store(requester: &str) -> bool {
     CREDENTIAL_STORE_OWNERS.contains(&file_name(requester).as_str())
 }
@@ -875,8 +804,6 @@ pub const CREDENTIAL_THEFT: RuleHit = hit(
     true,
 );
 
-/// The security zone in a file's `Zone.Identifier` stream, which browsers and mail clients
-/// attach to what they save: 3 is the internet, 4 untrusted sites.
 pub fn download_zone(zone_identifier: &str) -> Option<u32> {
     zone_identifier.lines().find_map(|line| {
         line.trim()
@@ -1111,7 +1038,6 @@ mod tests {
 
     #[test]
     fn clickfix_and_encoded_download_cradles_are_refused() {
-        // Pasted into the Run box: Explorer starts it.
         assert_eq!(
             start(
                 POWERSHELL,
@@ -1243,7 +1169,6 @@ mod tests {
 
     #[test]
     fn autostarts_are_judged_by_the_program_they_name() {
-        // Poweliks and Kovter keep their payload in a Run value like these.
         assert!(judge_autostart(
             "rundll32.exe javascript:\"\\..\\mshtml,RunHTMLApplication \";eval(\"...\")"
         )
@@ -1309,7 +1234,6 @@ mod tests {
     #[test]
     fn rundll32_running_a_disguised_or_downloaded_file_is_refused() {
         let rundll32 = r"C:\Windows\System32\rundll32.exe";
-        // NotPetya's loader, as PsExec and WMIC started it on each machine it reached.
         assert_eq!(
             start(
                 rundll32,

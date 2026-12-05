@@ -1,18 +1,5 @@
 #Requires -Version 5.1
 
-<#
-.SYNOPSIS
-Builds blackshard-service.exe with profile-guided optimisation, trained on a scan corpus.
-
-.DESCRIPTION
-The compiler optimises best when it knows which code is hot. This builds an instrumented service,
-lets it scan the corpus (tools/New-PerfCorpus.ps1) so it records which branches and functions the
-scan path actually takes, merges that profile, and rebuilds the service optimised for it. The
-result scans exactly what the plain build scans, only faster; Measure-Performance.ps1 checks both.
-
-Needs the llvm-tools rustup component for llvm-profdata.
-#>
-
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -38,15 +25,11 @@ $profdata = Get-ChildItem -LiteralPath (Join-Path $sysroot 'lib\rustlib') -Recur
 if (-not $profdata) { throw 'llvm-profdata was not found; run: rustup component add llvm-tools' }
 
 function Invoke-ServiceBuild([string]$Flags, [string]$TargetDirectory) {
-    # RUSTFLAGS replaces the target rustflags in .cargo/config.toml, so the static CRT is restated.
     $saved = $env:RUSTFLAGS
     $env:RUSTFLAGS = "$Flags -Ctarget-feature=+crt-static"
-    # One fat-LTO unit. With the default sixteen codegen units the instrumented service wrote
-    # profiles with no counters in them on windows-msvc, and the optimised build ignored them.
     $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
     $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
     try {
-        # To the host, not the pipeline: anything left in the pipeline becomes the return value.
         & cmd /c "cargo build --release --bin blackshard-service --manifest-path `"$repository\Cargo.toml`" --target-dir `"$TargetDirectory`" 2>&1" |
             Out-Host
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with $Flags" }
@@ -59,8 +42,6 @@ function Invoke-ServiceBuild([string]$Flags, [string]$TargetDirectory) {
 }
 
 $instrumented = Invoke-ServiceBuild "-Cprofile-generate=$profiles" (Join-Path $WorkDirectory 'target-instrumented')
-# Named explicitly: the default path compiled into the binary was silently not written on some
-# machines, leaving nothing to merge.
 $env:LLVM_PROFILE_FILE = Join-Path $profiles 'training-%p.profraw'
 try {
     for ($run = 0; $run -lt $TrainingRuns; $run++) {

@@ -1,25 +1,13 @@
-//! One scan of a file at a time, however many requests for it arrive together.
-//!
-//! Starting a program asks about its file twice almost at once (the process start, then the
-//! mapping of its image), and a DLL that many programs load at sign-in is asked about by each of
-//! them. Each request missed the verdict cache while the first scan of the file was still running,
-//! so each scanned the file again: on a two-CPU machine both real-time workers could spend
-//! themselves on one large file while the requests queued behind them ran out of time. Now the
-//! first request scans, and the others wait for its answer.
-
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Work in progress, by key.
 pub struct SingleFlight<K, V> {
     flights: Mutex<HashMap<K, Arc<Flight<V>>>>,
 }
 
 struct Flight<V> {
-    /// `None` while the work runs; then the answer, or `Some(None)` if it may not be shared (or
-    /// the work panicked).
     answer: Mutex<Option<Option<V>>>,
     landed: Condvar,
 }
@@ -40,7 +28,6 @@ impl<K: Eq + Hash + Clone, V: Clone> Default for SingleFlight<K, V> {
     }
 }
 
-/// Ends a flight however its work ends, a panic included, so no one waits on it forever.
 struct Landing<'a, K: Eq + Hash, V> {
     flights: &'a Mutex<HashMap<K, Arc<Flight<V>>>>,
     key: &'a K,
@@ -63,9 +50,6 @@ impl<K: Eq + Hash, V> Drop for Landing<'_, K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
-    /// The answer of `work` for `key`, and whether it came from another thread. If another thread
-    /// is already working on `key`, its answer is waited for, up to `patience`, and taken if
-    /// `shareable` says so; otherwise, or if it does not come in time, `work` runs here as well.
     pub fn run(
         &self,
         key: &K,
@@ -121,7 +105,6 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlight<K, V> {
         (work(), false)
     }
 
-    /// How many keys are being worked on.
     pub fn in_flight(&self) -> usize {
         self.flights
             .lock()
@@ -138,8 +121,6 @@ mod tests {
 
     const PATIENCE: Duration = Duration::from_secs(30);
 
-    /// Runs `requests` threads asking for `key` at once; the work takes 100 ms. Returns each
-    /// answer and whether it was shared, and how often the work ran.
     fn together(
         flights: &SingleFlight<u32, String>,
         requests: usize,

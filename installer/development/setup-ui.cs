@@ -310,9 +310,6 @@ namespace blackshardDevelopmentSetup
             statusArea.Controls.Add(detailLabel, 0, 1);
             right.Controls.Add(statusArea, 0, 2);
 
-            // The driver is test-signed, so installing it means turning on Windows test-signing
-            // and restarting. That is only acceptable on a disposable VM, and setup refuses
-            // anywhere else.
             driverCheckBox = new CheckBox
             {
                 Text = "also install the kernel driver (disposable VMs only: enables test-signing and restarts Windows)",
@@ -1444,7 +1441,6 @@ namespace blackshardDevelopmentSetup
 
         public static string Root { get; private set; }
 
-        // SHA-256 of each extracted file, taken from the embedded resource as it was written out.
         private static readonly Dictionary<string, string> Digests =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1457,10 +1453,6 @@ namespace blackshardDevelopmentSetup
                 "blackshard-vm-bootstrap"
             );
             var root = Path.Combine(parent, version);
-            // ProgramData lets any user create folders, and both names are predictable from the
-            // public installer. A standard user who created them first would own them and could
-            // swap vm-setup.ps1 before it runs elevated, so neither is used unless an administrator
-            // owns it, and both get an ACL standard users cannot write through.
             CreateProtectedDirectory(parent);
             if (Directory.Exists(root))
             {
@@ -1519,10 +1511,6 @@ namespace blackshardDevelopmentSetup
             Root = root;
         }
 
-        /// <summary>
-        /// Re-hashes every extracted file against what was embedded, right before anything runs
-        /// elevated from the folder.
-        /// </summary>
         public static void Verify()
         {
             foreach (var fileName in FileNames)
@@ -1565,8 +1553,6 @@ namespace blackshardDevelopmentSetup
                 Directory.CreateDirectory(path);
                 RejectReparsePoint(path);
             }
-            // Applied to a folder that already existed too: one an older build made inherited
-            // ProgramData's ACL, which lets users add files beside the payload.
             Directory.SetAccessControl(path, ProtectedSecurity());
         }
 
@@ -1601,7 +1587,6 @@ namespace blackshardDevelopmentSetup
             if (owner == null) return false;
             if (owner.IsWellKnown(WellKnownSidType.LocalSystemSid)) return true;
             if (owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)) return true;
-            // This process is elevated, so a folder it created under its own account is its own.
             using (var identity = WindowsIdentity.GetCurrent())
             {
                 return owner.Equals(identity.User);

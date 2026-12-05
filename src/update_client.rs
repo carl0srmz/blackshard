@@ -1041,8 +1041,6 @@ mod windows_http {
             return Err(last_http_error("timeout configuration"));
         }
 
-        // TLS 1.2 or 1.3, never older. Windows 10 builds whose WinHTTP predates TLS 1.3 reject the
-        // flag outright, so those fall back to 1.2 alone rather than failing every update.
         let set_protocols = |mut protocols: u32| unsafe {
             WinHttpSetOption(
                 session.0,

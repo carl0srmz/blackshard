@@ -104,24 +104,14 @@ pub struct ServiceHealthSnapshot {
     pub readiness: Option<crate::readiness::ReadinessState>,
     #[serde(default)]
     pub definition_database_version: Option<String>,
-    /// How much of the machine this install can watch. Defaults to `Kernel` so a snapshot written
-    /// by an older build is not mistaken for a driverless install.
     #[serde(default)]
     pub tier: crate::readiness::ProtectionTier,
-    /// When the notification helper, the process that pops up a warning when a threat is
-    /// stopped, last asked for news. Seen through the control pipe, which only answers
-    /// blackshard's own programs, so a stand-in cannot fake it.
     #[serde(default)]
     pub notification_agent_seen_at: Option<DateTime<Utc>>,
-    /// Opens and program starts let through without a verdict since protection last became
-    /// ready: timeouts, overload, unreadable names. The driver's own counters run from the moment
-    /// it loads, early in boot, and are dominated by the thousands of files Windows opens before
-    /// this service is even running.
     #[serde(default)]
     pub checks_skipped_since_ready: u64,
 }
 
-/// Everything the counters record as a check that did not happen.
 pub fn skipped_checks(counters: &ServiceCounters) -> u64 {
     counters
         .bypassed_due_to_load
@@ -243,12 +233,10 @@ mod windows_service_host {
 
     const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
     const HEALTH_WRITE_INTERVAL: Duration = Duration::from_secs(2);
-    /// How long a driver health answer stands in for queries that fail while still connected.
     const DRIVER_HEALTH_GRACE: Duration = Duration::from_secs(10);
     const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
     const STOP_WAIT_HINT: Duration = Duration::from_secs(30);
     const MANUAL_UPDATE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-    /// How often an expired bundle is looked at again for a newer one that was installed meanwhile.
     const VAULT_PURGE_INTERVAL: Duration = Duration::from_secs(10 * 60);
     const EXPIRED_RELOAD_INTERVAL: Duration = Duration::from_secs(10 * 60);
     const REALTIME_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -419,7 +407,6 @@ mod windows_service_host {
         report_state(BodyState::StartPending)?;
         log::info!("blackshard service is starting");
 
-        // Earlier builds kept settings, history and shards where every user could read them.
         match crate::paths::migrate_into_state(
             &crate::paths::data_root(),
             &crate::paths::state_dir(),
@@ -432,13 +419,10 @@ mod windows_service_host {
             Err(error) => log::warn!("Could not move data into the private State folder: {error}"),
         }
 
-        // The safety copies ransomware rollback depends on. Without them protection still works,
-        // it just cannot undo damage.
         if let Err(error) = crate::rollback::init(crate::paths::state_dir().join("Rollback")) {
             log::warn!("Ransomware rollback is unavailable: {error}");
         }
         crate::realtime::enable_backup_privilege();
-        // Ransomware decoys in each user's Documents and Pictures.
         std::thread::spawn(crate::canary::plant);
 
         let health_path = default_service_health_path();
@@ -461,14 +445,11 @@ mod windows_service_host {
             .read()
             .map(|value| value.real_time_active())
             .unwrap_or(true);
-        // Whether the loaded signatures include the potentially-unwanted-program databases.
         let mut loaded_pua = settings.read().is_ok_and(|value| value.detect_pua);
         let (pua_sender, pua_receiver) = mpsc::channel();
         let mut pua_loading = false;
         let mut pua_failed: Option<bool> = None;
 
-        // The minifilter's presence decides how much of the machine can be watched. Detected once
-        // here rather than re-derived, so every later decision agrees on the tier.
         let tier = crate::readiness::detect_protection_tier();
         log::info!(
             "Protection tier: {:?} (real-time coverage: {})",
@@ -489,9 +470,6 @@ mod windows_service_host {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         let blackshard_data = program_data.join("blackshard");
-        // Start on the definitions already on disk. Fetching first would hold the service in
-        // START_PENDING for as long as a 300 MB download takes; the scheduler fetches in the
-        // background instead and hands over the new generation when it lands.
         let mut active_freshclam =
             crate::clamdb::downloader::active_database(&blackshard_data).ok();
         let freshclam_receiver = crate::clamdb::scheduler::start_scheduler(blackshard_data.clone());
@@ -574,10 +552,6 @@ mod windows_service_host {
                 updates_configured,
             ))
         };
-        // Without the control pipe the UI cannot connect, but protection does not depend on it:
-        // the driver talks to the service over its own port. A process that grabbed the pipe name
-        // first used to stop the whole service; now protection keeps running and the pipe is
-        // retried.
         let mut rpc_server = match start_rpc() {
             Ok(server) => Some(server),
             Err(error) => {
@@ -632,7 +606,6 @@ mod windows_service_host {
         let mut self_test_passed = false;
         let mut last_self_test_attempt = None::<Instant>;
         let mut last_version_refresh = None::<Instant>;
-        // The last answer the driver gave to a health query, and when.
         let mut last_driver_health = None::<(Instant, crate::realtime::DriverHealthCounters)>;
         while !stop_requested.load(Ordering::Acquire) {
             let mut changed = false;
@@ -664,7 +637,6 @@ mod windows_service_host {
                         pua_failed = None;
                     }
                     Err(error) => {
-                        // Not retried every few seconds; the next definitions update tries again.
                         pua_failed = Some(wanted);
                         let message = format!(
                             "Adware signatures could not be {}: {error}",
@@ -683,9 +655,6 @@ mod windows_service_host {
                     Err(error) => {
                         let message = format!("ClamAV definition download failed: {error}");
                         append_error(&history, &message);
-                        // With definitions loaded, a failed download (no network, a mirror down)
-                        // leaves protection whole; it is in the activity list, not the headline
-                        // the status page shows whenever protection is not ready.
                         if active_freshclam.is_none() {
                             snapshot.last_error = Some(message);
                             changed = true;
@@ -735,8 +704,6 @@ mod windows_service_host {
                 last_expired_reload = Some(Instant::now());
                 match load_detection_engine(&mut snapshot, &history) {
                     Ok(fresh) => {
-                        // Still the same expired bundle: keep the engine already running rather
-                        // than recompiling every rule to arrive at it again.
                         if snapshot.definitions != stable_definitions {
                             replace_detection_engine(&engine, fresh);
                             definition_generation
@@ -799,8 +766,6 @@ mod windows_service_host {
                             };
                             changed = true;
                         }
-                        // A build without a signed update channel has nothing to check; its
-                        // built-in rules are all there is, and that is not a failure.
                         None => {}
                     }
                 }
@@ -816,7 +781,6 @@ mod windows_service_host {
 
             if last_vault_purge.elapsed() >= VAULT_PURGE_INTERVAL {
                 last_vault_purge = Instant::now();
-                // Decoys a person or a trusted program removed, and new users', come back.
                 std::thread::spawn(crate::canary::plant);
                 if let Some(vault) = crate::rollback::global() {
                     vault.purge_expired();
@@ -832,7 +796,6 @@ mod windows_service_host {
                     &mut snapshot,
                 );
                 last_settings_check = Instant::now();
-                // A timed pause ends without the settings file changing.
                 let active = settings
                     .read()
                     .map(|value| value.real_time_active())
@@ -841,8 +804,6 @@ mod windows_service_host {
                     snapshot.real_time_enabled = active;
                     changed = true;
                 }
-                // Switching adware detection on or off reloads the signatures it changes, on a
-                // thread of its own: loading 400,000 signatures would stall this loop.
                 let wanted_pua = settings.read().is_ok_and(|value| value.detect_pua);
                 if wanted_pua != loaded_pua && !pua_loading && pua_failed != Some(wanted_pua) {
                     if let Some(active) = active_freshclam.clone() {
@@ -853,7 +814,6 @@ mod windows_service_host {
                                 sender.send((wanted_pua, load_native_index(&active, wanted_pua)));
                         });
                     } else {
-                        // Nothing loaded yet; the first definitions load with the setting.
                         loaded_pua = wanted_pua;
                     }
                 }
@@ -864,9 +824,6 @@ mod windows_service_host {
                 .map(|active| active.external_rules_tripped())
                 .unwrap_or(true);
 
-            // One health query that fails while the connection stands is not a lost driver: under a
-            // scan's load a query can time out, and readiness dropped on it at once, flashing the
-            // status page to an error for a few seconds. A lost connection is reported apart.
             let driver_health = match protection.driver_health() {
                 Ok(health) => {
                     last_driver_health = Some((Instant::now(), health));
@@ -971,9 +928,6 @@ mod windows_service_host {
                 snapshot.notification_agent_seen_at = crate::ipc::notification_agent_last_seen();
                 snapshot.counters =
                     counter_snapshot(&counters, &protection, &mut snapshot.last_error);
-                // Counted from the first time protection was ready in this run: what went
-                // unchecked before then happened while the status page did not claim
-                // protection. Later dips stay in the count; they are worth seeing.
                 let skipped = skipped_checks(&snapshot.counters);
                 if skipped_at_ready.is_none()
                     && matches!(
@@ -1430,7 +1384,6 @@ mod windows_service_host {
             }
             let applied =
                 SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, descriptor);
-            // Read before LocalFree, which can overwrite the thread's last error.
             let error = std::io::Error::last_os_error();
             LocalFree(descriptor);
             if applied != 0 {

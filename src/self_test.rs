@@ -10,23 +10,16 @@ use uuid::Uuid;
 pub const PAYLOAD: &[u8] =
     b"BLACKSHARD-HARMLESS-SELF-TEST-V2\nThis file contains no executable code.\n";
 
-/// The SHA-256 of [`PAYLOAD`], lower-case hex, as detection reports give file hashes.
 pub fn payload_sha256() -> &'static str {
     use sha2::Digest;
     static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HASH.get_or_init(|| hex::encode(sha2::Sha256::digest(PAYLOAD)))
 }
 
-/// Whether a scanned file is blackshard's own harmless test file, by its exact content.
 pub fn is_payload(sha256: Option<&str>) -> bool {
     sha256.is_some_and(|hash| hash.eq_ignore_ascii_case(payload_sha256()))
 }
 
-/// Runs whichever self-test the active protection tier can actually satisfy.
-///
-/// The kernel tier proves enforcement end to end by having the driver block a real open. Without a
-/// driver there is nothing to block the open, so the userland tier proves the next strongest thing
-/// available: that the detection engine convicts the payload.
 pub fn run_tiered_self_test(
     tier: ProtectionTier,
     engine: &DetectionEngine,
@@ -37,10 +30,6 @@ pub fn run_tiered_self_test(
     }
 }
 
-/// Confirms the detection engine convicts the harmless self-test payload.
-///
-/// This exercises the signature path only; it deliberately makes no claim about enforcement, which
-/// is what [`run_self_test`] covers when a driver is present.
 pub fn run_detection_self_test(engine: &DetectionEngine) -> Result<String, String> {
     let report = engine.scan_bytes(PAYLOAD);
     match report.verdict {

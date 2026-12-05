@@ -51,14 +51,11 @@ pub struct BehaviorDecision {
 #[derive(Default)]
 struct ProcessActivity {
     events: VecDeque<(u64, u64)>,
-    /// Per-file `HIGH_ENTROPY_WRITE | RENAMED_OR_DELETED` flags, for the files in `events`.
     actions: HashMap<u64, u8>,
     last_seen_millis: u64,
     last_alert_millis: Option<u64>,
 }
 
-/// How a process was started, as the driver reported it. Kept so a decision about the process
-/// later can say where it came from, and for command-line rules on living-off-the-land tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessStart {
     pub process_id: u32,
@@ -96,7 +93,6 @@ impl Default for RansomwareMonitor {
 }
 
 impl RansomwareMonitor {
-    /// Remembers the most recent process starts; the oldest is forgotten past the bound.
     pub fn process_started(&mut self, start: ProcessStart) {
         if self.starts.len() >= MAX_REMEMBERED_STARTS {
             self.starts.pop_front();
@@ -104,8 +100,6 @@ impl RansomwareMonitor {
         self.starts.push_back(start);
     }
 
-    /// The most recent start of a process with this ID. Without the start key it may be an
-    /// earlier holder of the ID, so it is only used to walk a few hops up a chain of shells.
     pub fn latest_start(&self, process_id: u32) -> Option<&ProcessStart> {
         self.starts
             .iter()
@@ -212,9 +206,6 @@ impl RansomwareMonitor {
             .map(|(_, fingerprint)| *fingerprint)
             .collect::<HashSet<_>>()
             .len();
-        // A file overwritten with high-entropy data and then renamed or deleted is what in-place
-        // encryption looks like, but so is saving a .png or .docx and renaming it. A handful of
-        // such files from an unsigned program is the signal; one file, or a signed program, is not.
         let encrypted_files = activity
             .actions
             .values()

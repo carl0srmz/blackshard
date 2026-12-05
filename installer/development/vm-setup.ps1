@@ -5,9 +5,6 @@ param(
     [switch]$Uninstall,
     [switch]$UiMode,
     [switch]$CompleteForUser,
-    # Also install the kernel minifilter. It is test-signed, so this path is for disposable VMs
-    # only: it turns on Windows test-signing and restarts. Without it, setup installs the
-    # driverless tier, which works on any 64-bit Windows 10 or 11 machine with no restart.
     [switch]$WithDriver
 )
 
@@ -155,9 +152,6 @@ function Test-TestSigningActive {
 
 function Set-StageAcl {
     New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
-    # The folder may already exist, created by a standard user who still owns it (and could grant
-    # themselves access again) or holding files with their own explicit entries. Take ownership and
-    # reset everything below it, as install.ps1 does, before applying the protected ACL.
     & icacls.exe $stageRoot "/setowner" "*S-1-5-32-544" "/T" "/C" "/Q" | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "Could not take ownership of $stageRoot."
@@ -304,8 +298,6 @@ function Install-ShortcutsAndRegistration {
 }
 
 function Install-AllComponents {
-    # Clears the file-based development policy older builds used; install.ps1 now records it in
-    # the service's registry key instead.
     Remove-Item -LiteralPath (Join-Path $stageRoot "development-ipc-policy") -Force -ErrorAction SilentlyContinue
     Write-Output "blackshard_ui:PROGRESS:15:Preparing the protected installation."
     $installer = Join-Path $stageRoot "install.ps1"

@@ -1,37 +1,8 @@
-<#
-  Inside the filming VM only, while it is on the Online network and before the 'ready'
-  checkpoint. Fetches one sample of each family in GAUNTLET.md, as password-protected zips, into
-  one folder, with a manifest.csv saying where each came from and its zip password.
-
-  Nothing is extracted. blackshard and Defender cannot read inside an encrypted zip, so the
-  samples stay inert until you unzip one for its episode.
-
-  Where gauntlet-sources.csv names a Mirror, the sample comes from that curated GitHub collection:
-    thezoo:<folder>      theZoo (github.com/ytisf/theZoo), zip password "infected", checked
-                         against the hash file next to it.
-    endermanch:<path>    Endermanch's MalwareDatabase (github.com/Endermanch/MalwareDatabase),
-                         zip password "mysubsarethebest".
-    url:<https URL>      a zip anywhere else; its password, if any, is in the Password column.
-  Everything else comes from MalwareBazaar: each family is looked up by the names in Queries,
-  first as a signature, then as a tag, and the newest Windows file is taken (zip password
-  "infected"). MalwareBazaar's API needs a free account's Auth-Key (bazaar.abuse.ch, "API key" on
-  your account page); you are asked for it only when a MalwareBazaar lookup is needed, and it is
-  not saved anywhere.
-
-  Families with nothing found are listed at the end. Run it again to retry those; files already
-  downloaded are kept (-Force replaces them). MalwareBazaar limits downloads per day; if it starts
-  refusing, run it again the next day and it picks up where it stopped.
-
-  A sample found by tag rather than signature is only what its uploader called it. Check each
-  one with --evaluate-corpus (FILMING.md step 3) before planning an episode around it.
-#>
 [CmdletBinding()]
 param(
     [string]$Destination = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'gauntlet'),
     [string]$Sources = (Join-Path $PSScriptRoot 'gauntlet-sources.csv'),
-    # Only these gauntlet numbers, e.g. -Only 1,28,99.
     [int[]]$Only,
-    # Download again even if the zip is already there.
     [switch]$Force
 )
 Set-StrictMode -Version Latest
@@ -44,10 +15,6 @@ $mirrors = @{
     thezoo     = @{ Base = 'https://raw.githubusercontent.com/ytisf/theZoo/master/malware/Binaries/'; Password = 'infected' }
     endermanch = @{ Base = 'https://raw.githubusercontent.com/Endermanch/MalwareDatabase/master/'; Password = 'mysubsarethebest' }
 }
-# Windows files, in the order a family's sample is preferred. MalwareBazaar also holds Android and
-# Linux samples under some of the same names (Hydra, for one), which are no use here. Archives are
-# left out: a zip tagged with a family's name held a GitHub website for Monoxide and an Android
-# config for Hydra.
 $fileTypes = @('exe', 'dll', 'msi', 'sys', 'scr', 'vbs', 'js', 'hta', 'ps1', 'bat', 'cmd',
     'lnk', 'doc', 'docm', 'xls', 'xlsm', 'rtf', 'jar')
 
@@ -76,7 +43,6 @@ function Find-Sample([string]$Name) {
         @{ query = 'get_siginfo'; signature = $Name; limit = 100 },
         @{ query = 'get_taginfo'; tag = $Name; limit = 100 }
     )
-    # Uploaders mostly tag in lower case.
     if ($Name -cne $Name.ToLowerInvariant()) {
         $lookups += @{ query = 'get_taginfo'; tag = $Name.ToLowerInvariant(); limit = 100 }
     }
@@ -105,11 +71,9 @@ function Get-Text([string]$Uri) {
     $content
 }
 
-# Fetches a mirror's zip to $Partial and returns what the manifest records, or a reason string.
 function Get-FromMirror([string]$Mirror, [string]$Partial, [string]$Password) {
     $kind, $path = $Mirror -split ':', 2
     if (-not $path) { return "unknown mirror '$Mirror'" }
-    # Pages that only hand out a file through a click (itch.io): saved by hand, zipped into place.
     if ($kind -eq 'manual') { return "download it by hand from $path and zip it as NNN-Name.zip" }
     if ($kind -eq 'url') {
         if ($path -notmatch '^https://') { return "only https:// links are used ('$path')" }
@@ -134,9 +98,6 @@ function Get-FromMirror([string]$Mirror, [string]$Partial, [string]$Password) {
 
     $verified = ''
     if ($kind -eq 'thezoo') {
-        # theZoo's newer folders hash the zip and say so ("<hash>  Name.zip"). Older ones hold a
-        # bare hash of the sample inside the zip (VBS.LoveLetter, W32.Beagle), which cannot be
-        # checked without unzipping, so only a hash file that names the zip is used.
         foreach ($check in @(
             @{ Ext = '.sha256'; Algorithm = 'SHA256'; Digits = 64 },
             @{ Ext = '.sha'; Algorithm = 'SHA1'; Digits = 40 },
@@ -144,7 +105,6 @@ function Get-FromMirror([string]$Mirror, [string]$Partial, [string]$Password) {
         )) {
             try { $text = Get-Text ($folder + [Uri]::EscapeDataString($path) + $check.Ext) } catch { continue }
             if ($text -notmatch '\.zip') { continue }
-            # Both "<hash>  Name.zip" and "MD5 (Name.zip) = <hash>" occur.
             if ($text -notmatch "(?<![0-9A-Fa-f])([0-9A-Fa-f]{$($check.Digits)})(?![0-9A-Fa-f])") { continue }
             $expected = $Matches[1]
             $actual = (Get-FileHash -LiteralPath $Partial -Algorithm $check.Algorithm).Hash
@@ -169,7 +129,6 @@ function Get-FromMirror([string]$Mirror, [string]$Partial, [string]$Password) {
     }
 }
 
-# Fetches the newest matching MalwareBazaar sample to $Partial; returns the record or a reason.
 function Get-FromBazaar([string[]]$Queries, [string]$Partial) {
     $sample = $null
     foreach ($query in $Queries) {
@@ -181,7 +140,6 @@ function Get-FromBazaar([string[]]$Queries, [string]$Partial) {
         -Body @{ query = 'get_file'; sha256_hash = $sample.sha256_hash }
     Start-Sleep -Milliseconds 500
     if (-not (Test-IsZip $Partial)) {
-        # An error comes back as JSON instead of a zip.
         return "download refused ($(Get-Content -LiteralPath $Partial -Raw -ErrorAction SilentlyContinue))"
     }
     [pscustomobject]@{
@@ -198,7 +156,6 @@ function Get-FromBazaar([string[]]$Queries, [string]$Partial) {
 New-Item -ItemType Directory -Path $Destination -Force | Out-Null
 $manifestPath = Join-Path $Destination 'manifest.csv'
 $columns = 'Number', 'Name', 'Source', 'Password', 'Signature', 'FileName', 'FileType', 'Sha256', 'FirstSeen', 'Zip'
-# Earlier runs wrote no Source or Password columns; those rows all came from MalwareBazaar.
 $manifest = @{}
 if (Test-Path -LiteralPath $manifestPath) {
     foreach ($entry in Import-Csv -LiteralPath $manifestPath) {
@@ -227,11 +184,10 @@ foreach ($row in $rows) {
     $mirror = if ($row.PSObject.Properties['Mirror']) { $row.Mirror } else { '' }
     $queries = @($row.Queries -split '\|' | Where-Object { $_ })
     if (-not $mirror -and -not $queries) {
-        $missing.Add("#$($row.Number) $($row.Name): no known source; see GAUNTLET.md")
+        $missing.Add("#$($row.Number) $($row.Name): no known source")
         continue
     }
 
-    # Each family can take several lookups; without this a long run looks frozen.
     Write-Host "[*] $label ..." -ForegroundColor DarkGray
     $partial = "$target.part"
     $password = if ($row.PSObject.Properties['Password']) { $row.Password } else { '' }
@@ -246,7 +202,6 @@ foreach ($row in $rows) {
     foreach ($property in $result.PSObject.Properties) { $record[$property.Name] = $property.Value }
     $record.Zip = Split-Path -Leaf $target
     $manifest[[int]$row.Number] = [pscustomobject]$record
-    # Written after every sample, so an interrupted run still leaves an accurate manifest.
     $manifest.GetEnumerator() | Sort-Object Name | ForEach-Object { $_.Value } |
         Select-Object $columns | Export-Csv -LiteralPath $manifestPath -NoTypeInformation
     $downloaded++
@@ -259,6 +214,6 @@ Write-Host '    Zip passwords are in manifest.csv (mostly infected; mysubsarethe
 Write-Host '    Do not unzip until the VM is isolated.' -ForegroundColor Yellow
 if ($missing.Count) {
     Write-Host ''
-    Write-Host 'Not found; get these by hand (sources are in GAUNTLET.md):' -ForegroundColor Yellow
+    Write-Host 'Not found; get these by hand:' -ForegroundColor Yellow
     $missing | ForEach-Object { Write-Host "    $_" }
 }

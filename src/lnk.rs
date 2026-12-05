@@ -1,10 +1,3 @@
-//! Windows shortcuts (`.lnk`, "Shell Link" files).
-//!
-//! A shortcut is a document that launches a program, which makes it a favourite way to start a
-//! script interpreter from an attachment or an archive. Only the parts that say what will be run
-//! are read: the target (from the link info, or the relative path) and the command-line
-//! arguments. Every length comes from the file, so every read is bounds-checked.
-
 const HEADER_SIZE: usize = 0x4c;
 const SHELL_LINK_CLSID: [u8; 16] = [
     0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
@@ -19,12 +12,10 @@ const HAS_ARGUMENTS: u32 = 1 << 5;
 const HAS_ICON_LOCATION: u32 = 1 << 6;
 const IS_UNICODE: u32 = 1 << 7;
 
-/// `SW_SHOWMINNOACTIVE`, `SW_SHOWMINIMIZED`: the window the shortcut opens is not shown.
 const SHOW_MINIMIZED: [u32; 2] = [2, 7];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Shortcut {
-    /// The program the shortcut starts, as written in the file.
     pub target: String,
     pub arguments: String,
     pub minimized: bool,
@@ -57,7 +48,6 @@ impl<'a> Cursor<'a> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
 
-    /// A counted string; the count is in characters.
     fn string(&mut self, unicode: bool) -> Option<String> {
         let characters = usize::from(self.u16()?);
         if unicode {
@@ -80,7 +70,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The local path from a link-info block, if it has one.
 fn local_base_path(info: &[u8]) -> Option<String> {
     let flags = u32::from_le_bytes(info.get(8..12)?.try_into().ok()?);
     if flags & 1 == 0 {
@@ -188,7 +177,6 @@ mod tests {
     fn damaged_shortcuts_are_refused_not_trusted() {
         let bytes = build("cmd.exe", "/c echo hi", 1);
         for length in 0..bytes.len() {
-            // Must not panic; a cut-off file either parses what is there or is refused.
             let _ = parse(&bytes[..length]);
         }
         assert!(parse(b"MZ not a shortcut").is_none());

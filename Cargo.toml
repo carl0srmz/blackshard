@@ -22,7 +22,6 @@ name = "blackshard-ui"
 path = "src/bin/blackshard-ui.rs"
 
 [features]
-# Tests that reach the live ClamAV mirror (about 110 MB): `cargo test --features live-mirror-tests`.
 live-mirror-tests = []
 
 [dependencies]
@@ -43,9 +42,6 @@ serde_json = "1.0"
 url = "2.5"
 uuid = { version = "1.10", features = ["serde", "v4"] }
 walkdir = "2.5"
-# Module features are opt-in. `pe`, `dotnet` and `hash` are required by the public rule
-# collections blackshard imports (YARA-Forge and Elastic); `console`, `math`, `string` and `time`
-# carry no extra dependencies and are widely used by the same rulesets.
 yara-x = { version = "1.19.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "console-module", "dotnet-module", "hash-module", "math-module", "pe-module", "string-module", "time-module"] }
 zip = { version = "8.2.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 ureq = { version = "2.9.6", default-features = false, features = ["tls"] }
@@ -54,12 +50,8 @@ env_logger = "0.11.11"
 chacha20poly1305 = { version = "0.10", features = ["stream"] }
 hkdf = "0.13"
 md-5 = "0.11"
-# SIMD byte search: finds what follows a `*` in a ClamAV signature without trying every place.
 memchr = "2.7"
-# ClamAV logical signatures' PCRE sub-signatures, for the syntax it shares with PCRE.
 regex = "1.10"
-# Its syntax tree: the literal bytes a sub-signature's expression needs, which measure how
-# strong it is.
 regex-syntax = "0.8"
 num-bigint = "0.5"
 

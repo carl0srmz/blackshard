@@ -165,7 +165,6 @@ pub struct DriverHealthCounters {
     pub features: u32,
 }
 
-/// Parts of the driver's protection that register separately at load and can be missing.
 const DRIVER_FEATURES: &[(u32, &str)] = &[
     (0x1, "service process protection"),
     (0x2, "service registry protection"),
@@ -173,7 +172,6 @@ const DRIVER_FEATURES: &[(u32, &str)] = &[
     (0x8, "image load notifications"),
 ];
 
-/// The protection parts a driver reporting `features` loaded without.
 pub(crate) fn missing_driver_features(features: u32) -> Vec<&'static str> {
     DRIVER_FEATURES
         .iter()
@@ -279,8 +277,6 @@ pub struct RealtimeCounters {
     pub quarantined: u64,
     pub scan_errors: u64,
     pub bypassed_due_to_load: u64,
-    /// Requests the driver had already let through, dropped unscanned from a full queue to make
-    /// room for ones it was still waiting on.
     pub dropped_after_deadline: u64,
 }
 
@@ -346,11 +342,6 @@ impl RealtimeProtection {
         }
     }
 
-    /// An inert instance for machines with no minifilter installed.
-    ///
-    /// Starting the supervisor there would retry a port that never opens, backing off to a
-    /// 60 second cycle of failures for the life of the service. `driver_health` already reports an
-    /// error while the port is zero, so callers need no other change.
     pub fn without_driver() -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
@@ -362,8 +353,6 @@ impl RealtimeProtection {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Tell the driver this is on purpose; a disconnect it is not told about is treated as a
-        // crash or a kill, and unjudged programs outside Windows and Program Files stay blocked.
         let told = match self.port.load(Ordering::Acquire) {
             0 => Ok(()),
             _ => self.send_control(CONTROL_SET_STOPPING, 0),
@@ -489,30 +478,20 @@ impl Drop for RealtimeProtection {
 
 pub(crate) struct WorkItem {
     pub port: HANDLE,
-    /// How the verdict is sent: [`reply_status`], but for tests, which have no driver.
     pub answer: Replier,
     pub message: BlackshardMessage,
-    /// Holds on-demand scans back until this request is answered and dropped.
     pub _in_flight: crate::scan_priority::RealtimeRequest,
-    /// When the request was taken from the driver, which started waiting a moment before.
     pub received_at: std::time::Instant,
 }
 
-/// Sends a verdict for a request; see [`reply_status`].
 pub(crate) type Replier = fn(HANDLE, u64, DriverVerdict, u32) -> Result<(), i32>;
 
-/// How long a real-time request waits for a scan of the same file that is already running before
-/// it scans the file itself. Only a scan that hangs comes near it.
 const SHARED_SCAN_PATIENCE: Duration = Duration::from_secs(60);
 
-/// The real-time scans running, by the file version and definitions they judge; see
-/// `single_flight`.
 static SCANS_IN_FLIGHT: std::sync::LazyLock<
     crate::single_flight::SingleFlight<(VerdictCacheKey, u64), DetectionReport>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// How long the driver waits for the verdict on a request of this kind before it lets the request
-/// through (`blackshard_driver.c`).
 pub(crate) fn driver_wait(operation: u32) -> Duration {
     Duration::from_millis(match operation {
         OPERATION_EXECUTE_SECTION => 30_000,
@@ -523,14 +502,10 @@ pub(crate) fn driver_wait(operation: u32) -> Duration {
 }
 
 impl WorkItem {
-    /// When the driver stops waiting for this request's verdict.
     pub(crate) fn deadline(&self) -> std::time::Instant {
         self.received_at + driver_wait(self.message.notification.operation)
     }
 
-    /// When the scan for this request must stop to answer in time, or `None` once the driver has
-    /// stopped waiting: the scan is then not hurried, since its verdict can only be cached and
-    /// acted on (see `answer_by`).
     pub(crate) fn answer_by(&self) -> Option<std::time::Instant> {
         answer_by(
             self.deadline(),
@@ -540,20 +515,8 @@ impl WorkItem {
     }
 }
 
-/// What a real-time scan keeps back from the driver's wait for its reply to reach the driver, on
-/// top of a twentieth of the wait: 375 ms of an open's 1.5 s, 1.8 s of an image mapping's 30 s.
-/// The driver started waiting a little before the service received the request, so the deadline
-/// reckoned from that moment is, if anything, late.
 const ANSWER_MARGIN: Duration = Duration::from_millis(300);
 
-/// When a scan for a request the driver waits `wait` for, until `deadline`, must stop to answer in
-/// time, as seen at `now`.
-///
-/// Every check of the scan that can stop early stops then (see `crate::scan_budget::until`), and
-/// the driver is answered with what they found. Its waiting itself out used to let the file
-/// through with nothing checked at all, counted as a skipped check: 136 of them in 20 minutes of a
-/// two-CPU machine's start-up. A scan cut short is marked incomplete, never cached as clean, and
-/// finished in the background (`needs_follow_up`).
 fn answer_by(deadline: Instant, wait: Duration, now: Instant) -> Option<Instant> {
     if now >= deadline {
         return None;
@@ -580,7 +543,6 @@ pub(crate) fn realtime_worker(
     definition_generation: Arc<AtomicU64>,
     follow_ups: Arc<DeadlineQueue<FollowUp>>,
 ) {
-    // Requests come soonest deadline first; see `deadline_queue`.
     while let Some(item) = queue.take() {
         if stop.load(Ordering::Acquire) {
             let _ = (item.answer)(
@@ -631,7 +593,6 @@ pub(crate) fn realtime_worker(
             continue;
         }
 
-        // A browser's saved passwords and cookies: judged by who is opening them, not scanned.
         if notification.operation == OPERATION_OPEN
             && crate::command_rules::is_credential_store(&kernel_path.to_string_lossy())
         {
@@ -648,8 +609,6 @@ pub(crate) fn realtime_worker(
             continue;
         }
 
-        // How the program is being started can condemn it before its file is even scanned: a
-        // signed Windows tool asked to delete shadow copies or to run script from the web.
         if notification.operation == OPERATION_PROCESS_CREATE {
             if let Some(hit) = judge_process_start(&notification, &kernel_path) {
                 refuse_process_start(
@@ -668,26 +627,11 @@ pub(crate) fn realtime_worker(
             }
         }
 
-        // There is no cache lookup before the file is opened. The driver reports a file ID but no
-        // volume, and NTFS file IDs repeat across volumes, so an ID-only hit could allow a file on
-        // a removable drive unscanned on the strength of a clean verdict cached for C:. Opening
-        // the file yields its full identity, and the exact-key lookup below still avoids a rescan.
-        // Restoring a pre-open fast path needs the volume serial added to the driver notification.
-        //
-        // The final path is asked of the open handle only when something will use it: a program
-        // start (judged by where it lives and who signed it) or a verdict that is recorded. A clean
-        // open, nearly every request, never shows its path, and resolving it asks the mount
-        // manager for the drive letter on every open.
         let needs_final_path = matches!(
             notification.operation,
             OPERATION_EXECUTE_SECTION | OPERATION_PROCESS_CREATE
         );
         let scan = || {
-            // The definition generation is read before the engine is taken. A definitions update
-            // replaces the engine first and moves the generation after, so this order can pair
-            // the old engine only with the old generation. Read the other way round, a worker
-            // could take the old engine just before an update and the new generation just after
-            // it, and file the old engine's clean verdict under the new definitions for a day.
             let current_gen = definition_generation.load(Ordering::Acquire);
             let active_engine = {
                 let active = engine
@@ -722,12 +666,6 @@ pub(crate) fn realtime_worker(
                         cached.to_report()
                     } else {
                         log::debug!("Real-time cache miss for {key:?}");
-                        // Another request for this very version of the file, already being
-                        // scanned, gets that scan's answer rather than a second scan. An error
-                        // is not shared: it may be this handle's alone.
-                        // A request with a deadline waits for another's scan only until then. A
-                        // scan cut short by its own request's deadline is not shared either: a
-                        // request with longer to wait scans the file in full itself.
                         let patience =
                             crate::scan_budget::deadline().map_or(SHARED_SCAN_PATIENCE, |by| {
                                 SHARED_SCAN_PATIENCE
@@ -743,17 +681,10 @@ pub(crate) fn realtime_worker(
                                     ) || report.should_block())
                             },
                             || {
-                                // What an on-demand scan or an earlier open found clean, in this
-                                // or another copy of the file, is not analysed again: see
-                                // crate::clean_digests.
                                 let report = active_engine.scan_open_file_remembering(
                                     &file,
                                     crate::clean_digests::shared(),
                                 );
-                                // The key was read before the scan, which checks the file did not
-                                // change while it read it. Reading the key again after brackets
-                                // the scan, so the verdict is filed only under the version of the
-                                // file it describes.
                                 if verdict_cache_key(&file, &identity, &notification) == key {
                                     if let Ok(mut cache) = verdict_cache.write() {
                                         cache.insert(
@@ -773,7 +704,6 @@ pub(crate) fn realtime_worker(
                         report
                     }
                 }
-                // A process start the driver had no file identity for: scanned, uncached.
                 Ok(_) if notification.file_id == 0 => active_engine.scan_open_file(&file),
                 Ok(identity) => DetectionReport::error(
                     format!(
@@ -794,16 +724,12 @@ pub(crate) fn realtime_worker(
             };
             (report, path, scanned_key)
         };
-        // Answered in time with whatever fits, rather than not at all: see `answer_by`.
         let answer_by = item.answer_by();
         let scan = || match answer_by {
             Some(by) => crate::scan_budget::until(by, scan),
             None => scan(),
         };
         let (mut report, mut path, mut scanned_key) = scan();
-        // An execution that could not be judged: the file changed underneath the scan, was swapped
-        // for another, or could not be opened. Those are the tricks a launcher plays to get an
-        // image past the scan, so it is tried once more and then refused unless it is signed.
         if notification.operation == OPERATION_EXECUTE_SECTION
             && report.verdict == DetectionVerdict::Error
         {
@@ -840,9 +766,6 @@ pub(crate) fn realtime_worker(
             report.risk_score as u32,
         );
         let reply_accepted = reply_result.is_ok();
-        // The driver stopped waiting and let the request through unjudged; it counted a timeout.
-        // Everything below still happens: a detection is quarantined, recorded and shown (as not
-        // blocked), and its verdict is already cached, so the next open is blocked at once.
         let late = reply_result == Err(ERROR_FLT_NO_WAITER_FOR_REPLY);
         if late {
             let message = format!(
@@ -864,21 +787,12 @@ pub(crate) fn realtime_worker(
             );
         }
 
-        // blackshard's own harmless test file, opened by the service's start-up self-test and the
-        // "run the harmless protection test" button. The block just sent is the test; nothing
-        // else applies. Quarantined, counted and recorded like a threat, it put a test file in
-        // quarantine and a "threat blocked" on the status page at every start.
         if crate::self_test::is_payload(report.sha256.as_deref()) {
             log::info!(
                 "Blocked the harmless self-test file {path:?} (reply accepted: {reply_accepted})"
             );
             continue;
         }
-
-        // No process is terminated here. For an open, the requester only read the file and may
-        // well be innocent: Explorer drawing an icon, the indexer, a browser checking a download.
-        // For an execution, denying the image section already stops the program, and the process
-        // that requested the section is the one launching it, not the program itself.
 
         let (quarantine_record, action_error) = quarantine_detection(
             &report,
@@ -890,9 +804,6 @@ pub(crate) fn realtime_worker(
             &counters,
         );
 
-        // A file this scan could not analyse completely (it ran out of a budget the driver's wait
-        // imposes) is analysed again in the background with deeper budgets, so one built to be
-        // slow is still convicted, and the verdict is cached for its next open.
         if let Some(key) = scanned_key.filter(|_| needs_follow_up(&report)) {
             queue_follow_up(
                 &follow_ups,
@@ -906,9 +817,6 @@ pub(crate) fn realtime_worker(
             );
         }
 
-        // "Accepted" alone only means the driver received the reply. A suspicious verdict is an
-        // allow, and recording it as an accepted block raised "threat blocked" toasts for
-        // programs that ran.
         let blocked = driver_verdict == DriverVerdict::Block && reply_accepted;
         if let Ok(mut value) = counters.lock() {
             value.scanned += 1;
@@ -923,9 +831,6 @@ pub(crate) fn realtime_worker(
             }
         }
 
-        // A file that could not be scanned and was let through is not a detection: an updater's
-        // half-written download or a locked file. It goes to the service log; the activity list
-        // records it only when it was blocked for it.
         let unscanned_and_allowed = report.verdict == DetectionVerdict::Error && !blocked;
         if unscanned_and_allowed {
             log::warn!(
@@ -979,9 +884,6 @@ pub(crate) fn realtime_worker(
     }
 }
 
-/// Moves a detected file to quarantine, if it may be and the settings say so, and records what
-/// happened. `paths` are where the file is opened and how it is shown. Returns the record, and
-/// what went wrong if the file was not isolated.
 fn quarantine_detection(
     report: &DetectionReport,
     (openable_path, path): (&Path, &Path),
@@ -1060,30 +962,19 @@ fn quarantine_detection(
     }
 }
 
-/// A file a real-time scan could not analyse completely, to be analysed again.
 pub(crate) struct FollowUp {
-    /// Where it is opened.
     path: PathBuf,
-    /// How it is shown.
     reported_path: PathBuf,
     file_id: u64,
-    /// The version of the file that was scanned; another version is left to its own next open.
     key: VerdictCacheKey,
     process_id: u32,
 }
 
-/// How many files may wait to be analysed again. More are dropped: an incomplete verdict is never
-/// cached, so the file is scanned again at its next open and queued again then.
 pub(crate) const FOLLOW_UP_QUEUE: usize = 64;
 
-/// The file versions queued or analysed again already, so one opened over and over is analysed
-/// again once, not on every open. Emptied when it grows past a few thousand.
 static FOLLOWED_UP: std::sync::LazyLock<Mutex<std::collections::HashSet<VerdictCacheKey>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Whether a real-time scan's report calls for a deeper analysis: it was not cut short for a
-/// reason a rescan repeats (see `verdict_cache::repeats_on_rescan`), and it neither convicted the
-/// file nor failed to scan it.
 fn needs_follow_up(report: &DetectionReport) -> bool {
     !report.from_cache
         && matches!(
@@ -1106,7 +997,6 @@ fn queue_follow_up(queue: &DeadlineQueue<FollowUp>, follow_up: FollowUp) {
         }
     }
     let path = follow_up.reported_path.clone();
-    // Deadlines do not order follow-ups; already past, they are taken in the order they came.
     if queue
         .try_push(follow_up, std::time::Instant::now())
         .is_err()
@@ -1119,9 +1009,6 @@ fn queue_follow_up(queue: &DeadlineQueue<FollowUp>, follow_up: FollowUp) {
     }
 }
 
-/// Analyses again, one at a time and below normal priority, the files real-time scans could not
-/// analyse completely, with every budget [`crate::scan_budget::DEEP_FACTOR`] times as large. The
-/// verdict is cached, and a detection is quarantined and reported as any real-time one is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn follow_up_worker(
     queue: crate::deadline_queue::Consumer<FollowUp>,
@@ -1157,7 +1044,6 @@ pub(crate) fn follow_up_worker(
         if identity.file_id != follow_up.file_id
             || cache_key(&file, &identity, content_generation) != follow_up.key
         {
-            // Changed since; its next open scans the new version.
             continue;
         }
         let generation = definition_generation.load(Ordering::Acquire);
@@ -1175,7 +1061,6 @@ pub(crate) fn follow_up_worker(
                 );
             }
         }
-        // Held open, the file could not be moved to quarantine.
         drop(file);
         log::info!(
             "Analysed {:?} again with deeper budgets in {} ms: {:?} ({:?})",
@@ -1259,8 +1144,6 @@ fn handle_protected_modification(
             )
         })
         .unwrap_or((false, false, false, false));
-    // Paused, nothing is judged or blocked, but documents are still copied: the turbo hunt that
-    // ends the pause puts back what the programs it convicts changed meanwhile.
     if !enabled || (paused && !keep_copies) {
         let _ = reply(
             item.port,
@@ -1287,17 +1170,12 @@ fn handle_protected_modification(
         OPERATION_PROTECTED_METADATA => Some(crate::behavior::FileAction::Rename),
         _ => None,
     };
-    // Save the original before the driver lets the operation through; the notification arrives
-    // ahead of the write, rename or delete. Signed programs are skipped: they edit documents all
-    // day, and a hijacked one is rarer than the cost of copying everything they touch.
     if keep_copies
         && process_trust != ProcessTrust::Trusted
         && action.is_some()
         && notification.process_id != 0
         && notification.process_start_key != 0
     {
-        // The driver reports `\Device\HarddiskVolumeN\...`, which Win32 file calls cannot open,
-        // and restore checks folders by their drive-letter path; the vault keeps that form.
         if let (Some(vault), Some(document)) =
             (crate::rollback::global(), device_path_to_dos_path(path))
         {
@@ -1329,8 +1207,6 @@ fn handle_protected_modification(
             )
         })
         .unwrap_or_default();
-    // A decoy no person opens: the first program not signed by a trusted publisher to change it
-    // is ransomware, however slowly it goes.
     if action.is_some()
         && process_trust != ProcessTrust::Trusted
         && device_path_to_dos_path(path).is_some_and(|document| crate::canary::is_decoy(&document))
@@ -1369,8 +1245,6 @@ fn handle_protected_modification(
             (notification.process_id, notification.process_start_key),
             history,
         );
-        // Only an unsigned writer is learned. A signed program doing this is far more likely
-        // hijacked than malicious itself, and a shard for powershell.exe would break the machine.
         if let (Some(image), ProcessTrust::Untrusted) = (terminated, process_trust) {
             if behaviour_removal_allowed(&image, &system_root(), &program_files_folders()) {
                 learn_and_quarantine(
@@ -1439,8 +1313,6 @@ fn handle_protected_modification(
     })));
 }
 
-/// Puts back the documents a convicted program changed, from the copies saved before it touched
-/// them. The program has just been terminated, so nothing is writing to them.
 fn undo_ransomware_damage(process: crate::rollback::ProcessKey, history: &EventHistory) {
     let Some(vault) = crate::rollback::global() else {
         return;
@@ -1470,8 +1342,6 @@ fn undo_ransomware_damage(process: crate::rollback::ProcessKey, history: &EventH
     let _ = history.append(&event);
 }
 
-/// Turns a behavioural conviction into a shard, so the program is blocked on sight from now on,
-/// and moves the program itself to quarantine.
 fn learn_and_quarantine(
     image: &Path,
     threat_name: &str,
@@ -1491,7 +1361,6 @@ fn learn_and_quarantine(
         return;
     };
     match crate::shards::learn(sha256, threat_name) {
-        // Cached clean verdicts for this file are stale now.
         Ok(_) => {
             definition_generation.fetch_add(1, Ordering::AcqRel);
         }
@@ -1541,8 +1410,6 @@ fn cached_process_trust(
         }
 
         if cache.len() >= 256 {
-            // Entries are never evicted one by one, and refusing to resolve once full left every
-            // later process Unknown for the life of the service.
             cache.clear();
         }
     }
@@ -1578,12 +1445,8 @@ pub(crate) fn process_image_path(process_id: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
 }
 
-/// What `FilterReplyMessage` returns when the driver is no longer waiting for this reply: its
-/// `FltSendMessage` timed out and the request went ahead unjudged.
 const ERROR_FLT_NO_WAITER_FOR_REPLY: i32 = 0x801F_0020_u32 as i32;
 
-/// The cache key for the opened file: its identity, size and change time from the handle, and the
-/// write generation the driver reported with the request.
 fn verdict_cache_key(
     file: &File,
     identity: &crate::detection::OpenedFileIdentity,
@@ -1606,7 +1469,6 @@ fn cache_key(
     }
 }
 
-/// Sends a verdict; whether the driver took it.
 pub(crate) fn reply(
     port: HANDLE,
     message_id: u64,
@@ -1616,8 +1478,6 @@ pub(crate) fn reply(
     reply_status(port, message_id, verdict, risk_score).is_ok()
 }
 
-/// Sends a verdict. The error is `FilterReplyMessage`'s HRESULT, and
-/// [`ERROR_FLT_NO_WAITER_FOR_REPLY`] means the driver had already given up waiting.
 pub(crate) fn reply_status(
     port: HANDLE,
     message_id: u64,
@@ -1650,10 +1510,6 @@ pub(crate) fn reply_status(
     }
 }
 
-/// Execution rules a file scan alone cannot apply, because they depend on where the file came
-/// from or who is loading it: an unsigned DLL named like a Windows one beside the signed program
-/// loading it (side-loading), and an unsigned file the engine finds suspicious that was
-/// downloaded from the internet.
 fn execution_reputation(
     path: &Path,
     requester: u32,
@@ -1686,9 +1542,6 @@ fn execution_reputation(
     None
 }
 
-/// Whether a file is hidden and on a removable drive. USB worms (XWorm, Raspberry Robin's
-/// droppers) hide their own copy on the stick and leave a shortcut that runs it; a person's own
-/// portable programs are not hidden.
 fn hidden_on_removable_drive(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -1710,9 +1563,6 @@ fn hidden_on_removable_drive(path: &Path) -> bool {
             .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
 }
 
-/// Lets a browser, or a program signed by a trusted publisher, open a browser's credential store,
-/// and refuses anything else: an infostealer copying `Login Data` or `Cookies`. The refused program
-/// is stopped and, where a user or download could have put it, learned and quarantined.
 #[allow(clippy::too_many_arguments)]
 fn judge_credential_store_open(
     item: &WorkItem,
@@ -1774,7 +1624,6 @@ fn judge_credential_store_open(
     );
 }
 
-/// The command-line rules' verdict on a process start.
 fn judge_process_start(
     notification: &BlackshardNotification,
     kernel_image: &Path,
@@ -1782,8 +1631,6 @@ fn judge_process_start(
     let image = device_path_to_dos_path(kernel_image).unwrap_or_else(|| kernel_image.to_path_buf());
     let image = image.to_string_lossy();
     let command_line = notification_command_line(notification);
-    // The creating process, not the "parent": a parent can be named freely at creation time,
-    // which malware uses to make its children look like Explorer's.
     let creator = process_image_path(notification.creating_process_id);
     let creator = creator.as_ref().map(|path| path.to_string_lossy());
     crate::command_rules::judge_launch(&crate::command_rules::Launch {
@@ -1793,8 +1640,6 @@ fn judge_process_start(
     })
 }
 
-/// Refuses a process start a rule condemned, records it, and, when the rule says the program
-/// asking for it is the threat, stops and removes that program.
 #[allow(clippy::too_many_arguments)]
 fn refuse_process_start(
     item: &WorkItem,
@@ -1855,9 +1700,6 @@ fn refuse_process_start(
     }
 }
 
-/// The program really behind a command: the creator itself, or, when the creator is a shell or
-/// script host that only ran the command for someone, whoever started that. Ransomware usually
-/// runs `cmd /c vssadmin delete shadows`, so the shell is skipped to reach it.
 fn launcher_behind(creating_process_id: u32, monitor: &Mutex<RansomwareMonitor>) -> Option<u32> {
     const RELAYS: &[&str] = &[
         "cmd.exe",
@@ -1871,7 +1713,6 @@ fn launcher_behind(creating_process_id: u32, monitor: &Mutex<RansomwareMonitor>)
         "wmiprvse.exe",
     ];
     let mut process_id = creating_process_id;
-    // A few hops at most: a chain longer than that is not a relay.
     for _ in 0..4 {
         let image = process_image_path(process_id)?;
         let name = image
@@ -1894,10 +1735,6 @@ fn launcher_behind(creating_process_id: u32, monitor: &Mutex<RansomwareMonitor>)
     None
 }
 
-/// Stops a program a rule found to be the threat, puts back the documents it changed, and, if it
-/// lives where a user or a download can put a program, learns and quarantines it. A signed
-/// program is left running: refusing its command was enough, and it is far more likely abused
-/// than malicious.
 fn convict_process(
     process_id: u32,
     threat_name: &str,
@@ -1931,8 +1768,6 @@ fn convict_process(
     }
 }
 
-/// Logs a process start and hands it to the behaviour monitor, which keeps how each recent
-/// process was started for the decisions made about it later.
 fn record_process_start(
     notification: &BlackshardNotification,
     image: &Path,
@@ -1970,9 +1805,6 @@ pub(crate) fn notification_path(notification: &BlackshardNotification) -> PathBu
 }
 
 pub(crate) fn valid_notification(notification: &BlackshardNotification) -> bool {
-    // Scans need the file's identity. A protected-document change reported before the file is
-    // open (a truncating open) has none, a process start has it only when the section scan left
-    // it behind, and an image load never does.
     let identity_required = matches!(notification.operation, 1..=2);
     notification.magic == BLACKSHARD_PROTOCOL_MAGIC
         && notification.version == BLACKSHARD_PROTOCOL_VERSION
@@ -2032,7 +1864,6 @@ fn opened_final_path(file: &File) -> std::io::Result<PathBuf> {
     )))
 }
 
-/// `\Device\HarddiskVolumeN\Users\...` as `C:\Users\...`, for volumes with a drive letter.
 fn device_path_to_dos_path(path: &Path) -> Option<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
     let text = path.to_string_lossy();
@@ -2044,7 +1875,6 @@ fn device_path_to_dos_path(path: &Path) -> Option<PathBuf> {
         if written == 0 {
             continue;
         }
-        // A list of NUL-terminated names; the first is the current mapping.
         let Some(device) = target
             .split(|unit| *unit == 0)
             .next()
@@ -2104,12 +1934,6 @@ pub fn launch_hidden_probe(executable: &Path, argument: &str, path: &Path) -> st
     Ok(status.code().unwrap_or(-1))
 }
 
-/// Windows binaries that are never terminated, even when they trip the ransomware heuristic.
-///
-/// Killing the shell, the search indexer or a service host takes down far more than the one
-/// operation that was suspicious, and blocking the write has already stopped the damage. Matched
-/// only for images inside `%SystemRoot%`, so a program that merely borrows one of these names is
-/// not protected by it.
 const NEVER_TERMINATE: &[&str] = &[
     "explorer.exe",
     "searchindexer.exe",
@@ -2119,19 +1943,14 @@ const NEVER_TERMINATE: &[&str] = &[
     "dllhost.exe",
 ];
 
-/// Why a termination was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpareReason {
     ReservedProcessId,
     Critical,
     ProtectedSystemBinary,
-    /// Created after the event, so it is a different process that reused the ID.
     CreatedAfterEvent,
 }
 
-/// Decides whether a process that tripped the ransomware heuristic may be terminated.
-///
-/// Kept separate from the Windows calls so the policy can be tested directly.
 fn termination_policy(
     process_id: u32,
     image: &Path,
@@ -2145,9 +1964,6 @@ fn termination_policy(
     }
     let in_system_folder = in_protected_system_folder(image, system_root);
     if critical && in_system_folder {
-        // Terminating a critical process bugchecks the machine. Anywhere else it is malware that
-        // marked itself critical so that killing it crashes Windows; the flag is cleared before
-        // it is terminated.
         return Err(SpareReason::Critical);
     }
     let reserved_name = image
@@ -2157,19 +1973,12 @@ fn termination_policy(
     if in_system_folder && reserved_name {
         return Err(SpareReason::ProtectedSystemBinary);
     }
-    // ponytail: bounded by when the event was dequeued, not when it happened. A process ID reused
-    // inside that queueing delay would still pass; having the driver send the requester's creation
-    // time would close it exactly.
     if created_at > observed_at {
         return Err(SpareReason::CreatedAfterEvent);
     }
     Ok(())
 }
 
-/// Whether `image` sits directly in `%SystemRoot%`, `System32` or `SysWOW64`, which only
-/// TrustedInstaller and administrators can write. A prefix match on `%SystemRoot%` is not enough:
-/// a standard user can write `C:\Windows\Temp`, `C:\Windows\Tasks` and a few folders under
-/// `System32`, and malware named `svchost.exe` there must not be spared.
 fn in_protected_system_folder(image: &Path, system_root: &Path) -> bool {
     let Some(folder) = image.parent() else {
         return false;
@@ -2181,11 +1990,6 @@ fn in_protected_system_folder(image: &Path, system_root: &Path) -> bool {
     folder == root || folder == format!(r"{root}\system32") || folder == format!(r"{root}\syswow64")
 }
 
-/// Whether a program convicted only by what it did, not by a signature, may be quarantined and
-/// learned automatically. Only where a standard user or a download can put a program: anything
-/// installed under Program Files or in Windows' own folders is stopped but left for a person to
-/// judge, so a hijacked or abused installed program is not deleted, blocklisted machine-wide and
-/// stripped of its services on the strength of 24 writes.
 fn behaviour_removal_allowed(image: &Path, system_root: &Path, program_files: &[PathBuf]) -> bool {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
     let image = lower(image);
@@ -2197,7 +2001,6 @@ fn behaviour_removal_allowed(image: &Path, system_root: &Path, program_files: &[
     }
     let root = lower(system_root);
     if image.starts_with(&root) {
-        // The parts of the Windows folder a standard user can write.
         return [
             r"temp",
             r"tasks",
@@ -2220,11 +2023,6 @@ fn program_files_folders() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Terminates the process the ransomware heuristic blocked, unless the policy spares it, and
-/// returns its image when it was terminated.
-///
-/// Only the ransomware path terminates on behaviour. The write that tripped the heuristic is
-/// already denied; terminating the writer stops it moving on to the next file.
 fn terminate_ransomware_process(
     process_id: u32,
     observed_at: std::time::SystemTime,
@@ -2232,13 +2030,6 @@ fn terminate_ransomware_process(
     terminate_if_allowed(process_id, observed_at, None)
 }
 
-/// Terminates every process running `image`, so a convicted file that is already running can be
-/// removed: Windows refuses to delete an image that is mapped into a process. Returns how many
-/// processes were terminated. The same policy spares Windows' own critical processes and the shell.
-///
-/// All of them are suspended before any is terminated, since show-off malware such as MEMZ runs
-/// several copies that watch each other and crash Windows when one disappears. The documents each
-/// one changed are then put back from the rollback vault.
 pub(crate) fn terminate_processes_running(image: &Path) -> usize {
     let target = comparable_image_path(
         &std::fs::canonicalize(image).unwrap_or_else(|_| image.to_path_buf()),
@@ -2255,7 +2046,6 @@ pub(crate) fn terminate_processes_running(image: &Path) -> usize {
     terminated.len()
 }
 
-/// Puts back what a terminated program changed, from the copies the vault saved before it did.
 fn undo_documents_changed_by(process_id: u32, created_at: std::time::SystemTime) {
     let Some(vault) = crate::rollback::global() else {
         return;
@@ -2272,7 +2062,6 @@ fn undo_documents_changed_by(process_id: u32, created_at: std::time::SystemTime)
     }
 }
 
-/// The image of every running process this service can query, for a quick scan.
 pub(crate) fn running_process_images() -> Vec<PathBuf> {
     let mut images = running_process_ids()
         .into_iter()
@@ -2283,8 +2072,6 @@ pub(crate) fn running_process_images() -> Vec<PathBuf> {
     images
 }
 
-/// The DLLs loaded into every running process this service can read, outside Windows' own
-/// folders, for the turbo hunt.
 pub(crate) fn running_process_modules() -> Vec<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Threading::OpenProcess;
@@ -2373,7 +2160,6 @@ pub(crate) fn running_process_ids() -> Vec<u32> {
         if unsafe { K32EnumProcesses(process_ids.as_mut_ptr(), size, &mut returned) } == 0 {
             return Vec::new();
         }
-        // A full buffer may have been truncated, so retry with more room.
         if returned < size || process_ids.len() >= 1 << 20 {
             process_ids.truncate(returned as usize / mem::size_of::<u32>());
             return process_ids;
@@ -2382,15 +2168,11 @@ pub(crate) fn running_process_ids() -> Vec<u32> {
     }
 }
 
-/// Lower-cased and without the `\\?\` prefix, so a canonical path compares with the Win32 path
-/// `QueryFullProcessImageNameW` reports.
 fn comparable_image_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy().to_lowercase();
     PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
 }
 
-/// Terminates `process_id` unless the policy spares it or, when `expected_image` is given, it runs
-/// a different image. Returns the image of a process it terminated.
 fn terminate_if_allowed(
     process_id: u32,
     observed_at: std::time::SystemTime,
@@ -2405,13 +2187,10 @@ fn terminate_if_allowed(
 
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
-/// `PROCESS_INFORMATION_CLASS::ProcessBreakOnTermination`: the critical-process flag.
 const PROCESS_BREAK_ON_TERMINATION: u32 = 29;
 const SE_DEBUG_PRIVILEGE: u32 = 20;
 const SE_BACKUP_PRIVILEGE: u32 = 17;
 
-/// Lets the service read files whatever their permissions say, with `FILE_FLAG_BACKUP_SEMANTICS`.
-/// LocalSystem holds the privilege but it starts disabled.
 pub(crate) fn enable_backup_privilege() {
     let mut previous = 0u8;
     let status = unsafe { RtlAdjustPrivilege(SE_BACKUP_PRIVILEGE, 1, 0, &mut previous) };
@@ -2436,7 +2215,6 @@ extern "system" {
         -> i32;
 }
 
-/// An open process handle, closed when dropped.
 struct OwnedProcess(HANDLE);
 
 impl Drop for OwnedProcess {
@@ -2445,7 +2223,6 @@ impl Drop for OwnedProcess {
     }
 }
 
-/// A process the termination policy allows, opened for suspending and terminating.
 struct Target {
     process: OwnedProcess,
     process_id: u32,
@@ -2466,7 +2243,6 @@ fn process_image(handle: HANDLE) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_wide(&image)))
 }
 
-/// When the process behind `handle` started.
 pub(crate) fn process_start_time(handle: HANDLE) -> Option<std::time::SystemTime> {
     process_created_at(handle)
 }
@@ -2483,7 +2259,6 @@ fn process_created_at(handle: HANDLE) -> Option<std::time::SystemTime> {
         return None;
     }
     let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    // FILETIME counts 100 ns intervals from 1601-01-01.
     Some(
         std::time::UNIX_EPOCH
             + Duration::from_nanos(ticks.saturating_sub(116_444_736_000_000_000) * 100),
@@ -2496,8 +2271,6 @@ fn system_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
-/// Opens `process_id` if the policy lets it be terminated and, when `expected_image` is given, it
-/// runs that image.
 fn open_target(
     process_id: u32,
     observed_at: std::time::SystemTime,
@@ -2532,8 +2305,6 @@ fn open_target(
     let Some(image) = process_image(handle) else {
         return spare("its image path could not be read");
     };
-    // Canonical on both sides: a process started through an 8.3 name (C:\Users\RUNNER~1\...)
-    // reports that short form, which never equals the long canonical path.
     if expected_image.is_some_and(|expected| {
         comparable_image_path(&std::fs::canonicalize(&image).unwrap_or_else(|_| image.clone()))
             != expected
@@ -2566,13 +2337,11 @@ fn open_target(
     }
 }
 
-/// Clears the critical flag a program set on itself, so terminating it does not crash Windows.
 fn clear_critical(handle: HANDLE) -> bool {
     use windows_sys::Win32::System::Threading::IsProcessCritical;
     let off = 0u32;
     let mut previous = 0u8;
     unsafe {
-        // LocalSystem holds the debug privilege, but it is not enabled by default.
         RtlAdjustPrivilege(SE_DEBUG_PRIVILEGE, 1, 0, &mut previous);
         NtSetInformationProcess(
             handle,
@@ -2585,9 +2354,6 @@ fn clear_critical(handle: HANDLE) -> bool {
     }
 }
 
-/// Suspends every target first, so none can react to another's death, clears the critical flag
-/// of those that set it, then terminates them. Returns each terminated process's ID, creation
-/// time and image.
 fn terminate_all(targets: Vec<Target>) -> Vec<(u32, std::time::SystemTime, PathBuf)> {
     use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
     for target in &targets {
@@ -2602,7 +2368,6 @@ fn terminate_all(targets: Vec<Target>) -> Vec<(u32, std::time::SystemTime, PathB
     let mut terminated = Vec::new();
     for target in targets {
         if target.critical && !clear_critical(target.process.0) {
-            // Left suspended: it does no harm frozen, and killing it would crash Windows.
             log::warn!(
                 "Not terminating PID {} ({:?}): its critical flag could not be cleared; it stays suspended",
                 target.process_id,
@@ -2611,8 +2376,6 @@ fn terminate_all(targets: Vec<Target>) -> Vec<(u32, std::time::SystemTime, PathB
             continue;
         }
         if unsafe { TerminateProcess(target.process.0, 1) } == 0 {
-            // Left suspended on purpose: a convicted program that cannot be killed does less
-            // harm frozen than running.
             log::warn!(
                 "Could not terminate PID {} ({:?}): {}; it stays suspended",
                 target.process_id,
@@ -2626,7 +2389,6 @@ fn terminate_all(targets: Vec<Target>) -> Vec<(u32, std::time::SystemTime, PathB
     terminated
         .into_iter()
         .map(|target| {
-            // Wait for the exit, so the image is unmapped by the time the caller deletes it.
             unsafe { WaitForSingleObject(target.process.0, 5_000) };
             log::warn!("Terminated PID {} ({:?})", target.process_id, target.image);
             (target.process_id, target.created_at, target.image.clone())
@@ -2634,8 +2396,6 @@ fn terminate_all(targets: Vec<Target>) -> Vec<(u32, std::time::SystemTime, PathB
         .collect()
 }
 
-/// Programs suspended at the start of a turbo hunt. Dropping this resumes the ones still running:
-/// whatever the hunt convicted has been terminated by then.
 pub(crate) struct Frozen(Vec<(u32, OwnedProcess)>);
 
 impl Drop for Frozen {
@@ -2656,15 +2416,10 @@ impl Frozen {
     }
 }
 
-/// Whether a program is one of Windows' own, sitting directly in the Windows folder, `System32`
-/// or `SysWOW64`: the hunt stops injected threads in these rather than the whole process.
 pub(crate) fn is_protected_system_image(image: &Path) -> bool {
     in_protected_system_folder(image, &system_root())
 }
 
-/// Stops one process under the same policy as everything else here (never Windows' critical
-/// processes or the shell, all threads suspended first, a self-set critical flag cleared), and
-/// puts back the documents it changed. Returns its image when it was stopped.
 pub(crate) fn terminate_process(process_id: u32) -> Option<PathBuf> {
     let target = open_target(process_id, std::time::SystemTime::now(), None)?;
     let (process_id, created_at, image) = terminate_all(vec![target]).into_iter().next()?;
@@ -2672,10 +2427,6 @@ pub(crate) fn terminate_process(process_id: u32) -> Option<PathBuf> {
     Some(image)
 }
 
-/// Suspends every program started since `since` that is not part of Windows, not blackshard and
-/// not signed by a trusted publisher. Whatever was let in while protection was paused stops the
-/// moment the hunt starts, before the scan has reached it, and cannot react as its copies are
-/// convicted one by one.
 pub(crate) fn freeze_programs_started_since(since: std::time::SystemTime) -> Frozen {
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let system_root = comparable_image_path(&system_root());
@@ -2749,7 +2500,6 @@ mod tests {
             policy(r"C:\Users\x\Downloads\invoice.exe", false, -5_000),
             Ok(())
         );
-        // Living-off-the-land tools are not spared just for living in System32.
         assert_eq!(
             policy(
                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -2868,7 +2618,6 @@ mod tests {
             .spawn()
             .unwrap();
 
-        // An event observed before this process existed cannot have been caused by it.
         terminate_ransomware_process(child.id(), std::time::UNIX_EPOCH);
         std::thread::sleep(Duration::from_millis(300));
         assert!(
@@ -2957,10 +2706,6 @@ mod tests {
         Ok(())
     }
 
-    /// Drives a real-time worker, without a driver, through one open of a file the engine knows
-    /// by its digest, the driver answering as `answer` says. Returns what the worker decided and
-    /// recorded.
-    /// A harmless file in a new folder, and an engine that knows it by its digest.
     #[test]
     fn a_request_is_answered_a_margin_before_the_driver_stops_waiting() {
         let ms = Duration::from_millis;
@@ -2968,10 +2713,8 @@ mod tests {
         let open = ms(1_500);
         let deadline = now + open;
         assert_eq!(answer_by(deadline, open, now), Some(deadline - ms(375)));
-        // Inside the margin already: stop at once, and answer.
         let late = deadline - ms(100);
         assert_eq!(answer_by(deadline, open, late), Some(late));
-        // Once the driver has stopped waiting there is no one to answer in time.
         assert_eq!(answer_by(deadline, open, deadline), None);
         let map = Duration::from_secs(30);
         assert_eq!(answer_by(now + map, map, now), Some(now + map - ms(1_800)));
@@ -2991,7 +2734,6 @@ mod tests {
         assert!(report.sha256.is_none());
         assert!(needs_follow_up(&report));
         assert!(!CachedVerdict::from_report(&report, 1).is_cacheable());
-        // With the time, the same file is convicted by its digest.
         let later = Instant::now() + Duration::from_secs(60);
         let report = crate::scan_budget::until(later, || engine.scan_open_file(&file));
         assert_eq!(report.verdict, DetectionVerdict::Malicious);
@@ -3080,7 +2822,6 @@ mod tests {
     #[test]
     fn a_detection_the_driver_stopped_waiting_for_is_still_quarantined() {
         let _turn = crate::scan_priority::test_turn();
-        // The driver let the open through after its wait ran out: the reply finds no one waiting.
         let (decision, counters, recorded, still_there) = open_known_sample(answered_late);
         assert_eq!(decision.report.verdict, DetectionVerdict::Malicious);
         assert!(!decision.block_reply_accepted);
@@ -3099,7 +2840,6 @@ mod tests {
                 })
         }));
 
-        // In time, the same file is blocked and quarantined, and no lateness is recorded.
         let (decision, counters, recorded, still_there) = open_known_sample(answered_in_time);
         assert!(decision.block_reply_accepted);
         assert!(decision.quarantine.is_some() && !still_there);
@@ -3131,7 +2871,6 @@ mod tests {
             AnalysisCompleteness::TimedOut,
             false
         )));
-        // Complete, or cut short where a rescan stops too: nothing more to learn.
         assert!(!needs_follow_up(&report(
             Clean,
             AnalysisCompleteness::Complete,
@@ -3142,7 +2881,6 @@ mod tests {
             AnalysisCompleteness::PrefixOnly,
             false
         )));
-        // Already convicted, not scanned at all, or answered from the cache.
         assert!(!needs_follow_up(&report(
             Malicious,
             AnalysisCompleteness::TimedOut,
@@ -3177,7 +2915,6 @@ mod tests {
             key: key.clone(),
             process_id: 42,
         };
-        // Asked twice for one version of the file, it is analysed again once.
         queue_follow_up(&queue, follow_up());
         queue_follow_up(&queue, follow_up());
         assert_eq!(queue.len(), 1);
@@ -3210,7 +2947,6 @@ mod tests {
         assert!(!sample.exists());
         let counters = counters.lock().unwrap().clone();
         assert_eq!((counters.detected, counters.quarantined), (1, 1));
-        // The next open of that version is answered at once.
         let cached = verdict_cache.write().unwrap().get(&key, 3).expect("cached");
         assert_eq!(
             cached.verdict,

@@ -16,35 +16,25 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
-// blackshard.dev's palette: black, white and one yellow, set in JetBrains Mono.
 const BG: Color32 = Color32::BLACK;
-/// The site's nav bar, one step up from black; also input wells and hover.
 const BAR: Color32 = Color32::from_rgb(17, 17, 17);
 const RULE: Color32 = Color32::from_rgb(46, 46, 46);
-/// A button's outline at rest: visible against black, quieter than any text.
 const QUIET_OUTLINE: Color32 = Color32::from_rgb(78, 78, 78);
 const TEXT: Color32 = Color32::WHITE;
 const MUTED: Color32 = Color32::from_rgb(140, 140, 140);
-/// The site's yellow: where to look and what to press.
 const SIGNAL: Color32 = Color32::from_rgb(255, 255, 0);
-/// Kept for threats and failures only, so red always means something is wrong.
 const ALARM: Color32 = Color32::from_rgb(255, 64, 64);
-// Status roles. A healthy machine reads quiet and monochrome; yellow speaks up; red alarms.
 const OK: Color32 = TEXT;
 const ATTENTION: Color32 = SIGNAL;
 const PENDING: Color32 = MUTED;
-/// A protected machine wears the brand's yellow; a pause is the plain, quiet state.
 const PROTECTED: Color32 = SIGNAL;
 const PAUSED: Color32 = TEXT;
 
 const REGULAR_FONT: &str = "jetbrains-mono";
 const BOLD_FONT: &str = "jetbrains-mono-bold";
-/// The site tracks its type in by 0.089em; slightly less keeps small sizes legible on screen.
 const TRACKING: f32 = -0.06;
 
-/// The widest the page column gets, about 100 characters of body text.
 const MEASURE: f32 = 860.0;
-/// Room for "00:00:00" at the activity list's time size, plus a gap.
 const TIME_COLUMN: f32 = 72.0;
 
 const ACTIVITY_LIMIT: usize = 500;
@@ -65,10 +55,7 @@ pub enum DriverStatus {
     Checking,
     Connected,
     Disconnected(String),
-    /// The minifilter was never installed. Real-time coverage falls back to AMSI, which is a
-    /// supported configuration rather than a fault, so this is not reported in red.
     NotRequired,
-    /// The minifilter is installed but unusable, which *is* a fault.
     NotInstalled,
     Error(String),
 }
@@ -131,9 +118,7 @@ pub struct UiRuntimeState {
     pub desired_real_time_protection: bool,
     pub update_check_requested: bool,
     pub engine_version: String,
-    /// The ClamAV daily database version the service has loaded; `None` until it has one.
     pub freshclam_version: Option<String>,
-    /// When the notification helper last polled the service, as the service saw it.
     pub notification_agent_seen_at: Option<DateTime<Utc>>,
     pub attention: Option<String>,
     pub readiness: Option<crate::readiness::ReadinessState>,
@@ -253,23 +238,12 @@ pub struct BlackshardApp {
     settings: Settings,
     settings_dirty: bool,
     settings_save_at: Option<Instant>,
-    /// Set when an elevated settings helper exits, so the page re-reads the service's settings.
     elevated_save_finished: Arc<AtomicBool>,
-    /// When the last frame ran, by this process's clock and by the wall clock, to notice that
-    /// the machine was frozen in between.
     last_frame: Option<(Instant, SystemTime)>,
-    /// The window's size before a one-pixel nudge, put back on the next frame.
     surface_restore_size: Option<egui::Vec2>,
-    /// A turbo hunt waiting for the scan it cancelled to stop.
     turbo_pending: bool,
-    /// When to repaint the desktop again: the service freezes what started during the pause on
-    /// the hunt's own thread, a moment after the hunt starts.
     turbo_repaint_at: Option<Instant>,
-    /// When this window last started the notification helper, so a helper that keeps dying is
-    /// not restarted in a tight loop.
     last_agent_start: Option<Instant>,
-    /// Until when to keep asking the service whether a pause sent through the administrator
-    /// prompt took effect.
     pause_watch_until: Option<Instant>,
     pause_poll_at: Instant,
     page: Page,
@@ -280,8 +254,6 @@ pub struct BlackshardApp {
     quarantine_records: Vec<QuarantineRecordView>,
     activity: Vec<SecurityEvent>,
     persistent_error: Option<String>,
-    /// False until the service has supplied the machine's real settings. Until then the page
-    /// shows defaults, and saving is refused so they cannot overwrite what is configured.
     settings_loaded: bool,
     notice: Option<Notice>,
     confirmation: Option<Confirmation>,
@@ -303,8 +275,6 @@ impl BlackshardApp {
         };
         let (settings, load_warning) = match loaded {
             Some(Ok(settings)) => (settings, None),
-            // The dashboard already explains a stopped service; this only has to say what it
-            // means for the settings page.
             None => (
                 Settings::default(),
                 Some(
@@ -395,9 +365,6 @@ impl BlackshardApp {
     }
 
     fn refresh_persistent_views(&mut self) {
-        // Every call to a service that is not there waits out the pipe timeout, and this runs on
-        // the UI thread, so while health says the service is down the window would freeze for
-        // seconds at a time. Check back soon instead; health is re-read every second.
         if matches!(
             self.runtime_snapshot().protection,
             ProtectionStatus::Unavailable(_)
@@ -562,10 +529,6 @@ impl BlackshardApp {
         });
     }
 
-    /// Pauses real-time protection for a few minutes. It comes back on by itself, with a turbo hunt,
-    /// or sooner with turbo. Asks for administrator approval, so malware cannot do this.
-    ///
-    /// The countdown appears only once the service has the pause: the prompt may be declined.
     fn pause_protection(&mut self, minutes: i64) {
         let mut requested = self.settings.clone();
         requested.pause_for(minutes);
@@ -608,8 +571,6 @@ impl BlackshardApp {
         });
     }
 
-    /// Follows the service's pause while one may be in effect, so the countdown matches it: a
-    /// pause approved at the prompt appears, and one another hunt ended disappears.
     fn follow_pause(&mut self) {
         let watching = self
             .pause_watch_until
@@ -629,9 +590,6 @@ impl BlackshardApp {
         }
     }
 
-    /// The secret turbo button: protection back on, then a full-speed hunt that stops, removes and
-    /// cleans up after whatever it convicts. Triple-click the shard on the status page, or press
-    /// Ctrl+Shift+T in the window, or Ctrl+Alt+Shift+T anywhere on the desktop.
     fn turbo(&mut self) {
         if let Some(running) = self
             .scan_job
@@ -640,7 +598,6 @@ impl BlackshardApp {
             .filter(|progress| !progress.is_finished())
         {
             if running.kind != ScanRequestKind::Turbo {
-                // The hunt matters more: stop the scan, then hunt as soon as it has stopped.
                 if let Some(job) = self.scan_job.as_ref() {
                     job.cancel();
                 }
@@ -662,15 +619,12 @@ impl BlackshardApp {
         if !started {
             return;
         }
-        // The service switched protection back on when the hunt started, with no administrator
-        // prompt in the way; this copy follows.
         self.settings.resume();
         self.settings.paused_at = None;
         if let Ok(mut runtime) = self.runtime.lock() {
             runtime.desired_real_time_protection = true;
         }
         self.turbo_repaint_at = Some(Instant::now() + Duration::from_millis(1500));
-        // The hunt plays out on the status page, where the shard shows it.
         self.page = Page::Dashboard;
         self.notice = Some(Notice {
             level: NoticeLevel::Information,
@@ -741,8 +695,6 @@ impl BlackshardApp {
                         }
                     }
                     Err(error) => {
-                        // Nothing was applied: show what the service has, not the declined change,
-                        // or the next save would send that change again.
                         self.reload_settings_from_service();
                         Notice {
                             level: NoticeLevel::Error,
@@ -762,8 +714,6 @@ impl BlackshardApp {
         }
     }
 
-    /// Re-reads the settings once the elevated helper is done. Whether it applied them or the
-    /// person said no at blackshard's confirmation, the page then shows what the service has.
     fn watch_elevated_save(&self, helper: elevation::ElevatedHelper) {
         let finished = Arc::clone(&self.elevated_save_finished);
         thread::spawn(move || {
@@ -773,7 +723,6 @@ impl BlackshardApp {
     }
 
     fn reload_settings_after_elevation(&mut self) {
-        // A change made since is still waiting to be saved; that save reports for itself.
         if self.settings_dirty || !self.elevated_save_finished.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -790,14 +739,6 @@ impl BlackshardApp {
         }
     }
 
-    /// Rebuilds the window's drawing surface after the machine it runs on was frozen.
-    ///
-    /// When a Hyper-V checkpoint of a running VM saved or restored it, Windows sometimes put the
-    /// window's picture back about one title bar higher than its real place: the nav bar slid
-    /// under the title bar, and clicks landed on the wrong rows, until the window was resized or
-    /// reopened. So after a freeze the window grows by a pixel for one frame and shrinks back,
-    /// which gives it a fresh surface. A freeze shows as frames that stopped for far longer than
-    /// the second this window always asks for, or a wall clock that jumped against its own.
     fn repair_surface_after_a_freeze(&mut self, ctx: &egui::Context) {
         if let Some(size) = self.surface_restore_size.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -867,8 +808,6 @@ impl BlackshardApp {
         });
     }
 
-    /// Installs blackshard's look. Called once, before the first frame: the root `Ui` of a frame
-    /// is styled before the app runs, so a style set during a frame never reaches it.
     pub fn apply_theme(ctx: &egui::Context) {
         install_fonts(ctx);
         let mut visuals = egui::Visuals::dark();
@@ -905,7 +844,6 @@ impl BlackshardApp {
             state.expansion = 0.0;
         }
 
-        // Both the dark and light style slots, so the theme holds whichever one egui selects.
         ctx.all_styles_mut(|style| {
             use egui::TextStyle;
             style.visuals = visuals.clone();
@@ -934,10 +872,7 @@ impl BlackshardApp {
         });
     }
 
-    /// The site's nav bar: the mark and name, then each page as a plain lowercase word, the
-    /// current one in yellow.
     fn render_top_bar(&mut self, ui: &mut egui::Ui, runtime: &UiRuntimeState) {
-        // The name goes first when the window is narrow, so the pages and the status always fit.
         let show_name = ui.available_width() >= 780.0;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
@@ -985,9 +920,6 @@ impl BlackshardApp {
         });
     }
 
-    /// Restarts the notification helper when the service has not heard from it, at most once a
-    /// minute. Something that ends it, or keeps it from starting, is undone while this window is
-    /// open, and the status page says so meanwhile.
     fn keep_notification_agent_running(&mut self, runtime: &UiRuntimeState) {
         const RESTART_INTERVAL: Duration = Duration::from_secs(60);
         let service_answering = matches!(
@@ -1024,7 +956,6 @@ impl BlackshardApp {
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui, runtime: &UiRuntimeState) {
-        // Every scan is a hunt while it runs; the buttons that start one still say "scan".
         let hunt = self
             .scan_job
             .as_ref()
@@ -1034,17 +965,13 @@ impl BlackshardApp {
             Some(progress) => ("hunting".to_owned(), hunt_detail(progress), SIGNAL),
             None => overall_health(runtime),
         };
-        // Pausing, or resuming with a hunt, waits only on a turbo hunt, as before.
         let turbo_running = hunt
             .as_ref()
             .is_some_and(|progress| progress.kind == ScanRequestKind::Turbo);
         let time = ui.input(|input| input.time);
         if hunt.is_some() {
-            // Smooth enough for the sweep, and cheap on a machine drawing in software.
             ui.ctx().request_repaint_after(Duration::from_millis(40));
         }
-        // The userland self-test exercises the detection engine rather than kernel enforcement,
-        // so it is just as runnable without a driver.
         let test_available = matches!(runtime.protection, ProtectionStatus::Active)
             && matches!(
                 runtime.driver,
@@ -1055,11 +982,8 @@ impl BlackshardApp {
             ProtectionTestStatus::Requested | ProtectionTestStatus::Running
         );
 
-        // The one loud thing on the page: the shard, in the colour of the machine's state, beside
-        // the answer to "am I protected?".
         let mut turbo_requested = false;
         ui.horizontal_top(|ui| {
-            // The secret turbo trigger: no cursor change, no tooltip.
             let mark = if hunt.is_some() {
                 hunting_shard(ui, 64.0, color, time)
             } else {
@@ -1079,7 +1003,6 @@ impl BlackshardApp {
                     ui.add_space(2.0);
                     ui.add(egui::Label::new(RichText::new(&detail).color(MUTED)).wrap());
                 }
-                // The attention line often repeats the reason already in the detail.
                 if let Some(attention) = runtime
                     .attention
                     .as_ref()
@@ -1207,7 +1130,6 @@ impl BlackshardApp {
                 });
             }
 
-            // The site's yellow italic line, here the one thing worth doing from this page.
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let test = ui
@@ -1293,7 +1215,6 @@ impl BlackshardApp {
                 for (label, kind, color) in [
                     ("quick scan", ScanRequestKind::Quick, TEXT),
                     ("full scan", ScanRequestKind::Full, TEXT),
-                    // It removes what it convicts, so it is red and asks first.
                     ("emergency scan", ScanRequestKind::Turbo, ALARM),
                 ] {
                     if action_button(ui, label, color, !running).clicked() {
@@ -1304,7 +1225,6 @@ impl BlackshardApp {
             ui.add_space(18.0);
             ui.label("or one file or folder");
             ui.horizontal(|ui| {
-                // Leaves room for the button however narrow the window gets.
                 ui.add_sized(
                     [(ui.available_width() - 100.0).max(160.0), 30.0],
                     egui::TextEdit::singleline(&mut self.custom_scan_path)
@@ -1320,7 +1240,6 @@ impl BlackshardApp {
             if matches!(kind, ScanRequestKind::Custom { .. }) {
                 self.start_custom_scan();
             } else if kind == ScanRequestKind::Turbo {
-                // It removes files, so it asks first; the hidden shortcuts do not.
                 self.confirmation = Some(Confirmation::Emergency);
             } else {
                 self.start_scan(kind);
@@ -1446,8 +1365,6 @@ impl BlackshardApp {
             let busy = self.busy_quarantine.contains(&record.id);
             section(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    // The text gets a fixed share of the row, so a long path is cut short with
-                    // the whole of it on hover, and never runs under the buttons.
                     let text_width = (ui.available_width() - 200.0).max(160.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(text_width, 0.0),
@@ -1658,8 +1575,6 @@ impl BlackshardApp {
         section(ui, |ui| {
             section_title(ui, "exclusions", "");
             if self.settings.exclusions_withheld {
-                // Malware running as you would love to read this list, so only an administrator
-                // sees it. Paths added here are added to it.
                 ui.label(
                     RichText::new("only administrators can see this list.")
                         .size(13.0)
@@ -1686,8 +1601,6 @@ impl BlackshardApp {
             let mut remove_index = None;
             for (index, exclusion) in self.settings.exclusions.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    // The button is laid out first, from the right, so a long path is cut
-                    // short instead of pushing it off the page.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if action_button(ui, "remove", ALARM, true).clicked() {
                             remove_index = Some(index);
@@ -1915,8 +1828,6 @@ impl eframe::App for BlackshardApp {
             self.turbo();
         }
         self.follow_pause();
-        // The service resumes by itself when a pause runs out; the hunt that cleans up after it
-        // starts from here.
         let scan_running = self
             .scan_job
             .as_ref()
@@ -1939,7 +1850,6 @@ impl eframe::App for BlackshardApp {
         }
         if self.turbo_repaint_at.is_some_and(|at| Instant::now() >= at) {
             self.turbo_repaint_at = None;
-            // Repaint over whatever the frozen programs drew straight onto the screen.
             refresh_desktop(false);
         } else if self.turbo_repaint_at.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1958,13 +1868,9 @@ impl eframe::App for BlackshardApp {
             .frame(egui::Frame::NONE.fill(BG))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    // Each page keeps its own scroll position, so a page opens at its top rather
-                    // than wherever the previous one was scrolled to.
                     .id_salt(self.page.title())
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // One left-aligned column centred in the window, with the same margin on
-                        // both sides at every width; wide windows gain margin, not line length.
                         let available = ui.available_width();
                         let gutter = if available < 760.0 { 20.0 } else { 32.0 };
                         let width = (available - 2.0 * gutter).clamp(0.0, MEASURE);
@@ -1975,8 +1881,6 @@ impl eframe::App for BlackshardApp {
                                 ui.set_width(width);
                                 ui.add_space(28.0);
                                 self.render_notice(ui);
-                                // With the service down every read fails the same way, and the
-                                // status page already says so in plain words.
                                 if let Some(error) = self.persistent_error.clone().filter(|_| {
                                     !matches!(runtime.protection, ProtectionStatus::Unavailable(_))
                                 }) {
@@ -2009,11 +1913,6 @@ impl eframe::App for BlackshardApp {
     }
 }
 
-/// Whether the time between two frames says the machine was frozen: frames that stopped for well
-/// over the one-second repaint this window always requests, or a wall clock that moved a quarter
-/// of a second more or less than the process's own clock. A Hyper-V checkpoint of a running VM
-/// freezes it too briefly to stop frames, but Windows then corrects the clock by the time lost
-/// (0.38 s in the lab); between two frames the two clocks otherwise agree to microseconds.
 fn machine_was_frozen(frame_gap_seconds: f64, wall_gap_seconds: f64) -> bool {
     frame_gap_seconds > 4.0 || (wall_gap_seconds - frame_gap_seconds).abs() > 0.25
 }
@@ -2036,8 +1935,6 @@ fn should_show_loading_screen(runtime: &UiRuntimeState) -> bool {
     }
 }
 
-/// Loads JetBrains Mono, the site's typeface, ahead of egui's own fonts, which stay behind as
-/// fallbacks for glyphs it lacks, such as emoji in file names.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     for (name, bytes) in [
@@ -2076,7 +1973,6 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// egui has no font weights, so bold is its own family.
 fn bold_family() -> FontFamily {
     FontFamily::Name(BOLD_FONT.into())
 }
@@ -2085,7 +1981,6 @@ fn bold(text: impl Into<String>) -> RichText {
     RichText::new(text).family(bold_family())
 }
 
-/// Display type: bold and tracked in, like the site's headings.
 fn display(text: impl Into<String>, size: f32) -> RichText {
     bold(text)
         .size(size)
@@ -2093,9 +1988,6 @@ fn display(text: impl Into<String>, size: f32) -> RichText {
         .color(TEXT)
 }
 
-/// The blackshard mark's bars on a 7 by 9 grid, traced from the site's logo: `(column, top row,
-/// bottom row)`. Every picture of the mark comes from this: the app draws it, and
-/// tools/New-BlackshardIcon.ps1 draws the icons and logo images from a copy a test keeps equal.
 const SHARD_BARS: [(u8, u8, u8); 10] = [
     (0, 6, 9),
     (1, 3, 6),
@@ -2109,26 +2001,19 @@ const SHARD_BARS: [(u8, u8, u8); 10] = [
     (6, 5, 6),
 ];
 
-/// The blackshard mark, drawn rather than loaded so it can take the colour of the machine's
-/// state.
 fn shard_mark(ui: &mut egui::Ui, height: f32, color: Color32) -> egui::Response {
     draw_shard(ui, height, |_| color)
 }
 
-/// The shard while a hunt runs: a band of light sweeps across its columns, left to right.
 fn hunting_shard(ui: &mut egui::Ui, height: f32, color: Color32, time: f64) -> egui::Response {
     draw_shard(ui, height, |column| {
         hunt_glow(color, time, f32::from(column) / 6.0)
     })
 }
 
-/// How long the hunt's band of light takes to cross the shard or the word, in seconds.
 const HUNT_SWEEP_SECONDS: f64 = 1.4;
 
-/// `color` lit by the hunt's sweep at `position` (0 at the left edge, 1 at the right): full
-/// brightness under the band, dimmed elsewhere, so the mark and the word move as one.
 fn hunt_glow(color: Color32, time: f64, position: f32) -> Color32 {
-    // The band starts and ends off the edges, so every column gets its full rise and fall.
     let band = (time / HUNT_SWEEP_SECONDS).fract() as f32 * 1.8 - 0.4;
     let light = (1.0 - (position - band).abs() / 0.4).clamp(0.0, 1.0);
     let level = 0.3 + 0.7 * light;
@@ -2136,7 +2021,6 @@ fn hunt_glow(color: Color32, time: f64, position: f32) -> Color32 {
     Color32::from_rgb(scale(color.r()), scale(color.g()), scale(color.b()))
 }
 
-/// The word "hunting", each letter lit by the same sweep as the shard beside it.
 fn hunting_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, time: f64) {
     let mut job = egui::text::LayoutJob::default();
     let letters = text.chars().count().max(2) - 1;
@@ -2165,10 +2049,6 @@ fn draw_shard(
     let column = row * 1.01;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(column * 7.0, height), egui::Sense::click());
-    // Every edge lands on a whole pixel. Edges between pixels were smoothed into grey, and at
-    // the nav bar's size a whole pixel of gap took a quarter of every column, and the mark read
-    // as a few thin scratches. Columns under six pixels drop the gap and draw solid; wider
-    // ones keep at least a whole pixel of it. tools/New-BlackshardIcon.ps1 uses the same rule.
     let pixels_per_point = ui.pixels_per_point();
     let gap = if column * pixels_per_point < 6.0 {
         0.0
@@ -2188,8 +2068,6 @@ fn draw_shard(
     response
 }
 
-/// A button drawn as a hairline box around its label. The box is quiet until hovered, when it
-/// takes the label's colour; keyboard focus turns it yellow, the colour of "you are here".
 fn action_button(ui: &mut egui::Ui, label: &str, color: Color32, enabled: bool) -> egui::Response {
     let text_color = if enabled { color } else { MUTED };
     let galley = egui::WidgetText::from(RichText::new(label).size(14.0).color(text_color))
@@ -2239,7 +2117,6 @@ fn action_button(ui: &mut egui::Ui, label: &str, color: Color32, enabled: bool) 
     }
 }
 
-/// A short status, led by one bar of the shard mark in the status colour.
 fn status_mark(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     let galley = egui::WidgetText::from(bold(label).size(13.0).color(color)).into_galley(
         ui,
@@ -2268,7 +2145,6 @@ fn status_mark(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response
     response
 }
 
-/// A message across the page, marked by a bar in its colour rather than boxed.
 fn banner(ui: &mut egui::Ui, color: Color32, message: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 22.0), egui::Sense::hover());
@@ -2295,7 +2171,6 @@ fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.add_space(4.0);
 }
 
-/// One block of a page. The site separates things with space and hairlines, never boxes.
 fn section<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.add_space(18.0);
     let top = ui.cursor().top();
@@ -2315,7 +2190,6 @@ fn section<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) 
         .inner
 }
 
-/// One line of the status page's tally: the number in bold, then what it counts.
 fn fact(ui: &mut egui::Ui, value: u64, words: &str, color: Color32) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -2328,7 +2202,6 @@ fn fact(ui: &mut egui::Ui, value: u64, words: &str, color: Color32) -> egui::Res
         9.0,
         egui::TextFormat::simple(FontId::new(14.0, FontFamily::Proportional), MUTED),
     );
-    // Never broken inside: a count that does not fit moves to the next line whole.
     ui.add(egui::Label::new(job).extend())
 }
 
@@ -2342,15 +2215,12 @@ fn health_row(ui: &mut egui::Ui, label: &str, value: (String, Color32)) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).color(MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Truncated, with the whole value on hover: a long reason laid out right to left
-            // would otherwise grow leftwards out of its column.
             ui.add(egui::Label::new(RichText::new(&value.0).color(value.1)).truncate())
                 .on_hover_text(&value.0);
         });
     });
 }
 
-/// Events under the day they happened on, in the order given.
 fn activity_list<'a>(ui: &mut egui::Ui, events: impl IntoIterator<Item = &'a SecurityEvent>) {
     let today = Local::now().date_naive();
     let mut shown_day = None;
@@ -2375,8 +2245,6 @@ fn activity_list<'a>(ui: &mut egui::Ui, events: impl IntoIterator<Item = &'a Sec
     }
 }
 
-/// One event: the time in its own column, then what happened, and underneath, what it was
-/// about. The machine-readable details (process ids, command lines) are there on hover.
 fn activity_row(ui: &mut egui::Ui, event: &SecurityEvent) {
     let (kind, color) = event_kind_label(&event.kind);
     let blocked = event
@@ -2494,7 +2362,6 @@ fn empty_state(ui: &mut egui::Ui, message: &str) {
     ui.add_space(10.0);
 }
 
-/// 12402 as "12,402".
 fn group_digits(value: u64) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
@@ -2529,8 +2396,6 @@ fn overall_health(runtime: &UiRuntimeState) -> (String, String, Color32) {
         (ProtectionStatus::Active, DriverStatus::Connected) => {
             ("you're protected".to_owned(), String::new(), PROTECTED)
         }
-        // Real protection, narrower than the kernel tier. The scope is stated rather than rounded
-        // up, so nobody believes they have file system coverage they do not have.
         (ProtectionStatus::Active, DriverStatus::NotRequired) => (
             "you're protected".to_owned(),
             "scripts and macros are checked through AMSI as they run, and scans and quarantine work. installing the signed driver adds checks on every file."
@@ -2616,15 +2481,12 @@ fn certification_label(status: &CertificationStatus) -> (String, Color32) {
     }
 }
 
-/// How long after its last poll the notification helper counts as gone. It polls every 2 s.
 const NOTIFICATION_AGENT_STALE_SECONDS: i64 = 20;
 
 fn notification_agent_running(seen_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     seen_at.is_some_and(|seen| (now - seen).num_seconds() < NOTIFICATION_AGENT_STALE_SECONDS)
 }
 
-/// Whether a threat stopped while this window is closed would still pop up a warning. A program
-/// that ends the helper, or keeps it from starting, shows up here instead of going unnoticed.
 fn notification_label(
     enabled: bool,
     seen_at: Option<DateTime<Utc>>,
@@ -2639,8 +2501,6 @@ fn notification_label(
     }
 }
 
-/// Starts the notification helper (the service program, in its `--notification-agent` mode)
-/// without a console window. A copy already running keeps its place and the new one exits.
 pub fn start_notification_agent() -> std::io::Result<()> {
     let helper = std::env::current_exe()?.with_file_name("blackshard-service.exe");
     let mut command = std::process::Command::new(helper);
@@ -2658,7 +2518,6 @@ pub fn start_notification_agent() -> std::io::Result<()> {
     command.spawn().map(|_| ())
 }
 
-/// The ClamAV signature database, which the service downloads and loads on its own schedule.
 fn clamav_label(daily_version: Option<&str>) -> (String, Color32) {
     match daily_version {
         Some(version) => (format!("loaded, daily {version}"), OK),
@@ -2666,8 +2525,6 @@ fn clamav_label(daily_version: Option<&str>) -> (String, Color32) {
     }
 }
 
-/// blackshard's own rules. The ones built into the program are the normal state until a build
-/// ships with a signed update channel, so they are not a warning.
 fn definition_label(status: &DefinitionStatus) -> (String, Color32) {
     match status {
         DefinitionStatus::BuiltInOnly { version } => (
@@ -2708,7 +2565,6 @@ fn definition_label(status: &DefinitionStatus) -> (String, Color32) {
     }
 }
 
-/// The line under "hunting" on the status page: what is being hunted and how far it has got.
 fn hunt_detail(progress: &ScanProgressView) -> String {
     let plural = |count: u64, one: &'static str, many: &'static str| {
         format!(
@@ -2795,12 +2651,8 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Set when Ctrl+Alt+Shift+T is pressed anywhere on the desktop.
 static GLOBAL_TURBO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Registers Ctrl+Alt+Shift+T with Windows, once, so turbo works when a full-screen locker or a
-/// flood of windows keeps blackshard's own window, and its Ctrl+Shift+T, out of reach. The key is
-/// delivered to a thread of its own, which wakes the UI.
 fn start_global_turbo_hotkey(ctx: &egui::Context) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -2854,7 +2706,6 @@ fn start_global_turbo_hotkey(ctx: &egui::Context) {
     });
 }
 
-/// The turbo hunt's repairs as a sentence for the notice: the first few by name.
 fn repairs_summary(repairs: &[String]) -> String {
     if repairs.is_empty() {
         return String::new();
@@ -2876,8 +2727,6 @@ fn repairs_summary(repairs: &[String]) -> String {
     )
 }
 
-/// Repaints every window, wiping whatever malware drew straight onto the screen, and reapplies
-/// the wallpaper the hunt put back. Runs here because the service cannot reach the desktop.
 fn refresh_desktop(wallpaper: bool) {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     #[link(name = "user32")]
@@ -2959,11 +2808,8 @@ mod tests {
     fn a_frozen_or_restored_machine_is_noticed_and_a_normal_second_is_not() {
         assert!(!machine_was_frozen(1.0, 1.0));
         assert!(!machine_was_frozen(0.15, 0.2));
-        // Frames stopped while the VM was saved for a checkpoint.
         assert!(machine_was_frozen(9.0, 9.0));
-        // A live checkpoint: frames kept coming, then the clock was put forward 0.38 s.
         assert!(machine_was_frozen(0.5, 0.88));
-        // Put back from a checkpoint: the wall clock is corrected past the process's clock.
         assert!(machine_was_frozen(0.5, 3_600.0));
         assert!(machine_was_frozen(0.5, -60.0));
     }
@@ -2972,10 +2818,15 @@ mod tests {
     fn the_icon_script_draws_the_same_shard_as_the_app() {
         let script = include_str!("../tools/New-BlackshardIcon.ps1");
         let table = script
-            .split("# shard-bars-begin")
-            .nth(1)
-            .and_then(|rest| rest.split("# shard-bars-end").next())
-            .expect("the icon script marks its bar table");
+            .split_once("$bars = @(")
+            .and_then(|(_, rest)| {
+                rest.split_once(
+                    "
+)",
+                )
+            })
+            .map(|(table, _)| table)
+            .expect("the icon script holds its bar table");
         let bars: Vec<(u8, u8, u8)> = table
             .lines()
             .filter_map(|line| {
@@ -3012,13 +2863,11 @@ mod tests {
 
     #[test]
     fn the_hunt_sweep_lights_one_part_of_the_mark_and_never_blacks_out_the_rest() {
-        // Partway through a sweep the band sits left of centre.
         let time = HUNT_SWEEP_SECONDS * 0.4;
         let lit = hunt_glow(SIGNAL, time, 0.3);
         let unlit = hunt_glow(SIGNAL, time, 1.0);
         assert!(lit.r() > 240, "{lit:?}");
         assert!(unlit.r() < lit.r() && unlit.r() >= 76);
-        // A moment later the band has moved right.
         assert!(hunt_glow(SIGNAL, time + 0.5, 1.0).r() > unlit.r());
     }
 
@@ -3080,7 +2929,6 @@ mod tests {
         assert_eq!(headline, "you're protected");
         assert_eq!(colour, PROTECTED);
 
-        // The scope has to be stated, not rounded up to full file system coverage.
         assert!(detail.contains("AMSI"), "{detail}");
         assert!(detail.contains("signed driver"), "{detail}");
     }

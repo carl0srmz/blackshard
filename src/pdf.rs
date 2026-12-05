@@ -1,42 +1,25 @@
-//! PDF documents: their objects, and their streams decoded as a reader decodes them, so that each
-//! stream, each embedded file and each script can be scanned as a file of its own (see
-//! `archive::inspect_pdf`), as ClamAV scans what it extracts from a PDF (libclamav/pdf.c).
-//!
-//! What it reads is hostile as a rule. Objects are found in one pass over the file, values are
-//! read to a bounded depth and size, and every decoder writes at most the room it is given.
-
 use memchr::memmem;
 use std::io::Read;
 
-/// The deepest arrays and dictionaries are read inside one another.
 const MAX_NESTING: usize = 32;
-/// The most entries one array or dictionary is read to.
 const MAX_ITEMS: usize = 4096;
-/// The most objects an object stream is read for.
 const MAX_STREAM_OBJECTS: usize = 4096;
 
-/// A value as a PDF writes it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    /// `/Name`, its `#xx` escapes decoded.
     Name(Vec<u8>),
     Integer(i64),
-    /// A literal or hexadecimal string, decoded.
     String(Vec<u8>),
     Array(Vec<Value>),
     Dictionary(Dictionary),
-    /// `12 0 R`.
     Reference(u32),
-    /// A real number, `true`, `false`, `null`, or a keyword out of place.
     Other,
 }
 
-/// A dictionary's entries, in the order written.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Dictionary(pub Vec<(Vec<u8>, Value)>);
 
 impl Dictionary {
-    /// The value of `key`, the first if it is written more than once.
     pub fn get(&self, key: &[u8]) -> Option<&Value> {
         self.0
             .iter()
@@ -44,7 +27,6 @@ impl Dictionary {
             .map(|(_, value)| value)
     }
 
-    /// Whether `key` names `name`: `/Type /Catalog`.
     pub fn is(&self, key: &[u8], name: &[u8]) -> bool {
         matches!(self.get(key), Some(Value::Name(value)) if value == name)
     }
@@ -59,7 +41,6 @@ impl Value {
     }
 }
 
-/// An indirect object: `12 0 obj ... endobj`, and its stream's raw bytes if it has one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object<'a> {
     pub number: u32,
@@ -88,7 +69,6 @@ fn is_regular(byte: u8) -> bool {
     !is_space(byte) && !is_delimiter(byte)
 }
 
-/// Reads values from PDF syntax.
 struct Lexer<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -119,7 +99,6 @@ impl<'a> Lexer<'a> {
         &self.bytes[start..self.at]
     }
 
-    /// The value here, or `None` at the end, at a closing delimiter, or past [`MAX_NESTING`].
     fn value(&mut self, depth: usize) -> Option<Value> {
         self.skip_space();
         let byte = *self.bytes.get(self.at)?;
@@ -154,7 +133,6 @@ impl<'a> Lexer<'a> {
                                 entries.push((key, value));
                             }
                         }
-                        // Something that is no key: skipped, as readers skip it.
                         Some(_) => {
                             let before = self.at;
                             if self.value(depth + 1).is_none() || self.at == before {
@@ -209,7 +187,6 @@ impl<'a> Lexer<'a> {
                 let Some(integer) = parse_integer(token) else {
                     return Some(Value::Other);
                 };
-                // `12 0 R` is a reference.
                 let saved = self.at;
                 self.skip_space();
                 let generation = self.regular_run();
@@ -233,8 +210,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// A `(literal string)`, after its opening parenthesis: nested parentheses balance, and
-    /// backslash escapes are decoded.
     fn literal_string(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut depth = 0usize;
@@ -275,7 +250,6 @@ impl<'a> Lexer<'a> {
                             }
                             out.push(value as u8);
                         }
-                        // A line continued.
                         b'\r' => {
                             if self.bytes.get(self.at) == Some(&b'\n') {
                                 self.at += 1;
@@ -291,7 +265,6 @@ impl<'a> Lexer<'a> {
         out
     }
 
-    /// A `<hex string>`, after its opening bracket.
     fn hex_string(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut high: Option<u8> = None;
@@ -343,7 +316,6 @@ fn parse_integer(token: &[u8]) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// A name's `#xx` escapes decoded: `/Java#53cript` is `/JavaScript`.
 fn decode_name(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut at = 0;
@@ -364,9 +336,6 @@ fn decode_name(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The indirect objects of a PDF, in the order they are written, each found by its `12 0 obj`
-/// header wherever it is: a reader that rebuilds a broken cross-reference table finds them so,
-/// and malware relies on it.
 pub fn objects(bytes: &[u8]) -> Objects<'_> {
     Objects {
         bytes,
@@ -379,19 +348,13 @@ pub fn objects(bytes: &[u8]) -> Objects<'_> {
     }
 }
 
-/// See [`objects`].
 pub struct Objects<'a> {
     bytes: &'a [u8],
     finder: memmem::Finder<'static>,
     end_finder: memmem::Finder<'static>,
     search: usize,
-    /// Where the next `endobj` at or past the last header begins, the end if there is none: a
-    /// file of headers and no `endobj` would otherwise be searched to its end for each.
     next_end: Option<usize>,
-    /// Bytes read for values so far.
     read: usize,
-    /// Whether reading stopped short of the end: headers written inside values, each followed
-    /// by a value that runs on, would otherwise cost time growing with the square of the size.
     pub gave_up: bool,
 }
 
@@ -430,8 +393,6 @@ impl<'a> Iterator for Objects<'a> {
                     stream: Some(&bytes[start..end]),
                 });
             }
-            // The next object is looked for past this one's `endobj`, or its value if that
-            // ends first: a string left open must not hide the objects after it.
             let end_at = match self.next_end {
                 Some(end_at) if end_at >= at => end_at,
                 _ => {
@@ -455,7 +416,6 @@ impl<'a> Iterator for Objects<'a> {
     }
 }
 
-/// The object number of the `N G obj` header whose `obj` is at `at`.
 fn object_header(bytes: &[u8], at: usize) -> Option<u32> {
     if bytes.get(at + 3).is_some_and(|&next| is_regular(next)) {
         return None;
@@ -489,8 +449,6 @@ fn object_header(bytes: &[u8], at: usize) -> Option<u32> {
     u32::try_from(parse_integer(number)?).ok()
 }
 
-/// Where a stream starting at `start` ends: after its `/Length` if `endstream` follows there,
-/// as readers check, or else before the next `endstream`.
 fn stream_end(bytes: &[u8], start: usize, dictionary: Option<&Dictionary>) -> usize {
     if let Some(Value::Integer(length)) =
         dictionary.and_then(|dictionary| dictionary.get(b"Length"))
@@ -524,8 +482,6 @@ fn stream_end(bytes: &[u8], start: usize, dictionary: Option<&Dictionary>) -> us
     }
 }
 
-/// The objects an object stream (`/Type /ObjStm`) holds, read from its decoded bytes, each no
-/// further than where the next begins.
 pub fn stream_objects<'a>(dictionary: &Dictionary, decoded: &'a [u8]) -> Vec<Object<'a>> {
     let (Some(Value::Integer(count)), Some(Value::Integer(first))) =
         (dictionary.get(b"N"), dictionary.get(b"First"))
@@ -554,7 +510,6 @@ pub fn stream_objects<'a>(dictionary: &Dictionary, decoded: &'a [u8]) -> Vec<Obj
             places.push((number, at));
         }
     }
-    // Each place is read once, so that offsets written over and over cost no more than one.
     places.sort_unstable_by_key(|&(_, at)| at);
     places.dedup_by_key(|&mut (_, at)| at);
     let starts: Vec<usize> = places.iter().map(|&(_, at)| at).collect();
@@ -578,16 +533,12 @@ pub fn stream_objects<'a>(dictionary: &Dictionary, decoded: &'a [u8]) -> Vec<Obj
         .collect()
 }
 
-/// What decoding a stream came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decoded {
-    /// Every filter undone, or as many as can be (an image's own compression is left).
     Bytes(Vec<u8>),
-    /// It decodes to more than the room given, or more than its ratio allows.
     TooLarge,
 }
 
-/// The filters of a stream, in the order they are undone.
 pub fn filters(dictionary: &Dictionary) -> Vec<Vec<u8>> {
     match dictionary.get(b"Filter") {
         Some(Value::Name(name)) => vec![name.clone()],
@@ -602,11 +553,6 @@ pub fn filters(dictionary: &Dictionary) -> Vec<Vec<u8>> {
     }
 }
 
-/// `raw` with the stream's filters undone, to at most `room` bytes, and to no more than
-/// `max_ratio` times its own size past the first megabyte. A filter that is an image's own
-/// compression (`DCTDecode`, `JPXDecode`, fax, JBIG2) stays, as readers hand such data to an
-/// image decoder; so does an unknown one, and a corrupt stream yields what decoded before the
-/// error, as readers show it.
 pub fn decode(filters: &[Vec<u8>], raw: &[u8], room: usize, max_ratio: u64) -> Decoded {
     let ceiling = room.min(
         usize::try_from((raw.len() as u64).saturating_mul(max_ratio))
@@ -634,14 +580,12 @@ pub fn decode(filters: &[Vec<u8>], raw: &[u8], room: usize, max_ratio: u64) -> D
     Decoded::Bytes(data)
 }
 
-/// Zlib data inflated, or raw deflate data if it has no zlib header; `None` past `ceiling`.
 fn inflate(data: &[u8], ceiling: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let limit = ceiling as u64 + 1;
     let zlib = data.len() >= 2
         && (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 == 0
         && data[0] & 0x0f == 8;
-    // What inflated before an error is kept.
     let _ = if zlib {
         flate2::read::ZlibDecoder::new(data)
             .take(limit)
@@ -658,7 +602,6 @@ fn ascii_hex(data: &[u8]) -> Vec<u8> {
     Lexer { bytes: data, at: 0 }.hex_string()
 }
 
-/// ASCII base-85; `None` past `ceiling`, which `z`, four zero bytes, reaches four times as fast.
 fn ascii85(data: &[u8], ceiling: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 5 * 4);
     let mut group = 0u64;
@@ -685,7 +628,6 @@ fn ascii85(data: &[u8], ceiling: usize) -> Option<Vec<u8>> {
             _ => {}
         }
     }
-    // A last group of n characters is n - 1 bytes, padded with `u`.
     if count > 1 {
         for _ in count..5 {
             group = group * 85 + 84;
@@ -695,11 +637,8 @@ fn ascii85(data: &[u8], ceiling: usize) -> Option<Vec<u8>> {
     (out.len() <= ceiling).then_some(out)
 }
 
-/// LZW as PDF has it: codes from 9 to 12 bits, 256 clearing the table and 257 ending the data,
-/// the code width growing one code early.
 fn lzw(data: &[u8], ceiling: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    // Each entry: the entry it extends, and its last byte.
     let mut table: Vec<(u16, u8)> = Vec::with_capacity(4096);
     let reset = |table: &mut Vec<(u16, u8)>| {
         table.clear();
@@ -752,7 +691,6 @@ fn lzw(data: &[u8], ceiling: usize) -> Option<Vec<u8>> {
                     }
                 }
             } else if usize::from(code) == table.len() {
-                // The code being defined: the previous string and its own first byte.
                 let previous = previous?;
                 let first = emit(previous, &table, &mut out)?;
                 out.push(first);
@@ -802,11 +740,6 @@ fn run_length(data: &[u8], ceiling: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Whether the document is encrypted: its strings and streams then decode to nothing readable
-/// without its key. Told by the trailer a reader takes, the one the last `startxref` points to
-/// (a table's, or a cross-reference stream's dictionary), or for a file whose pointer is broken,
-/// the last one written: the word `/Encrypt` in a comment, a string or a stream decides nothing,
-/// or writing it would be enough to keep a document's streams from being read.
 pub fn is_encrypted(bytes: &[u8]) -> bool {
     let pointed = memmem::rfind(bytes, b"startxref").and_then(|at| {
         let mut lexer = Lexer {
@@ -826,8 +759,6 @@ pub fn is_encrypted(bytes: &[u8]) -> bool {
     trailer.is_some_and(|trailer| trailer.get(b"Encrypt").is_some())
 }
 
-/// The trailer of the cross-reference section at `offset`: a table's, after it, or a
-/// cross-reference stream's own dictionary.
 fn trailer_at(bytes: &[u8], offset: usize) -> Option<Dictionary> {
     let mut lexer = Lexer { bytes, at: offset };
     lexer.skip_space();
@@ -841,8 +772,6 @@ fn trailer_at(bytes: &[u8], offset: usize) -> Option<Dictionary> {
     dictionary_at(bytes, header + b"obj".len()).filter(|dictionary| dictionary.is(b"Type", b"XRef"))
 }
 
-/// The last trailer written, for a file whose cross-reference pointer leads nowhere: the last
-/// `trailer` dictionary, or failing one, the last cross-reference stream's.
 fn last_trailer(bytes: &[u8]) -> Option<Dictionary> {
     if let Some(at) = memmem::rfind(bytes, b"trailer") {
         return dictionary_at(bytes, at + b"trailer".len());
@@ -863,7 +792,6 @@ fn dictionary_at(bytes: &[u8], at: usize) -> Option<Dictionary> {
     }
 }
 
-/// The scripts a dictionary holds as strings: `/JS (...)` in an action, at any depth.
 pub fn scripts(value: &Value, out: &mut Vec<Vec<u8>>, depth: usize) {
     if depth > MAX_NESTING || out.len() >= MAX_ITEMS {
         return;
@@ -886,34 +814,19 @@ pub fn scripts(value: &Value, out: &mut Vec<Vec<u8>>, depth: usize) {
     }
 }
 
-/// The most objects [`activity`] reads, and the most it decodes of object streams, in one and in
-/// all.
 const MAX_ACTIVITY_OBJECTS: usize = 100_000;
 const MAX_OBJECT_STREAM_BYTES: usize = 4 << 20;
 const MAX_OBJECT_STREAMS_BYTES: usize = 16 << 20;
 
-/// What a PDF does by itself, read from its objects as a reader resolves them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Activity {
-    /// Objects read, in the file and in its object streams.
     pub objects: usize,
-    /// A JavaScript action, anywhere.
     pub javascript: bool,
-    /// A JavaScript action run without the reader doing anything: on opening the document, as a
-    /// document-level script, on opening or closing a page or an annotation's page becoming
-    /// visible, or on closing, saving or printing the document. A form field's scripts, run as
-    /// its value is typed, formatted, checked or calculated, are not: every fillable form has
-    /// them.
     pub automatic_javascript: bool,
-    /// Whether the document has an opening action and each one was read to its end: every
-    /// object it leads to was found. Otherwise what it does is not known from the objects.
     pub opening_known: bool,
-    /// An action that launches a program or opens a file.
     pub launch: bool,
 }
 
-/// See [`Activity`]. An object written more than once (as incremental updates write it) is
-/// taken as each of its versions, so that the one a reader picks cannot hide.
 pub fn activity(bytes: &[u8]) -> Activity {
     let mut reader = ActivityReader::default();
     let mut count = 0usize;
@@ -943,30 +856,19 @@ pub fn activity(bytes: &[u8]) -> Activity {
     reader.finish(count)
 }
 
-/// The keys of an additional-actions dictionary (`/AA`) that run by themselves: a document's on
-/// closing, saving and printing it, a page's on opening and closing it, and an annotation's as
-/// its page opens, closes or is seen. (`/O` is no annotation's key, and is taken for a page
-/// written without its type.)
 const DOCUMENT_TRIGGERS: &[&[u8]] = &[b"WC", b"WS", b"DS", b"WP", b"DP"];
 const PAGE_TRIGGERS: &[&[u8]] = &[b"O", b"C"];
 const ANNOTATION_TRIGGERS: &[&[u8]] = &[b"O", b"PO", b"PC", b"PV", b"PI"];
 const TRIGGERS: &[&[u8]] = &[
     b"WC", b"WS", b"DS", b"WP", b"DP", b"O", b"C", b"PO", b"PC", b"PV", b"PI",
 ];
-/// The most opening actions, document-level script trees and additional actions followed.
 const MAX_ACTIONS: usize = 1 << 16;
 
-/// What [`activity`] keeps of each object as it reads them, to resolve at the end: little more
-/// than how actions lead to one another.
 #[derive(Default)]
 struct ActivityReader {
     defined: std::collections::HashSet<u32>,
-    /// Objects that hold a JavaScript action where an action leads.
     direct: Vec<u32>,
-    /// For each object, the objects whose actions lead to it.
     pointed_from: std::collections::HashMap<u32, Vec<u32>>,
-    /// The entries of objects that may be additional-actions dictionaries, those that run by
-    /// themselves.
     triggers: std::collections::HashMap<u32, Vec<(Vec<u8>, Value)>>,
     openings: Vec<Value>,
     document_scripts: Vec<Value>,
@@ -996,7 +898,6 @@ impl ActivityReader {
                 self.triggers.entry(number).or_default().extend(entries);
             }
         }
-        // Every dictionary in it.
         let mut stack = vec![(value, 0usize)];
         while let Some((value, depth)) = stack.pop() {
             if depth > MAX_NESTING {
@@ -1040,9 +941,6 @@ impl ActivityReader {
     fn finish(self, objects: usize) -> Activity {
         use std::collections::HashSet;
 
-        // The objects a script is reached from: those holding a JavaScript action, then those
-        // pointing at them as the next action or as a name tree's entries. And those leading
-        // to an object that is not there.
         let mut runs: HashSet<u32> = self.direct.iter().copied().collect();
         let mut pending: Vec<u32> = runs.iter().copied().collect();
         let mut dangling: HashSet<u32> = HashSet::new();
@@ -1061,7 +959,6 @@ impl ActivityReader {
                 }
             }
         }
-        // Whether an action runs a script, and whether everything it leads to was found.
         let follow = |value: &Value| {
             let mut targets = Vec::new();
             let direct = reaches_script(value, 0, &mut targets);
@@ -1114,8 +1011,6 @@ impl ActivityReader {
     }
 }
 
-/// Whether `value` is, or leads to, a JavaScript action through the actions that follow one
-/// another and the entries of a name tree; the objects it leads to are added to `targets`.
 fn reaches_script(value: &Value, depth: usize, targets: &mut Vec<u32>) -> bool {
     if depth > MAX_NESTING {
         return false;
@@ -1148,8 +1043,6 @@ fn reaches_script(value: &Value, depth: usize, targets: &mut Vec<u32>) -> bool {
     }
 }
 
-/// `value` with its strings emptied: what an action does is in its names and structure, and a
-/// hostile file's strings are as large as the file.
 fn without_strings(value: &Value) -> Value {
     match value {
         Value::String(_) => Value::String(Vec::new()),
@@ -1200,7 +1093,6 @@ mod tests {
     #[test]
     fn nesting_past_the_limit_is_not_read() {
         let deep = [b"[".repeat(10_000), b"]".repeat(10_000)].concat();
-        // No stack overflow, and the deepest arrays are left out.
         let Value::Array(items) = parse(&deep) else {
             panic!("an array");
         };
@@ -1256,7 +1148,6 @@ mod tests {
             ),
             Decoded::Bytes(b"abcxxx".to_vec())
         );
-        // An image's own compression is left for an image decoder.
         assert_eq!(
             decode(&[b"DCTDecode".to_vec()], b"\xff\xd8jpeg", 64, 200),
             Decoded::Bytes(b"\xff\xd8jpeg".to_vec())
@@ -1265,7 +1156,6 @@ mod tests {
 
     #[test]
     fn lzw_is_decoded_as_pdf_writes_it() {
-        // The example of the PDF reference (7.4.4.2): 45 45 45 45 45 65 45 45 45 66.
         let encoded = [0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01];
         assert_eq!(
             decode(&[b"LZWDecode".to_vec()], &encoded, 64, 200),
@@ -1280,7 +1170,6 @@ mod tests {
         encoder.write_all(&vec![0u8; 8 << 20]).unwrap();
         let bomb = encoder.finish().unwrap();
         let flate = [b"FlateDecode".to_vec()];
-        // Past its ratio, or past the room given.
         assert_eq!(decode(&flate, &bomb, 64 << 20, 200), Decoded::TooLarge);
         assert_eq!(decode(&flate, &bomb, 1 << 20, 100_000), Decoded::TooLarge);
         assert!(matches!(
@@ -1304,7 +1193,6 @@ mod tests {
 
     #[test]
     fn encryption_is_told_by_the_trailer_a_reader_takes() {
-        // The word in a comment, a string and a stream, by a trailer without it.
         let with_trailer = |section: &str| {
             let mut pdf = String::from(
                 "%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n% /Encrypt 9 0 R\n\
@@ -1326,7 +1214,6 @@ mod tests {
         assert!(is_encrypted(&table(
             "<< /Root 1 0 R /Size 3 /Encrypt 5 0 R >>"
         )));
-        // A cross-reference stream's dictionary is the trailer.
         let stream = |entries: &str| {
             with_trailer(&format!(
                 "3 0 obj << /Type /XRef /Size 4 /W [1 2 1] {entries} /Length 0 >> stream\n\nendstream\nendobj"
@@ -1334,7 +1221,6 @@ mod tests {
         };
         assert!(!is_encrypted(&stream("/Root 1 0 R")));
         assert!(is_encrypted(&stream("/Root 1 0 R /Encrypt 5 0 R")));
-        // A pointer that leads nowhere: the last trailer written decides.
         let broken = b"%PDF-1.4\n1 0 obj << >> endobj\ntrailer << /Encrypt 5 0 R >>\nstartxref\n99999\n%%EOF";
         assert!(is_encrypted(broken));
     }
@@ -1376,7 +1262,6 @@ mod tests {
     fn scripts_run_by_opening_the_document_or_a_page_are_automatic() {
         let script = "<< /S /JavaScript /JS (app.alert\\(1\\)) >>";
         for objects in [
-            // Opening the document, directly and after another action.
             vec!["<< /Type /Catalog /OpenAction 2 0 R >>", script],
             vec![
                 "<< /Type /Catalog /OpenAction << /S /GoTo /D [3 0 R /Fit] /Next [4 0 R] >> >>",
@@ -1384,21 +1269,18 @@ mod tests {
                 "<< /Type /Page /Parent 2 0 R >>",
                 script,
             ],
-            // A document-level script, in a name tree.
             vec![
                 "<< /Type /Catalog /Names << /JavaScript 2 0 R >> >>",
                 "<< /Kids [3 0 R] >>",
                 "<< /Names [(init) 4 0 R] >>",
                 script,
             ],
-            // Closing the document, opening a page, a page becoming visible to an annotation.
             vec!["<< /Type /Catalog /AA << /WC 2 0 R >> >>", script],
             vec!["<< /Type /Page /AA 2 0 R >>", "<< /O 3 0 R >>", script],
             vec![
                 "<< /Type /Annot /Subtype /Widget /AA << /PV 2 0 R >> >>",
                 script,
             ],
-            // An object written twice: the version a reader picks is not known.
             vec![
                 "<< /Type /Catalog /OpenAction 2 0 R >>",
                 script,
@@ -1421,15 +1303,12 @@ mod tests {
              /AA << /K 3 0 R /F << /S /JavaScript /JS (AFNumber_Format\\(2, 0, 0, 0, \"$\", true\\);) >> \
              /C << /S /JavaScript /JS (AFSimple_Calculate\\(\"SUM\", new Array \\(\"A\", \"B\"\\)\\);) >> >> >>",
             "<< /S /JavaScript /JS (AFNumber_Keystroke\\(2, 0, 0, 0, \"$\", true\\);) >>",
-            // A button's script, run when it is clicked.
             "<< /FT /Btn /T (Print) /A << /S /JavaScript /JS (this.print\\(\\);) >> >>",
-            // Opening on the first page, a destination and no action.
             "<< /OpenAction [6 0 R /Fit] >>",
             "<< /Type /Page /Parent 7 0 R >>",
         ]);
         assert!(found.javascript && !found.automatic_javascript, "{found:?}");
         assert!(found.opening_known && !found.launch);
-        // An opening action leading where nothing is found, or none at all, tells nothing.
         for objects in [
             vec!["<< /Type /Catalog /OpenAction 9 0 R >>"],
             vec!["<< /Type /Catalog /OpenAction << /S /GoTo /Next 9 0 R >> >>"],

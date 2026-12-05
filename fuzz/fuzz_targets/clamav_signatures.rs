@@ -3,9 +3,6 @@
 use blackshard::clamdb::pattern::{PatternSet, PatternStats};
 use libfuzzer_sys::fuzz_target;
 
-// Signature lines (`.ndb` and `.ldb`), then a zero byte, then the text they are matched against.
-// The databases come from a signed feed, but a parser of hundreds of thousands of lines written
-// by other people should still survive anything, and so should the matcher run over any file.
 fuzz_target!(|data: &[u8]| {
     let split = data.iter().position(|byte| *byte == 0).unwrap_or(data.len());
     let (lines, text) = data.split_at(split);

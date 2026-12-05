@@ -12,20 +12,12 @@ use std::thread::{self, JoinHandle};
 use uuid::Uuid;
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
-/// Version 2 carries chunks as base64 strings. Version 1 sent them as JSON arrays of numbers,
-/// which inflated a script about 3.5 times and pushed anything over ~1.1 MB past the frame limit,
-/// where the provider treated the failed send as a clean result.
 pub const AMSI_IPC_PROTOCOL_VERSION: u32 = 2;
-/// The application name blackshard's own service passes to `AmsiInitialize`. Content the service
-/// scans through the system AMSI reaches blackshard's provider too; the provider recognises this
-/// name and does not send the content back, which would be a second scan that also convicts
-/// on-disk content on rules meant only for code about to run.
 pub const SERVICE_AMSI_APP_NAME: &str = "Blackshard.Service";
 pub const PIPE_NAME: &str = r"\\.\pipe\BlackshardProtection-v1";
 pub const AMSI_PIPE_NAME: &str = r"\\.\pipe\BlackshardAmsi-v1";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_AMSI_CONTENT_BYTES: usize = 4 * 1024 * 1024;
-// Base64 grows content by 4/3; the headroom covers chunk quoting and escaped metadata.
 const MAX_AMSI_REQUEST_BYTES: usize = MAX_AMSI_CONTENT_BYTES.div_ceil(3) * 4 + 64 * 1024;
 const MAX_AMSI_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_AMSI_CHUNKS: usize = MAX_AMSI_CONTENT_BYTES / MAX_AMSI_CHUNK_BYTES;
@@ -36,14 +28,10 @@ const MAX_ACTIVITY_RESULTS: usize = 200;
 const MAX_SCAN_FINDINGS: usize = 128;
 const MAX_WIRE_PATH_CHARS: usize = 768;
 const MAX_WIRE_TEXT_CHARS: usize = 512;
-/// Written into a detection's details when the driver accepted a block; see `sanitize_event`.
 pub const BLOCK_ACCEPTED_TOKEN: &str = "block_reply_accepted=true";
 
-/// When the notification helper last polled for news, in Unix seconds; 0 before it ever has.
-/// Only a caller the pipe identified as that helper updates it.
 static NOTIFICATION_AGENT_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-/// When the notification helper last polled the service, if it has since the service started.
 pub fn notification_agent_last_seen() -> Option<DateTime<Utc>> {
     match NOTIFICATION_AGENT_SEEN.load(Ordering::Acquire) {
         0 => None,
@@ -179,7 +167,6 @@ fn component_allows_command(component: TrustedClientComponent, command: &RpcComm
                 | GetFreshClamStatus
         ),
         TrustedClientComponent::ElevatedHelper => true,
-        // GetSettings for `notify_on_detection`; the handler clears the exclusions it returns.
         TrustedClientComponent::NotificationAgent => {
             matches!(command, Ping | GetSettings | RecentActivity { .. })
         }
@@ -188,7 +175,6 @@ fn component_allows_command(component: TrustedClientComponent, command: &RpcComm
     }
 }
 
-// One per pipe message and gone right after; boxing the response would only add an allocation.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -231,13 +217,9 @@ enum RpcResponse {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScanRequestKind {
     Quick,
-    /// A quick scan at full speed: every core, no low-resource pauses. For when a threat is
-    /// already loose and finding it now matters more than the machine staying responsive.
     Turbo,
     Full,
-    Custom {
-        roots: Vec<String>,
-    },
+    Custom { roots: Vec<String> },
 }
 
 impl ScanRequestKind {
@@ -310,7 +292,6 @@ pub struct ScanProgressView {
     pub findings: Vec<ScanFindingView>,
     pub elapsed_millis: u64,
     pub failure: Option<String>,
-    /// What a turbo hunt repaired after removing what it found, one line each.
     #[serde(default)]
     pub repairs: Vec<String>,
 }
@@ -363,8 +344,6 @@ impl From<&ScanProgress> for ScanProgressView {
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
             },
-            // Only quick scans and hunts defer their roots, and their views name the kind the
-            // caller asked for instead.
             ScanKind::Deferred(_) => ScanRequestKind::Custom { roots: Vec::new() },
         };
         let phase = match progress.phase {
@@ -469,8 +448,6 @@ fn requires_elevated_admin(command: &RpcCommand) -> bool {
             | RpcCommand::RestoreQuarantine { .. }
             | RpcCommand::DeleteQuarantine { .. }
             | RpcCommand::ClearActivity
-            // Starts a process as SYSTEM to provoke a block; not something every user should be
-            // able to set off in a loop.
             | RpcCommand::RunSelfTest
     )
 }
@@ -492,8 +469,6 @@ impl std::fmt::Display for RpcFailure {
 impl std::error::Error for RpcFailure {}
 
 impl RpcFailure {
-    /// Whether the call failed because the service could not be reached at all, as opposed to
-    /// the service answering with an error.
     pub fn is_service_unavailable(&self) -> bool {
         self.message.starts_with(SERVICE_UNAVAILABLE)
     }
@@ -553,28 +528,12 @@ mod windows_transport {
 
     const IO_TIMEOUT: Duration = Duration::from_secs(3);
     const PIPE_DEFAULT_TIMEOUT_MS: u32 = 3_000;
-    // Non-admin callers get `FILE_GENERIC_READ | FILE_WRITE_DATA` (0x12008b) rather than
-    // `GENERIC_WRITE`. On a pipe, `GENERIC_WRITE` includes `FILE_CREATE_PIPE_INSTANCE`, which would
-    // let any caller add a rogue server instance alongside the real ones; every instance shares
-    // this descriptor, so the owner check in `verify_pipe_owner` could not tell the two apart.
-    //
-    // `OW` grants the pipe's owner, whoever created the first instance, the right to add the rest
-    // of the pool. For the service that is SYSTEM, which already holds `GA` anyway.
     const CLIENT_PIPE_ACCESS: u32 = 0x0012_008b;
     const MANAGEMENT_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008b;;;IU)";
     const AMSI_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008b;;;AU)";
 
-    /// Concurrent AMSI requests the service can serve.
-    ///
-    /// AMSI is the only real-time layer without the minifilter, and a single instance let a burst
-    /// of scripts queue past the client's wait budget, at which point the provider fails open.
-    // ponytail: fixed pool; size it from the core count if scanning ever becomes the bottleneck.
     const AMSI_INSTANCES: usize = 8;
 
-    /// How long an AMSI client may take to send its request, or hold the instance afterwards.
-    ///
-    /// Genuine clients write as soon as they connect, so this only bounds how long an idle or
-    /// hostile connection can keep one of the pool's instances away from everyone else.
     const AMSI_IO_TIMEOUT: Duration = Duration::from_millis(500);
 
     #[derive(Clone)]
@@ -694,8 +653,6 @@ mod windows_transport {
 
         fn instances(self) -> usize {
             match self {
-                // More than one, so a client that holds its connection open (or a busy loop of
-                // them) cannot keep the real UI out.
                 Self::Management => 4,
                 Self::Amsi => AMSI_INSTANCES,
             }
@@ -719,9 +676,6 @@ mod windows_transport {
             let stop = Arc::new(AtomicBool::new(false));
             let mut workers = Vec::new();
 
-            // Instances start one at a time. The first of each endpoint must exist before its
-            // siblings: only the first uses `FILE_FLAG_FIRST_PIPE_INSTANCE`, and a sibling racing
-            // ahead would take the name and make that first create fail.
             for endpoint in [Endpoint::Management, Endpoint::Amsi] {
                 for instance in 0..endpoint.instances() {
                     let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
@@ -774,11 +728,6 @@ mod windows_transport {
         }
     }
 
-    /// Signals every listener to stop and waits for them to exit.
-    ///
-    /// Each instance may be parked in `ConnectNamedPipe`, so each needs its own connection to wake
-    /// it. Pokes repeat until every worker has exited, because an instance that was busy when
-    /// `stop` was set only starts listening again, and so only becomes wakeable, afterwards.
     fn stop_workers(stop: &AtomicBool, workers: Vec<(Endpoint, JoinHandle<()>)>) {
         stop.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -812,9 +761,6 @@ mod windows_transport {
         endpoint: Endpoint,
         first: bool,
     ) {
-        // The instance is created once and reused for every client. Dropping and recreating it
-        // after each request left moments where the pipe name did not exist at all, and any local
-        // user could claim it in that gap.
         let pipe = match create_server_pipe_with_retry(endpoint, first) {
             Ok(pipe) => pipe,
             Err(detail) => {
@@ -826,8 +772,6 @@ mod windows_transport {
 
         let blocking = PIPE_READMODE_BYTE | PIPE_WAIT;
         while !stop.load(Ordering::Acquire) {
-            // The previous client left the handle non-blocking, and in that mode
-            // `ConnectNamedPipe` returns immediately instead of waiting.
             unsafe {
                 SetNamedPipeHandleState(pipe.raw(), &blocking, null(), null());
             }
@@ -840,8 +784,6 @@ mod windows_transport {
                         "local control connection failed: {}",
                         io::Error::last_os_error()
                     );
-                    // A client that connected and left before we noticed leaves the instance in a
-                    // state that only a disconnect clears.
                     unsafe {
                         DisconnectNamedPipe(pipe.raw());
                     }
@@ -926,11 +868,6 @@ mod windows_transport {
         }
     }
 
-    /// Creates an instance, retrying briefly while a previous service process releases the name.
-    ///
-    /// A first instance that still cannot be created after that means another process holds the
-    /// name. That is reported as a startup failure instead of being retried forever, which is what
-    /// used to happen and what left a squatter in control indefinitely.
     fn create_server_pipe_with_retry(
         endpoint: Endpoint,
         first: bool,
@@ -1228,11 +1165,6 @@ mod windows_transport {
         Ok(component)
     }
 
-    /// Whether the installer allowed unsigned components to use the control pipe.
-    ///
-    /// Preview builds ship unsigned, so the installer records that in the service's own registry
-    /// key, which only administrators can write. The same-directory check above still applies,
-    /// and the installation directory is writable by administrators alone.
     fn unsigned_components_allowed() -> bool {
         use windows_sys::Win32::System::Registry::{
             RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
@@ -1351,7 +1283,6 @@ mod windows_transport {
             return Err(invalid("AMSI requests must explicitly finalize the scan"));
         }
         if request.application_name == SERVICE_AMSI_APP_NAME {
-            // The provider already drops these; this guards against an older provider build.
             return Err(invalid(
                 "content blackshard's own service scanned through AMSI is not resubmitted",
             ));
@@ -1379,7 +1310,6 @@ mod windows_transport {
             .try_fold(0usize, |total, chunk| total.checked_add(chunk.len()))
             .filter(|total| *total <= MAX_AMSI_CONTENT_BYTES)
             .ok_or_else(|| invalid("AMSI content exceeds the bounded scan limit"))?;
-        // A pause covers scripts too; turbo or the timer ends it.
         if resources
             .settings
             .read()
@@ -1400,9 +1330,6 @@ mod windows_transport {
         if report.verdict == crate::detection::DetectionVerdict::Malicious
             && amsi_event_allowed(&caller.sid)
         {
-            // A script refused here never touches the minifilter, so this is the only record of
-            // it. The names come from whoever submitted the script, so they are recorded as what
-            // the host reported, not as a file path that would appear verified in toasts.
             let mut event = SecurityEvent::new(EventKind::Detection, "Script blocked by AMSI");
             event.threat_name = report.threat_name.clone();
             event.risk_score = Some(report.risk_score);
@@ -1456,10 +1383,6 @@ mod windows_transport {
                     .map_err(|_| internal("settings lock"))?
                     .clone();
                 if !caller.elevated_admin {
-                    // The exclusions say exactly where blackshard does not look, which is what
-                    // malware running as the user would most like to know. A standard user's UI
-                    // gets an empty list and the marker that it was withheld; saving such
-                    // settings adds to the list rather than replacing it.
                     settings.exclusions.clear();
                     settings.exclusions_withheld = true;
                 }
@@ -1467,7 +1390,6 @@ mod windows_transport {
             }
             RpcCommand::SaveSettings { mut settings } => {
                 if settings.exclusions_withheld {
-                    // Sent by a UI that never saw the list: what it holds are additions.
                     let additions = std::mem::take(&mut settings.exclusions);
                     settings.exclusions = resources
                         .settings
@@ -1480,8 +1402,6 @@ mod windows_transport {
                     }
                     settings.exclusions_withheld = false;
                 }
-                // A new pause: record how the machine looks first, so the turbo hunt can put back
-                // whatever the programs let in meanwhile change.
                 let previous_pause = resources
                     .settings
                     .read()
@@ -1537,9 +1457,6 @@ mod windows_transport {
                     .read()
                     .map_err(|_| internal("settings lock"))?
                     .clone();
-                // A standard user's scan runs as SYSTEM, so it could otherwise walk other people's
-                // profiles and report their file names back. It skips them; an administrator's
-                // scan, or real-time protection, covers those.
                 if !caller.elevated_admin {
                     let own = sid_string(&caller.sid);
                     for (sid, profile) in crate::persistence::user_profiles() {
@@ -1551,16 +1468,10 @@ mod windows_transport {
                 let mut prepare: crate::scan_manager::PrepareStep = Box::new(|| {});
                 let mut finish: crate::scan_manager::FinishStep = Box::new(Vec::new);
                 if kind == ScanRequestKind::Turbo {
-                    // The pause this hunt ends, if any. An administrator approved it, so its hunt
-                    // may freeze what started meanwhile and put back what changed since. It is
-                    // used up here: a later turbo, by anyone, scans and removes but freezes and
-                    // repairs nothing.
                     let pause = settings.paused_at.filter(|at| {
                         *at > Utc::now()
                             - chrono::Duration::minutes(crate::config::MAX_PAUSE_MINUTES + 15)
                     });
-                    // Turning protection back on needs no administrator: it is never the harmful
-                    // direction, and the hunt should not wait on a prompt.
                     if !settings.real_time_active() || settings.paused_at.is_some() {
                         let mut resumed = settings.clone();
                         resumed.resume();
@@ -1580,8 +1491,6 @@ mod windows_transport {
                     let frozen = Arc::new(Mutex::new(None::<crate::realtime::Frozen>));
                     if let Some(pause) = pause {
                         let freezing = Arc::clone(&frozen);
-                        // On the scan's thread: checking every new program's signature takes a
-                        // moment, and the caller should hear back at once.
                         prepare = Box::new(move || {
                             let programs =
                                 crate::realtime::freeze_programs_started_since(pause.into());
@@ -1593,10 +1502,6 @@ mod windows_transport {
                     let memory_engine = Arc::clone(&engine);
                     let driver_quarantine = Arc::clone(&resources.quarantine);
                     finish = Box::new(move || {
-                        // Every hunt: code living only in memory, with what started during the
-                        // pause read first and still frozen; bootkits in the boot record and the
-                        // EFI partition; then autostarts the command-line rules condemn, which is
-                        // all there is on disk of fileless malware.
                         let first = frozen
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1611,8 +1516,6 @@ mod windows_transport {
                         ));
                         repairs.extend(crate::persistence::sweep_autostarts());
                         repairs.extend(crate::persistence::remove_registry_payloads());
-                        // Only the hunt that ends an administrator's pause may put back what
-                        // changed during it.
                         if let Some(pause) = pause {
                             repairs.extend(crate::repair::repair_after_pause(pause));
                         }
@@ -1630,8 +1533,6 @@ mod windows_transport {
                                     ),
                                 );
                             }
-                            // Resumes whatever the hunt did not convict, after the repairs, so
-                            // nothing it missed can race them.
                             drop(frozen);
                         }
                         repairs
@@ -1732,8 +1633,6 @@ mod windows_transport {
                     .quarantine
                     .restore(id, None, false)
                     .map_err(map_quarantine_error)?;
-                // Restoring is the person overruling blackshard, so a shard this machine learned
-                // for the file must not convict it again the moment it is opened.
                 let _ = crate::shards::forget(&record.sha256);
                 let mut event =
                     SecurityEvent::new(EventKind::Restored, "File restored from quarantine");
@@ -1773,8 +1672,6 @@ mod windows_transport {
                     code: RpcErrorCode::Internal,
                     message: format!("could not clear activity history: {error}"),
                 })?;
-                // Clearing erases the evidence of everything before it, so who did it is the one
-                // thing kept.
                 let mut event =
                     SecurityEvent::new(EventKind::ActivityCleared, "Activity history cleared");
                 event.details = Some(format!("cleared_by={}", sid_string(&caller.sid)));
@@ -1813,8 +1710,6 @@ mod windows_transport {
                     }
                     *last = Some(Instant::now());
                 }
-                // The kernel test needs the driver to block an open; without one it would always
-                // fail, so the userland tier checks what it can: that the engine convicts.
                 let engine = resources
                     .engine
                     .read()
@@ -1850,8 +1745,6 @@ mod windows_transport {
                     .max(0) as u64;
                 Ok(RpcResponse::FreshClamStatus {
                     status: FreshClamStatusView {
-                        // The definitions are now evaluated by blackshard's own engine, so the
-                        // reported engine version is blackshard's rather than a sidecar's.
                         engine_version: format!("blackshard {}", env!("CARGO_PKG_VERSION")),
                         database_version: active.version,
                         database_age_hours: age,
@@ -1867,9 +1760,6 @@ mod windows_transport {
     ) -> Result<ScanKind, RpcFailure> {
         match kind {
             ScanRequestKind::Quick | ScanRequestKind::Turbo => {
-                // The client's own folders are checked here, so a bad request still fails at
-                // once. Everything the service adds is found on the scan's thread: listing every
-                // program and DLL could outlast the caller's wait for this answer.
                 let client_roots = validate_scan_roots(roots, "quick")?;
                 let hunt = *kind == ScanRequestKind::Turbo;
                 Ok(ScanKind::Deferred(DeferredRoots::new(move || {
@@ -1889,13 +1779,6 @@ mod windows_transport {
         }
     }
 
-    /// A quick scan's roots: the client's folders, then the image of every running process,
-    /// which only the service can see across sessions. Malware that is already running is the
-    /// first thing a quick scan should find.
-    ///
-    /// The hunt also looks where programs drop themselves for every user, and at the DLLs loaded
-    /// into running programs: a DLL run by rundll32 or side-loaded beside a real program is never
-    /// a process image.
     fn sweep_roots(client_roots: &[PathBuf], hunt: bool) -> Vec<PathBuf> {
         let mut paths = client_roots.to_vec();
         paths.extend(crate::realtime::running_process_images());
@@ -1924,8 +1807,6 @@ mod windows_transport {
                 )));
             }
             let path = PathBuf::from(root);
-            // The existence check runs as SYSTEM, so naming the path in the error, or telling
-            // "missing" apart from anything else, would let a standard user probe other profiles.
             if !path.is_absolute() || !path.exists() {
                 return Err(invalid(format!(
                     "a {label} scan root is not an existing absolute path"
@@ -1989,8 +1870,6 @@ mod windows_transport {
                 .details
                 .map(|value| bounded_string(value, MAX_WIRE_TEXT_CHARS))
         } else {
-            // Details carry process IDs and paths. The one fact a standard user's session needs
-            // from them is whether a launch was blocked, which decides the notification.
             event
                 .details
                 .filter(|details| details.contains(BLOCK_ACCEPTED_TOKEN))
@@ -2030,13 +1909,9 @@ mod windows_transport {
         let _ = history.append(&event);
     }
 
-    /// One kernel-level self-test at a time, and not more often than this.
     const SELF_TEST_INTERVAL: Duration = Duration::from_secs(30);
     static LAST_SELF_TEST: Mutex<Option<Instant>> = Mutex::new(None);
 
-    /// History keeps one denial per interval, with a count of the rest; every denial still goes to
-    /// the service log. A client repeating a refused command used to append an entry each time,
-    /// until real detections rotated out of the history.
     const DENIAL_HISTORY_INTERVAL: Duration = Duration::from_secs(60);
     static DENIALS: Mutex<(Option<Instant>, u64)> = Mutex::new((None, 0));
 
@@ -2065,13 +1940,8 @@ mod windows_transport {
         let _ = history.append(&event);
     }
 
-    /// Whether another AMSI detection from this user may be written to the history. Any program
-    /// can submit content through AMSI, and each detection is a history entry and a toast in every
-    /// session; without a limit, a loop of submissions floods the history and pushes real events
-    /// out. The verdict itself is always returned.
     fn amsi_event_allowed(sid: &[u8]) -> bool {
         const PER_MINUTE: u32 = 20;
-        /// Per user SID: when the current minute began, and detections recorded in it.
         type Recent = std::collections::HashMap<Vec<u8>, (Instant, u32)>;
         static RECENT: Mutex<Option<Recent>> = Mutex::new(None);
         let mut recent = RECENT
@@ -2089,7 +1959,6 @@ mod windows_transport {
         entry.1 <= PER_MINUTE
     }
 
-    /// A SID in its `S-1-5-21-...` form, for the audit trail.
     fn sid_string(sid: &[u8]) -> String {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -2211,9 +2080,6 @@ mod windows_transport {
                     .collect(),
                 finalize: true,
             };
-            // With the service gone, every script used to wait out the full connect deadline (about
-            // three seconds) before running unscanned. Once it is known to be down, scripts are let
-            // through at once for a short while instead of each paying that wait.
             static SERVICE_DOWN_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
             if SERVICE_DOWN_UNTIL
                 .lock()
@@ -2225,8 +2091,6 @@ mod windows_transport {
                 ));
             }
             let pipe = connect_client(AMSI_PIPE_NAME).map_err(|error| {
-                // 2: no instance exists, so the service is not running. Busy instances (121) mean
-                // it is running but loaded; those requests keep waiting.
                 if error.raw_os_error() == Some(2) {
                     *SERVICE_DOWN_UNTIL
                         .lock()
@@ -2312,7 +2176,6 @@ mod windows_transport {
                 };
                 if handle != INVALID_HANDLE_VALUE {
                     let handle = OwnedHandle::new(handle)?;
-                    // Nothing is written until the pipe has been shown to belong to the service.
                     verify_pipe_owner(handle.raw())?;
                     return Ok(handle);
                 }
@@ -2322,9 +2185,6 @@ mod windows_transport {
                 }
             } else {
                 let err = io::Error::last_os_error();
-                // 2: no instance exists yet. 121: every instance stayed busy for the 500 ms wait.
-                // Both are worth retrying until the overall deadline; giving up on the first busy
-                // wait turned one slow client into a failed, and therefore unscanned, request.
                 if !matches!(err.raw_os_error(), Some(2) | Some(121)) {
                     return Err(err);
                 }
@@ -2336,9 +2196,6 @@ mod windows_transport {
         }
     }
 
-    /// Opens and immediately closes a connection, releasing a listener parked in
-    /// `ConnectNamedPipe`. Nothing is sent, so the server needs no verification, and one attempt
-    /// is enough because `stop_workers` repeats it.
     fn poke_listener(pipe_name: &str) {
         let name = wide(pipe_name);
         let handle = unsafe {
@@ -2371,19 +2228,12 @@ mod windows_transport {
         Ok(sid)
     }
 
-    /// Owners a genuine blackshard pipe can have.
-    ///
-    /// The service runs as SYSTEM, and objects it creates are owned by SYSTEM or, under the
-    /// default "objects created by administrators" policy, by the Administrators group. A standard
-    /// user cannot make either the owner of a pipe they create.
     fn trusted_pipe_owners() -> io::Result<Vec<Vec<u8>>> {
         #[allow(unused_mut)]
         let mut owners = vec![
             well_known_sid(WinLocalSystemSid)?,
             well_known_sid(WinBuiltinAdministratorsSid)?,
         ];
-        // Test builds serve the pipes from the unelevated test process, which then owns them.
-        // This exists only in `cargo test` binaries and is never compiled into a release.
         #[cfg(test)]
         owners.push(transport_tests::current_process_owner_sid()?);
         Ok(owners)
@@ -2396,17 +2246,6 @@ mod windows_transport {
                 .any(|sid| unsafe { EqualSid(owner, sid.as_ptr() as *mut c_void) } != 0)
     }
 
-    /// Refuses a pipe that was not created by privileged code.
-    ///
-    /// Every instance of a named pipe shares one security descriptor, set by whoever created the
-    /// first. A squatter that claims the name first therefore owns the whole pipe, and this check
-    /// rejects it. It only holds because the DACLs above deny non-admins
-    /// `FILE_CREATE_PIPE_INSTANCE`; otherwise a rogue instance could join a genuine pipe and
-    /// inherit its trusted owner.
-    ///
-    /// The owner is read from the client's own handle, so no access to the server process is
-    /// needed. That matters: a standard user cannot open a SYSTEM service's process, which rules
-    /// out checking the server's image path from inside the AMSI provider.
     fn verify_pipe_owner(pipe: HANDLE) -> io::Result<()> {
         let mut owner = null_mut();
         let mut descriptor = null_mut();
@@ -2436,12 +2275,8 @@ mod windows_transport {
         }
     }
 
-    /// The folders in this user's profile a quick scan covers; `hunt` adds all of local AppData,
-    /// where loaders and stealers commonly unpack, for the turbo hunt.
     fn quick_scan_roots(hunt: bool) -> Vec<String> {
         let mut roots = Vec::<PathBuf>::new();
-        // Where malware lands and installs itself: the user's own folders, roaming AppData (which
-        // holds the Startup folder), per-user program installs, and the shared Public profile.
         if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
             roots.push(profile.join("Desktop"));
             roots.push(profile.join("Downloads"));
@@ -2469,7 +2304,6 @@ mod windows_transport {
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
         });
-        // A folder inside another root would be walked twice: Temp inside AppData\Local.
         let lower: Vec<PathBuf> = roots
             .iter()
             .map(|path| PathBuf::from(path.to_string_lossy().to_lowercase()))
@@ -2764,8 +2598,6 @@ mod windows_transport {
                     other => panic!("{kind:?} searched for its roots before answering: {other:?}"),
                 }
             }
-            // The client's own folders are still checked before the answer, so a bad request
-            // fails at once instead of in a scan that never shows up.
             assert!(validate_scan_kind(&ScanRequestKind::Quick, &[]).is_err());
         }
 
@@ -2792,8 +2624,6 @@ mod windows_transport {
             assert!(full.details.unwrap().contains("pid=4242"));
         }
 
-        /// Starts a real server on the machine-wide pipe names, or returns `None` when an
-        /// installed service already owns them.
         fn start_test_server(root: &Path) -> Option<RpcServer> {
             let (update_sender, _update_receiver) = std::sync::mpsc::sync_channel(1);
             let resources = RpcServiceResources::new(
@@ -2814,8 +2644,6 @@ mod windows_transport {
             }
         }
 
-        /// The owner that objects created by this process receive, which is what owns the pipes
-        /// a test server creates.
         pub(super) fn current_process_owner_sid() -> io::Result<Vec<u8>> {
             use windows_sys::Win32::Security::{TokenOwner, TOKEN_OWNER};
             use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -2853,7 +2681,6 @@ mod windows_transport {
                     .split('(')
                     .find(|ace| ace.ends_with(&format!(";;;{principal})")))
                     .unwrap_or_else(|| panic!("{sddl} grants {principal} nothing"));
-                // Symbolic generic rights are exactly what must not come back.
                 assert!(!ace.contains("GW") && !ace.contains("GA"), "{sddl}");
                 assert!(ace.contains(&format!("{CLIENT_PIPE_ACCESS:#x}")), "{sddl}");
             }
@@ -2871,7 +2698,6 @@ mod windows_transport {
 
             assert!(is_trusted_owner(as_owner(&production[0]), &production));
             assert!(is_trusted_owner(as_owner(&production[1]), &production));
-            // A pipe created by an ordinary user is owned by that user or a group like these.
             for squatter in [WinWorldSid, WinBuiltinUsersSid] {
                 let sid = well_known_sid(squatter).unwrap();
                 assert!(!is_trusted_owner(as_owner(&sid), &production));
@@ -2879,7 +2705,6 @@ mod windows_transport {
             assert!(!is_trusted_owner(null_mut(), &production));
         }
 
-        /// One test owns the pipes so parallel tests never race for the same machine-wide names.
         #[test]
         fn concurrent_amsi_clients_are_all_scanned() {
             let temporary = tempfile::tempdir().unwrap();
@@ -2887,8 +2712,6 @@ mod windows_transport {
                 return;
             };
 
-            // Sized to pass comfortably on a small CI runner. The idle-client check below is what
-            // discriminates the old single-instance server; this is a correctness check under load.
             const CLIENTS: usize = 64;
             let barrier = Arc::new(Barrier::new(CLIENTS));
             let started = Instant::now();
@@ -2932,8 +2755,6 @@ mod windows_transport {
                 slowest,
                 started.elapsed()
             );
-            // A client that connects and never writes used to hold the only instance until its
-            // read timed out, and every other script on the machine waited behind it.
             let idle = connect_client(AMSI_PIPE_NAME).unwrap();
             let begun = Instant::now();
             let behind_idle = AmsiIpcClient.scan(
@@ -2947,11 +2768,8 @@ mod windows_transport {
 
             server.stop();
 
-            // Every failure here is a script the AMSI provider would have waved through as clean.
             assert!(failures.is_empty(), "{failures:#?}");
             assert!(behind_idle.is_ok(), "{:?}", behind_idle.err());
-            // The old server failed this outright (`is_ok` above). The bound is only there to catch
-            // a scan that technically succeeds after waiting out the idle client's timeout.
             assert!(
                 waited < AMSI_IO_TIMEOUT * 4,
                 "blocked behind an idle client: {waited:?}"
@@ -3015,7 +2833,6 @@ mod tests {
 
     #[test]
     fn largest_amsi_request_fits_its_frame_and_round_trips() {
-        // Every byte value, so the encoding cannot lean on a friendly alphabet.
         let content: Vec<u8> = (0..MAX_AMSI_CONTENT_BYTES).map(|i| i as u8).collect();
         let request = AmsiRequestEnvelope {
             version: AMSI_IPC_PROTOCOL_VERSION,
@@ -3031,7 +2848,6 @@ mod tests {
             finalize: true,
         };
         let encoded = serde_json::to_vec(&request).unwrap();
-        // A request the client cannot send is a script the provider reports as clean.
         assert!(
             encoded.len() <= MAX_AMSI_REQUEST_BYTES,
             "{} > {MAX_AMSI_REQUEST_BYTES}",

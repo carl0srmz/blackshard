@@ -97,7 +97,7 @@ the driver protects itself: `fltmc unload` and `sc stop blackshard` fail. updati
 
 ## Security
 
-found a vulnerability? please read [SECURITY.md](SECURITY.md) and report it privately.
+found a vulnerability? please report it privately through GitHub's [private vulnerability reporting](https://github.com/carl0srmz/blackshard/security/advisories/new).
 
 
 ## FAQ

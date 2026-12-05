@@ -16,16 +16,10 @@ const MAX_COMPRESSION_RATIO: u64 = 200;
 const MAX_ENTRY_NAME_CHARS: usize = 512;
 const MAX_FINDINGS: usize = 32;
 const MAX_INSPECTION_TIME: Duration = Duration::from_millis(750);
-/// The most multiparts a mail part may sit inside, counting the messages forwarded within it.
-/// Real mail nests four or five deep: a mixed message, its alternative bodies, related images.
 const MAX_MIME_NESTING: u8 = 16;
-/// The most objects of a PDF read, and the most streams and scripts scanned: a long document
-/// has a stream for each page and font, more than an archive is allowed entries.
 const MAX_PDF_OBJECTS: usize = 100_000;
 const MAX_PDF_STREAMS: usize = 1024;
 
-/// [`MAX_INSPECTION_TIME`], or more in a deep analysis, or less when a real-time scan's deadline
-/// comes sooner (see `scan_budget`).
 fn inspection_time() -> Duration {
     let budget = MAX_INSPECTION_TIME * crate::scan_budget::factor();
     match crate::scan_budget::deadline() {
@@ -66,12 +60,7 @@ pub struct ContainerInspection {
     pub executable_attachments: usize,
     pub external_relationships: usize,
     pub rejected_paths: usize,
-    /// Structure typical of a decompression bomb: an extreme compression ratio, or archives
-    /// nested past `MAX_ARCHIVE_DEPTH`. Raises suspicion on its own.
     pub limit_triggered: bool,
-    /// Not everything was inspected: too many entries, an entry or the total too large, or the
-    /// time budget spent. Ordinary large archives end up here, so it raises no suspicion; the
-    /// result is reported as incomplete instead and is not cached as a clean verdict.
     pub incomplete: bool,
     pub malformed: bool,
     pub findings: Vec<EmbeddedFinding>,
@@ -110,9 +99,6 @@ where
     state.report
 }
 
-/// Inspects saved mail (an `.eml` file, a mailbox): every attachment and body of every message,
-/// decoded, is scanned as an entry with the mail as its container, and opened in turn when it is
-/// an archive, a document or a message of its own.
 pub fn inspect_mail<F>(bytes: &[u8], mut scan_leaf: F) -> ContainerInspection
 where
     F: FnMut(&[u8]) -> DetectionReport,
@@ -167,7 +153,6 @@ where
         report.incomplete = true;
     }
     let started = Instant::now();
-    // The streams of VBA storages, kept to read their projects once every stream is scanned.
     let mut vba_streams: Vec<(String, Vec<u8>)> = Vec::new();
     for (path, size, name) in entries.into_iter().take(MAX_ARCHIVE_ENTRIES) {
         if started.elapsed() > inspection_time() {
@@ -218,8 +203,6 @@ where
         }
     }
 
-    // Each VBA project its `dir` stream describes: the source of every module, and ClamAV's
-    // text of the whole project.
     let mut read = vec![false; vba_streams.len()];
     for (dir_at, (dir_path, dir)) in vba_streams.iter().enumerate() {
         let Some((storage, name)) = dir_path.rsplit_once('/') else {
@@ -241,9 +224,6 @@ where
                 report.incomplete = true;
                 return report;
             }
-            // Sources count toward what the document expands to, as its streams do: VBA
-            // compression reaches some 500 to 1, and a crafted `dir` can name one small stream
-            // for thousands of modules.
             let room = usize::try_from(max_expanded_bytes.saturating_sub(report.expanded_bytes))
                 .unwrap_or(usize::MAX)
                 .min(vba::MAX_DECOMPRESSED);
@@ -267,7 +247,6 @@ where
                     report.incomplete = true;
                 }
             }
-            // ClamAV matches each module's source as an OLE2 file's contents.
             if let (Some(source), Some(at)) = (&source, stream) {
                 let scanned = container::extracted_as(container::Extracted::VbaModule, || {
                     container::within(Container::Ole2, || scan_leaf(source))
@@ -288,7 +267,6 @@ where
             &mut report,
         );
     }
-    // A stream no project led to is still decompressed where it seems to hold source.
     for ((path_text, contents), read) in vba_streams.iter().zip(read) {
         if read {
             continue;
@@ -324,8 +302,6 @@ where
     F: FnMut(&[u8]) -> DetectionReport,
 {
     let mut report = ContainerInspection::default();
-    // Every member: a gzip file may be several concatenated, and decoding only the first left
-    // whatever followed it unscanned.
     let mut decoder = MultiGzDecoder::new(bytes);
     let mut contents = Vec::new();
     match decoder
@@ -377,7 +353,6 @@ fn record_finding(
     }
 }
 
-/// The entries of a ZIP whose entries are `depth` containers deep, `zips` of them ZIPs.
 fn walk_zip<F>(
     bytes: &[u8],
     prefix: &str,
@@ -410,7 +385,6 @@ fn walk_zip<F>(
     if archive.len() > MAX_ARCHIVE_ENTRIES.saturating_sub(state.report.scanned_entries) {
         state.report.incomplete = true;
     }
-    // What its entries came out of: an Office document, or a plain ZIP.
     let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
     let kind = Container::of_zip(names.iter().map(String::as_str));
 
@@ -492,8 +466,6 @@ fn walk_zip<F>(
         let scanned = container::within(kind, || scan_leaf(&contents));
         record_finding(&full_name, depth, scanned, &mut state.report);
         if contents.starts_with(b"PK\x03\x04") {
-            // ZIPs inside ZIPs that deep are how decompression bombs are built; other
-            // containers around them only make it deep.
             if zips == MAX_ARCHIVE_DEPTH {
                 state.report.limit_triggered = true;
             } else if depth == MAX_ARCHIVE_DEPTH {
@@ -507,8 +479,6 @@ fn walk_zip<F>(
     }
 }
 
-/// The messages of saved mail whose parts are `depth` containers deep, a mailbox's each under
-/// its number; `prefix` leads every path.
 fn walk_mail<F>(
     bytes: &[u8],
     prefix: &str,
@@ -535,9 +505,6 @@ fn walk_mail<F>(
     }
 }
 
-/// A message or one of its parts, numbered as IMAP numbers them (`1.2` is the second part of the
-/// first), `nesting` multiparts deep: a multipart's parts are walked, a forwarded message's
-/// messages, and anything else is decoded and scanned.
 fn walk_entity<F>(
     bytes: &[u8],
     prefix: &str,
@@ -574,13 +541,10 @@ fn walk_entity<F>(
             };
             walk_entity(part, prefix, &number, depth, nesting + 1, state, scan_leaf);
         }
-        // A multipart whose boundary never comes is read as the text it is.
         if any {
             return;
         }
     }
-    // Every part counts, empty or not, so that a million of them is no more work than the most
-    // an archive may hold.
     state.report.scanned_entries += 1;
     let room = MAX_TOTAL_EXPANDED_BYTES
         .saturating_sub(state.report.expanded_bytes)
@@ -627,9 +591,6 @@ fn walk_entity<F>(
     open_nested(&contents, &path, depth, state, scan_leaf);
 }
 
-/// Opens what an entry `depth` deep holds when it is a container blackshard opens: its entries
-/// are `depth + 1` deep. (A ZIP inside a ZIP is opened by `walk_zip` itself, which counts ZIPs
-/// apart from the containers around them.)
 fn open_nested<F>(
     contents: &[u8],
     path: &str,
@@ -665,10 +626,6 @@ fn open_nested<F>(
     }
 }
 
-/// Inspects a PDF: each stream, decoded (a page's contents, a font, a script, an embedded file),
-/// and each script written as a string, is scanned as an entry with the document as its
-/// container, and an embedded file is opened in turn when it is an archive, a document or a
-/// message.
 pub fn inspect_pdf<F>(bytes: &[u8], mut scan_leaf: F) -> ContainerInspection
 where
     F: FnMut(&[u8]) -> DetectionReport,
@@ -681,7 +638,6 @@ where
     state.report
 }
 
-/// The objects of a PDF whose entries are `depth` containers deep; `prefix` leads every path.
 fn walk_pdf<F>(
     bytes: &[u8],
     prefix: &str,
@@ -691,7 +647,6 @@ fn walk_pdf<F>(
 ) where
     F: FnMut(&[u8]) -> DetectionReport,
 {
-    // Its strings and streams are ciphertext without the document's key.
     if pdf::is_encrypted(bytes) {
         state.report.encrypted_entries += 1;
         return;
@@ -715,8 +670,6 @@ fn walk_pdf<F>(
         let empty = pdf::Dictionary::default();
         let dictionary = object.dictionary().unwrap_or(&empty);
         let filters = pdf::filters(dictionary);
-        // An image's pixels hold nothing to scan; a photo's own compression, which phishing
-        // signatures are written for, is kept.
         if dictionary.is(b"Subtype", b"Image")
             && !filters
                 .iter()
@@ -754,7 +707,6 @@ fn walk_pdf<F>(
     state.report.incomplete |= objects.gave_up;
 }
 
-/// Scans the scripts `value` holds as strings, each an entry of its own.
 fn scan_pdf_scripts<F>(
     value: &pdf::Value,
     path: &str,
@@ -775,7 +727,6 @@ fn scan_pdf_scripts<F>(
     }
 }
 
-/// Scans what came out of a PDF, and opens it when it is a container.
 fn scan_pdf_entry<F>(
     contents: &[u8],
     path: &str,
@@ -860,8 +811,6 @@ mod tests {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
-    /// Every engine judges by one ClamAV index, shared by the process: a test that installs its
-    /// own holds this while it scans, or another test's index could stand in for it.
     static SHARED_NATIVE_INDEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -978,7 +927,6 @@ mod tests {
     fn vba_modules_and_projects_are_matched_as_clamav_matches_them() {
         use crate::clamdb::native_index::NativeIndex;
         let source = b"Attribute VB_Name = \"Module1\"\r\nSub Greet()\r\n    MsgBox  \"blackshard vba test\"\r\nEnd Sub\r\n";
-        // The compiled form comes first in a module's stream; its source starts after it.
         let pcode = [0x01u8, 0x16, 0x03, 0x00, 0x01, 0xff, 0x01, 0x30, 0x00];
         let mut module = pcode.to_vec();
         module.extend(vba::compress_literally(source));
@@ -999,7 +947,6 @@ mod tests {
         let ole = compound.into_inner().into_inner();
 
         let directory = tempfile::tempdir().unwrap();
-        // For an OLE2 file's contents: the module's source as it is.
         std::fs::write(
             directory.path().join("test.ndb"),
             format!(
@@ -1008,7 +955,6 @@ mod tests {
             ),
         )
         .unwrap();
-        // For any file inside an OLE2 file: ClamAV's text of the project.
         std::fs::write(
             directory.path().join("test.ldb"),
             format!(
@@ -1044,7 +990,6 @@ mod tests {
             found("VBA#extracted-vba-project").as_deref(),
             Some("Doc.Test.Project")
         );
-        // Neither is matched against the document as a whole, nor its streams as they are.
         assert!(result
             .findings
             .iter()
@@ -1053,7 +998,6 @@ mod tests {
 
     #[test]
     fn module_sources_count_toward_what_a_document_expands_to() {
-        // A `dir` that names one stream for 64 modules: each would be decompressed in full.
         let record = |id: u16, data: &[u8]| {
             let mut out = id.to_le_bytes().to_vec();
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -1084,7 +1028,6 @@ mod tests {
         }
         let ole = compound.into_inner().into_inner();
 
-        // Room for the streams and a few sources, not for 64.
         let limit = (module.len() + 4 * source.len() + 64 * 1024) as u64;
         let report = inspect_ole_with_limit(
             &ole,
@@ -1140,8 +1083,6 @@ mod tests {
             .join("\r\n")
     }
 
-    /// A message with a short text body and each of `attachments` (its content type, what it
-    /// holds) in base64.
     fn mail_with(attachments: &[(&str, &[u8])]) -> Vec<u8> {
         let mut mail = String::from(
             "From: sender@example.invalid\r\nTo: reader@example.invalid\r\nSubject: papers\r\n\
@@ -1178,7 +1119,6 @@ mod tests {
             scanned.push((entry.to_vec(), container::current()));
             engine.scan_leaf_bytes(entry)
         });
-        // The body, decoded, then each attachment, then what the ZIP holds.
         assert_eq!(
             scanned[0],
             (
@@ -1225,7 +1165,6 @@ mod tests {
         let engine = DetectionEngine::builtin().unwrap();
         for mail in [
             forward("7bit", std::str::from_utf8(&inner).unwrap()),
-            // Encoded, though RFC 2046 forbids it, as some mailers write it anyway.
             forward("base64", &base64_lines(&inner)),
         ] {
             let result = inspect_mail(&mail, |entry| engine.scan_leaf_bytes(entry));
@@ -1243,8 +1182,6 @@ mod tests {
     fn signatures_for_what_mail_holds_hold_only_inside_mail() {
         use crate::clamdb::native_index::NativeIndex;
         let directory = tempfile::tempdir().unwrap();
-        // As ClamAV's Email.* signatures are written: a ZIP attached to a message, by the name
-        // of what it holds.
         std::fs::write(
             directory.path().join("test.ldb"),
             "Email.Test.Attached;Engine:81-255,Container:CL_TYPE_MAIL,Target:0;1;0:504b;\
@@ -1271,7 +1208,6 @@ mod tests {
             report.threat_name.as_deref(),
             Some("Container.Contains.Email.Test.Attached")
         );
-        // The same ZIP on its own, or inside another, is no attachment.
         assert_eq!(engine.scan_bytes(&zip).verdict, DetectionVerdict::Clean);
         let outer = make_zip(&[("a.zip", &zip)]);
         assert_eq!(engine.scan_bytes(&outer).verdict, DetectionVerdict::Clean);
@@ -1279,7 +1215,6 @@ mod tests {
 
     #[test]
     fn deeply_nested_multiparts_are_bounded() {
-        // Ten thousand multiparts one inside another, a text at the bottom.
         let levels = 10_000;
         let mut mail = b"From: a@example.invalid\r\n".to_vec();
         for level in (0..levels).rev() {
@@ -1324,7 +1259,6 @@ mod tests {
         assert_eq!(result.scanned_entries, MAX_ARCHIVE_ENTRIES);
         assert_eq!(scanned, MAX_ARCHIVE_ENTRIES);
 
-        // Nor are countless messages in a mailbox.
         let mut mailbox = Vec::new();
         for _ in 0..100_000 {
             mailbox.extend_from_slice(
@@ -1349,15 +1283,12 @@ mod tests {
         });
         assert!(result.incomplete);
         assert!(!result.limit_triggered);
-        // Only the body was scanned.
         assert!(largest < 1024, "{largest}");
         assert!(result.expanded_bytes < 1024);
     }
 
     #[test]
     fn messages_forwarded_inside_messages_are_bounded() {
-        // Each message forwards the next, fifty deep; each holds the payload. The innermost are
-        // encoded, the rest as they are, each with a boundary of its own.
         let mut mail = mail_with(&[("text/plain; name=\"p.txt\"", crate::self_test::PAYLOAD)]);
         for level in 0..50 {
             let encoding = if level < 3 { "base64" } else { "7bit" };
@@ -1396,7 +1327,6 @@ mod tests {
 
     #[test]
     fn mail_and_archives_inside_one_another_are_bounded_without_alarm() {
-        // A ZIP holding a message whose attachment is a ZIP holding a message, and so on.
         let mut contents = crate::self_test::PAYLOAD.to_vec();
         for level in 0..21 {
             contents = if level % 2 == 0 {
@@ -1410,15 +1340,12 @@ mod tests {
         assert!(result.incomplete);
         assert!(!result.limit_triggered);
         assert_eq!(result.structural_risk_score(), 0);
-        // Saved mail holding a ZIP within a ZIP is no decompression bomb either.
         let zips = make_zip(&[("b.zip", &make_zip(&[("c.txt", b"text")]))]);
         let mail = mail_with(&[("application/zip; name=\"a.zip\"", &zips)]);
         let result = inspect_mail(&mail, |entry| engine.scan_leaf_bytes(entry));
         assert!(!result.limit_triggered, "{result:?}");
     }
 
-    /// A VBA project's storage of the modules given, `root` the storage it is written under
-    /// ("" for an Office Open XML document's `vbaProject.bin`).
     fn write_vba_project(
         compound: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
         root: &str,
@@ -1473,7 +1400,6 @@ mod tests {
 
     #[test]
     fn business_macros_are_not_flagged() {
-        // Each module of the fixture, by its key and its name.
         let fixture = include_str!("../tools/testdata/benign-macros.bas").replace("\r\n", "\n");
         let modules: Vec<(&str, &str, &str)> = fixture
             .split("\n'=== ")
@@ -1569,7 +1495,6 @@ mod tests {
             } else {
                 ole(root, main, &chosen)
             };
-            // The project is read: each module's source is scanned.
             let mut unread: Vec<String> = chosen
                 .iter()
                 .map(|(name, _)| format!("attribute vb_name = \"{name}\"").to_ascii_lowercase())
@@ -1617,7 +1542,6 @@ mod tests {
             .all(|(_, kind)| *kind == Some(Container::OoxmlWord)));
         let model = make_zip(&[("archive/data.pkl", b"pickle")]);
         assert_eq!(seen(&model), [(b"pickle".to_vec(), Some(Container::Zip))]);
-        // A ZIP inside a Word document is a ZIP of its own.
         let nested = make_zip(&[
             ("[Content_Types].xml", b"types"),
             ("word/embeddings/inner.zip", &model),
@@ -1625,12 +1549,9 @@ mod tests {
         let kinds = seen(&nested);
         assert!(kinds.contains(&(b"pickle".to_vec(), Some(Container::Zip))));
         assert!(kinds.contains(&(b"types".to_vec(), Some(Container::OoxmlWord))));
-        // Outside the inspection, nothing came out of a container.
         assert_eq!(container::current(), None);
     }
 
-    /// A PDF of the objects given, numbered from 1: each a dictionary, and a stream if it has
-    /// one.
     fn pdf_with(objects: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
         let mut pdf = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
         for (index, (dictionary, stream)) in objects.iter().enumerate() {
@@ -1685,7 +1606,6 @@ mod tests {
                 None,
             ),
             ("/Type /EmbeddedFile /Filter /FlateDecode", Some(&embedded)),
-            // An image's pixels are not scanned.
             (
                 "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8",
                 Some(b"\x00"),
@@ -1723,7 +1643,6 @@ mod tests {
         assert_eq!(report.verdict, DetectionVerdict::Malicious);
         assert!(report.should_quarantine());
 
-        // A PDF attached to a message, or packed in a ZIP, is opened as well.
         let mail = mail_with(&[("application/pdf; name=\"report.pdf\"", &pdf)]);
         let packed = make_zip(&[("report.pdf", &pdf)]);
         for (result, path) in [
@@ -1772,7 +1691,6 @@ mod tests {
             "{stats:?}"
         );
         let engine = DetectionEngine::builtin().unwrap().with_native_index(index);
-        // Written as a hexadecimal string, as such scripts are, so the file holds no such text.
         let pdf = pdf_with(&[
             ("<< /Type /Catalog /OpenAction 2 0 R >>", None),
             (
@@ -1786,7 +1704,6 @@ mod tests {
             Some("Container.Contains.Pdf.Test.ExportDataObject"),
             "{report:?}"
         );
-        // The same script in a file of its own, or in a ZIP, is not what the signature is for.
         assert_eq!(engine.scan_bytes(script).verdict, DetectionVerdict::Clean);
         let packed = make_zip(&[("a.js", script)]);
         assert_eq!(engine.scan_bytes(&packed).verdict, DetectionVerdict::Clean);
@@ -1794,8 +1711,6 @@ mod tests {
 
     #[test]
     fn a_pdf_bomb_is_bounded_without_alarm() {
-        // Streams that inflate a thousandfold, and a millionfold in two steps, each one past the
-        // ratio allowed.
         let bomb = deflated(&vec![0u8; 8 << 20]);
         let twice = deflated(&deflated(&vec![0u8; 16 << 20]));
         let mut objects: Vec<(&str, Option<&[u8]>)> = vec![("<< /Type /Catalog >>", None)];
@@ -1823,7 +1738,6 @@ mod tests {
     #[test]
     fn a_pdf_of_countless_or_endless_objects_is_bounded() {
         let started = Instant::now();
-        // More objects than are read.
         let mut many = b"%PDF-1.4\n".to_vec();
         for number in 0..(MAX_PDF_OBJECTS + 10) {
             many.extend(format!("{number} 0 obj null endobj\n").bytes());
@@ -1832,8 +1746,6 @@ mod tests {
             DetectionReport::error("not scanned", Duration::ZERO)
         });
         assert!(result.incomplete);
-        // Headers with no end, strings that never close, and arrays nested past counting: each
-        // read once, not once for every header before it.
         for flood in [
             b"1 0 obj ".repeat(1 << 18),
             b"1 0 obj (".repeat(1 << 18),

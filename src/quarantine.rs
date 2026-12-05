@@ -48,13 +48,11 @@ pub struct QuarantineRecord {
     nonce: Option<[u8; 12]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kdf_secret: Option<[u8; 32]>,
-    /// Startup entries removed because they launched this file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_autostarts: Vec<String>,
 }
 
 impl QuarantineRecord {
-    /// What was cleaned up besides the file itself, for the activity history.
     pub fn cleanup_summary(&self) -> Option<String> {
         (!self.removed_autostarts.is_empty()).then(|| {
             format!(
@@ -171,7 +169,6 @@ impl QuarantineStore {
         let id = Uuid::new_v4();
         let payload_path = self.payload_path(id);
         let temporary_payload = self.root.join(format!(".{id}.payload.tmp"));
-        // Key material comes straight from the OS; if it cannot supply any, nothing is written.
         let mut kdf_secret = [0u8; 32];
         SysRng
             .try_fill_bytes(&mut kdf_secret)
@@ -356,7 +353,6 @@ impl QuarantineStore {
 
         let mut delete_result = delete_open_file(&opened_source, &record.original_path);
         if delete_result.is_err() && stop_running_copies(&record.original_path) {
-            // The image section goes away shortly after its last process exits.
             for _ in 0..10 {
                 delete_result = delete_open_file(&opened_source, &record.original_path);
                 if delete_result.is_ok() {
@@ -369,8 +365,6 @@ impl QuarantineStore {
         if delete_result.is_ok() && !record.original_path.exists() {
             record.state = IsolationState::Isolated;
         }
-        // A convicted file should not be relaunched at the next sign-in, even when its original
-        // could not be removed this time.
         #[cfg(windows)]
         {
             record.removed_autostarts =
@@ -461,9 +455,6 @@ impl QuarantineStore {
         let parent = destination.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "restore target has no parent")
         })?;
-        // Restore runs as SYSTEM into a folder a standard user may control. Check the deepest
-        // folder that already exists before creating anything beneath it, then pin the final one
-        // for the rest of the restore, so a junction cannot steer the file into System32.
         if let Some(existing) = parent.ancestors().find(|ancestor| ancestor.is_dir()) {
             pin_restore_directory(existing)?;
         }
@@ -679,16 +670,11 @@ impl QuarantineStore {
     }
 }
 
-/// A restore folder held open, so it cannot be renamed, deleted or swapped for a junction (nor can
-/// any folder above it) until this is dropped.
 pub(crate) struct PinnedDirectory {
     #[cfg(windows)]
     _handle: File,
 }
 
-/// Opens `directory` following any links, and refuses it unless it resolves to the folder its
-/// path names. A junction, symbolic link or mount point anywhere in the path changes where it
-/// resolves; cloud-file placeholders such as OneDrive folders do not.
 pub(crate) fn pin_restore_directory(directory: &Path) -> io::Result<PinnedDirectory> {
     let expected = std::path::absolute(directory)?;
     let (pinned, resolved, expected) = open_and_resolve_directory(&expected)?;
@@ -730,8 +716,6 @@ fn open_and_resolve_directory(directory: &Path) -> io::Result<(PinnedDirectory, 
         }
     }
 
-    // No FILE_SHARE_DELETE: while this handle is open the folder cannot be renamed or removed,
-    // and neither can any folder above it.
     let handle = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -747,7 +731,6 @@ fn open_and_resolve_directory(directory: &Path) -> io::Result<(PinnedDirectory, 
     let resolved = read_wide(|buffer, size| unsafe {
         GetFinalPathNameByHandleW(raw as _, buffer, size, VOLUME_NAME_DOS)
     })?;
-    // The final path uses long names; so must the comparison, or C:\Users\RUNNER~1 never matches.
     let wide = directory
         .as_os_str()
         .encode_wide()
@@ -767,8 +750,6 @@ fn open_and_resolve_directory(directory: &Path) -> io::Result<(PinnedDirectory, 
     ))
 }
 
-/// Compares two absolute Windows paths the way the file system names them: without the `\\?\`
-/// prefix, separators unified, trailing separators dropped, and case-insensitively.
 fn same_directory(left: &Path, right: &Path) -> bool {
     fn normalize(path: &Path) -> String {
         let text = path.to_string_lossy().replace('/', "\\");
@@ -883,8 +864,6 @@ fn delete_open_file(file: &File, _original_path: &Path) -> io::Result<()> {
     }
 }
 
-/// Stops every process running the convicted file, since Windows will not delete a mapped image.
-/// Returns whether any was stopped.
 #[cfg(windows)]
 fn stop_running_copies(path: &Path) -> bool {
     let stopped = crate::realtime::terminate_processes_running(path);
@@ -997,8 +976,6 @@ mod tests {
         ));
     }
 
-    /// A standard user can replace a folder they own with a junction to one they cannot write,
-    /// and wait for an administrator to restore something into it as SYSTEM.
     #[test]
     fn restore_refuses_a_folder_redirected_by_a_link() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1023,7 +1000,6 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
     }
 
-    /// The same, with the link above a folder restore has to create.
     #[test]
     fn restore_refuses_to_create_folders_beneath_a_link() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1049,7 +1025,6 @@ mod tests {
 
     #[cfg(windows)]
     fn link_directory(link: &Path, target: &Path) -> bool {
-        // A junction needs no privilege, which is exactly why a standard user can plant one.
         std::process::Command::new("cmd")
             .arg("/C")
             .arg("mklink")
@@ -1102,8 +1077,6 @@ mod tests {
         let program = temporary.path().join("running-sample-program.exe");
         let system_root = std::env::var_os("SystemRoot").unwrap();
         fs::copy(Path::new(&system_root).join(r"System32\PING.EXE"), &program).unwrap();
-        // Started through its 8.3 name, as anything under C:\Users\RUNNER~1 on CI is, so the
-        // process reports a path that differs from the canonical one quarantine works with.
         let mut child = std::process::Command::new(short_path(&program))
             .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
@@ -1135,7 +1108,6 @@ mod tests {
         let mut short = vec![0u16; 32_768];
         let length =
             unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
-        // 8.3 names can be disabled per volume; the long path is then the only one there is.
         if length == 0 || length as usize >= short.len() {
             return path.to_path_buf();
         }

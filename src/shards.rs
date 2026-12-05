@@ -1,14 +1,3 @@
-//! Shards learned on this machine.
-//!
-//! When behaviour convicts a program that no signature knew, say the ransomware monitor stopping an
-//! unsigned process that was encrypting documents, the program's SHA-256 becomes a shard. From then
-//! on that exact file is blocked and quarantined on sight, wherever it turns up, without waiting
-//! for anyone's definition update. This is the local half of shardnet; the record is what peers
-//! will gossip once the network exists.
-//!
-//! Shards live in one small JSON file under ProgramData, readable only by SYSTEM and
-//! Administrators like the rest of that directory.
-
 use crate::atomic_file;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,7 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
-/// Plenty for one machine; a full set means something is learning far too eagerly.
 const MAX_SHARDS: usize = 10_000;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -31,7 +19,6 @@ pub struct Shard {
 
 #[derive(Default)]
 struct Store {
-    /// Where learned shards persist; `None` keeps them in memory only, as tests do.
     path: Option<PathBuf>,
     by_digest: HashMap<String, Shard>,
 }
@@ -45,7 +32,6 @@ pub fn default_machine_path() -> PathBuf {
     crate::paths::state_dir().join("shards.json")
 }
 
-/// Loads the shards persisted at `path` and persists every later one there.
 pub fn load(path: &Path) -> io::Result<usize> {
     let shards: Vec<Shard> = match std::fs::metadata(path) {
         Ok(metadata) if metadata.len() > MAX_FILE_BYTES => {
@@ -71,7 +57,6 @@ pub fn load(path: &Path) -> io::Result<usize> {
     Ok(store.by_digest.len())
 }
 
-/// The threat name learned for this whole-file digest, if any.
 pub fn lookup(sha256: &str) -> Option<String> {
     let store = store().read().ok()?;
     if store.by_digest.is_empty() {
@@ -83,7 +68,6 @@ pub fn lookup(sha256: &str) -> Option<String> {
         .map(|shard| shard.threat_name.clone())
 }
 
-/// Remembers `sha256` as `threat_name`. Returns whether it was new.
 pub fn learn(sha256: &str, threat_name: &str) -> io::Result<bool> {
     if !is_sha256_hex(sha256) {
         return Err(io::Error::new(
@@ -109,16 +93,12 @@ pub fn learn(sha256: &str, threat_name: &str) -> io::Result<bool> {
             learned_at: Utc::now(),
         },
     );
-    // The shard is in force from here on even if it cannot be saved, so this still reports it as
-    // new: callers invalidate cached clean verdicts on `Ok(true)`, and an error would leave them
-    // serving the convicted file. It is saved again with the next shard learned.
     if let Err(error) = persist(&store) {
         log::warn!("A learned shard is active but could not be saved: {error}");
     }
     Ok(true)
 }
 
-/// Forgets a shard, for when the person restores the file it convicted.
 pub fn forget(sha256: &str) -> io::Result<bool> {
     let mut store = store()
         .write()
@@ -156,7 +136,6 @@ mod tests {
 
     #[test]
     fn learned_shards_are_found_case_insensitively_and_forgotten() {
-        // Tests share the process-wide store, so this digest is used nowhere else.
         let digest = "5a".repeat(32);
         assert!(lookup(&digest).is_none());
         assert!(learn(&digest.to_ascii_uppercase(), "Shard.Test").unwrap());

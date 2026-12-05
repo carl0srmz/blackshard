@@ -1,50 +1,12 @@
-//! ClamAV's HTML normalization, for the signatures written against it (target type 3, HTML).
-//!
-//! ClamAV never matches HTML signatures against a page's own bytes. It normalizes the page into
-//! two texts and matches those, each as a file of its own, against the signatures for HTML and
-//! those for any file:
-//!
-//! - "nocomment": the page with its comments taken out, everything outside scripts lowercased and
-//!   its whitespace collapsed, tags rewritten in one form (`<a href="value">`), character
-//!   references decoded, and the bodies of scripts and styles lowercased with their whitespace
-//!   removed.
-//! - "notags": only the text of the page, lowercased with whitespace collapsed, and the targets of
-//!   links and images in their own case.
-//!
-//! The rules follow `libclamav/htmlnorm.c` (`cli_html_normalise`) and `scanners.c`
-//! (`cli_scanhtml`), as read:
-//!
-//! - NUL bytes and carriage returns are dropped, a line feed is a space, and whitespace at the
-//!   start is skipped.
-//! - `<!` opens a comment (a doctype too), which ends at the first `>`: it leaves nothing in
-//!   "nocomment" and at most one space in "notags".
-//! - Tag and attribute names, and attribute values, are lowercased in "nocomment"; a value quoted
-//!   with either quote is written between double quotes, an unquoted one bare, and space around
-//!   `=` dropped.
-//! - Named references are decoded by exact name, numeric ones (`&#65;`, `&#x41;`) by value: below
-//!   0x80 to the lowercased character, below 0xff to that byte, and anything larger as `&#x` and
-//!   four hex digits, in "nocomment" only. An unknown name is written back lowercased.
-//! - Script and style bodies go to "nocomment" lowercased, without whitespace, with `'` written as
-//!   `"`, and not to "notags".
-//!
-//! Not reproduced: ClamAV's third text, the scripts run through its JavaScript normalizer, and
-//! its quirks around quoted values that hold spaces and around non-ASCII bytes in "notags". They
-//! can only cost a match ClamAV would have had, never add one: every byte written here comes from
-//! the page.
-
-/// The largest page ClamAV normalizes (`MaxHTMLNormalize`, 10 MB by default).
 pub const MAX_NORMALIZED_PAGE: u64 = 10 << 20;
-/// The largest page whose "notags" text ClamAV scans (`MaxHTMLNoTags`, 2 MB by default).
 pub const MAX_NOTAGS_PAGE: u64 = 2 << 20;
 
-/// The two texts ClamAV makes of a page.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Normalized {
     pub nocomment: Vec<u8>,
     pub notags: Vec<u8>,
 }
 
-/// An output text, which collapses whitespace runs into one space.
 #[derive(Default)]
 struct Output {
     bytes: Vec<u8>,
@@ -79,7 +41,6 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'-')
 }
 
-/// What a character reference becomes in "nocomment": see the module notes.
 fn reference_bytes(value: u32, output: &mut Vec<u8>) {
     let value = value as u16;
     match value {
@@ -91,8 +52,6 @@ fn reference_bytes(value: u32, output: &mut Vec<u8>) {
     }
 }
 
-/// The code point of a named reference, by exact name. Latin-1's names, in order from 160, and
-/// the commonest of the rest.
 fn named_reference(name: &[u8]) -> Option<u32> {
     const LATIN1: [&str; 96] = [
         "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
@@ -155,8 +114,6 @@ fn named_reference(name: &[u8]) -> Option<u32> {
         .map(|(_, value)| *value)
 }
 
-/// Reads the character reference after an `&` at `bytes[at]`. Returns what it decodes to, for
-/// "nocomment" and for an attribute's own value, and where reading goes on.
 fn reference(bytes: &[u8], at: usize) -> (Vec<u8>, Option<u8>, usize) {
     let mut end = at + 1;
     if bytes.get(end) == Some(&b'#') {
@@ -176,7 +133,6 @@ fn reference(bytes: &[u8], at: usize) -> (Vec<u8>, Option<u8>, usize) {
             end += 1;
         }
         if end == digits_start {
-            // Not a reference after all: an ampersand and a hash.
             return (b"&#".to_vec(), Some(b'&'), at + 2);
         }
         if bytes.get(end) == Some(&b';') {
@@ -213,17 +169,12 @@ fn reference(bytes: &[u8], at: usize) -> (Vec<u8>, Option<u8>, usize) {
     }
 }
 
-/// An attribute of a tag as it was read.
 struct Attribute {
-    /// Lowercased.
     name: Vec<u8>,
-    /// Whether it was quoted, and its value as "nocomment" writes it; `None` without `=`.
     value: Option<(bool, Vec<u8>)>,
-    /// Its value in its own case, references decoded.
     original: Vec<u8>,
 }
 
-/// A tag as it was read.
 #[derive(Default)]
 struct Tag {
     closing: bool,
@@ -232,7 +183,6 @@ struct Tag {
 }
 
 impl Tag {
-    /// The tag as "nocomment" writes it.
     fn write(&self, output: &mut Output) {
         output.byte(b'<');
         if self.closing {
@@ -256,7 +206,6 @@ impl Tag {
         output.byte(b'>');
     }
 
-    /// The link or image target "notags" keeps, in its own case.
     fn target(&self) -> Option<&[u8]> {
         let wanted: &[u8] = match self.name.as_slice() {
             b"a" if !self.closing => b"href",
@@ -270,7 +219,6 @@ impl Tag {
     }
 }
 
-/// Reads the tag at `bytes[at]`, just past its `<`. Returns it and where reading goes on.
 fn read_tag(bytes: &[u8], mut at: usize) -> (Tag, usize) {
     let mut tag = Tag::default();
     if bytes.get(at) == Some(&b'/') {
@@ -352,7 +300,6 @@ fn read_tag(bytes: &[u8], mut at: usize) -> (Tag, usize) {
     }
 }
 
-/// Where the body of a script or style that starts at `at` ends: at its closing tag.
 fn body_end(bytes: &[u8], at: usize, closing: &[u8]) -> usize {
     let mut look = at;
     while look < bytes.len() {
@@ -373,9 +320,7 @@ fn body_end(bytes: &[u8], at: usize, closing: &[u8]) -> usize {
     bytes.len()
 }
 
-/// `bytes`, a whole page, normalized as ClamAV normalizes HTML.
 pub fn normalize(bytes: &[u8]) -> Normalized {
-    // Carriage returns and NULs go, line feeds are spaces.
     let page: Vec<u8> = bytes
         .iter()
         .filter(|byte| !matches!(byte, 0 | b'\r'))
@@ -391,7 +336,6 @@ pub fn normalize(bytes: &[u8]) -> Normalized {
         match byte {
             b'<' => match page.get(at + 1) {
                 Some(b'!') => {
-                    // A comment, or a doctype: to the first `>`.
                     at = memchr::memchr(b'>', &page[at..]).map_or(page.len(), |end| at + end + 1);
                     notags.space();
                 }
@@ -477,7 +421,6 @@ mod tests {
                 "verify your account now".to_owned()
             )
         );
-        // NULs vanish; line feeds are spaces.
         assert_eq!(texts("pay\0pal\nlogin").0, "paypal login");
     }
 
@@ -518,7 +461,6 @@ mod tests {
     #[test]
     fn references_are_decoded_in_nocomment_only() {
         let normalized = normalize(b"A&amp;B &#80;&#x41;Y &lt;tag&gt; &copy; &euro; &bogus; &AMP;");
-        // Below 0xff a reference is that byte, not UTF-8; above, ClamAV writes it in hex.
         assert_eq!(
             normalized.nocomment,
             b"a&b pay <tag> \xa9 &#x20ac; &bogus; &amp;".as_slice()

@@ -1,26 +1,9 @@
-//! Looking for malware in the memory of running programs.
-//!
-//! A Cobalt Strike beacon, a Sliver or Meterpreter implant, an infostealer unpacked by its loader,
-//! or code injected into Explorer never needs to exist as a file: it is decrypted straight into a
-//! process. File scans cannot see it. During a turbo hunt the executable memory of every process
-//! the service can open is read and judged:
-//!
-//! - a signature or rule match there convicts the code;
-//! - a whole program image in memory no file backs is how reflective loaders work, and is reported
-//!   even without a match.
-//!
-//! Only executable memory that is private or mapped is read. Ordinary DLLs (image memory) are
-//! files the hunt already scanned, and data memory is not code.
-
-/// `PAGE_EXECUTE`, `PAGE_EXECUTE_READ`, `PAGE_EXECUTE_READWRITE`, `PAGE_EXECUTE_WRITECOPY`.
 const EXECUTABLE: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_PRIVATE: u32 = 0x2_0000;
 const MEM_MAPPED: u32 = 0x4_0000;
-/// `PAGE_GUARD`: reading it would trip the program's own guard.
 const PAGE_GUARD: u32 = 0x100;
 
-/// Whether a region is code that no file on disk accounts for.
 pub fn unbacked_code(state: u32, protect: u32, kind: u32) -> bool {
     state == MEM_COMMIT
         && protect & EXECUTABLE != 0
@@ -28,9 +11,6 @@ pub fn unbacked_code(state: u32, protect: u32, kind: u32) -> bool {
         && (kind == MEM_PRIVATE || kind == MEM_MAPPED)
 }
 
-/// Whether memory starts with a loaded Windows program image: `MZ`, a PE header where the DOS
-/// header says, and a machine type Windows runs. Reflective loaders copy one of these into memory
-/// they allocated themselves; the system loader never puts one in private memory.
 pub fn looks_like_loaded_image(bytes: &[u8]) -> bool {
     if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
         return false;
@@ -43,8 +23,6 @@ pub fn looks_like_loaded_image(bytes: &[u8]) -> bool {
     &header[..4] == b"PE\0\0" && matches!(machine, 0x014c | 0x8664 | 0xaa64)
 }
 
-/// The link time, entry point and image size from a PE header, which a loaded image shares with
-/// its file whatever address it was loaded at.
 pub fn image_identity(header: &[u8]) -> Option<(u32, u32, u32)> {
     if !looks_like_loaded_image(header) {
         return None;
@@ -59,21 +37,14 @@ pub fn image_identity(header: &[u8]) -> Option<(u32, u32, u32)> {
     Some((read(pe + 8)?, read(optional + 16)?, read(optional + 56)?))
 }
 
-/// Whether a process's image in memory is no longer the program its file holds: the header was
-/// overwritten or replaced. Process hollowing (FormBook, many loaders) starts a genuine program
-/// suspended and swaps its code for the malware's.
 pub fn hollowed(memory_header: &[u8], file_header: &[u8]) -> bool {
     match (image_identity(memory_header), image_identity(file_header)) {
         (Some(memory), Some(file)) => memory != file,
-        // The file is a program but what is mapped as it is not.
         (None, Some(_)) => true,
         _ => false,
     }
 }
 
-/// Which tool a named pipe's default name belongs to. Cobalt Strike's beacons and post-exploitation
-/// jobs, Covenant's grunts and PsExec-style remote execution all open pipes with fixed names
-/// unless their operator changes them.
 pub fn known_tool_pipe(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     let hex_tail = |prefix: &str| {
@@ -105,14 +76,12 @@ pub fn known_tool_pipe(name: &str) -> Option<&'static str> {
     None
 }
 
-/// What the hunt found in one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryFinding {
     pub process_id: u32,
     pub image: String,
     pub base: usize,
     pub size: usize,
-    /// The engine's name for what matched, or `None` for an image with no match.
     pub threat: Option<String>,
 }
 
@@ -126,11 +95,8 @@ mod platform {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 
-    /// Never more than this of one region is read.
     const MAX_REGION_BYTES: usize = 16 * 1024 * 1024;
-    /// Never more than this of one process: JIT-heavy programs (browsers, .NET) hold a lot.
     const MAX_PROCESS_BYTES: usize = 128 * 1024 * 1024;
-    /// The whole hunt reads at most this much, so it stays a matter of seconds.
     const MAX_TOTAL_BYTES: usize = 768 * 1024 * 1024;
 
     #[repr(C)]
@@ -215,8 +181,6 @@ mod platform {
         }
     }
 
-    /// Reads the executable memory of every process this service can open, judges it, and stops
-    /// what it convicts. Returns a line for each thing it stopped or found.
     pub fn hunt(engine: &DetectionEngine, first: &[u32]) -> Vec<String> {
         use windows_sys::Win32::System::Threading::OpenProcess;
         const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
@@ -268,13 +232,10 @@ mod platform {
         })
     }
 
-    /// The process's own image, where its PEB says it is: hollowed if that memory is not mapped
-    /// from a file, or its header no longer matches the program's file.
     fn hollowed_image(process: &Handle, process_id: u32, image: &str) -> Option<MemoryFinding> {
         use std::io::Read;
         const MEM_IMAGE: u32 = 0x100_0000;
         const PROCESS_BASIC_INFORMATION: u32 = 0;
-        /// `PEB::ImageBaseAddress` in the 64-bit PEB, which WOW64 processes have too.
         const IMAGE_BASE_OFFSET: usize = 0x10;
         let mut basic = ProcessBasicInformation::default();
         let status = unsafe {
@@ -303,8 +264,6 @@ mod platform {
         if queried == 0 {
             return None;
         }
-        // A program updated on disk while it kept running (a browser, a file Windows serviced)
-        // differs from its file for an innocent reason; it cannot be judged this way.
         let file_changed_since_start = std::fs::metadata(image)
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -329,7 +288,6 @@ mod platform {
         })
     }
 
-    /// Named pipes open now whose names are the defaults of attack tools.
     fn suspicious_pipes() -> Vec<String> {
         #[repr(C)]
         struct FindData {
@@ -459,11 +417,6 @@ mod platform {
         findings
     }
 
-    /// Stops convicted code. In a program that is not Windows' own, the whole process goes; in
-    /// Windows' own (Explorer, a service host), only the threads that started in the convicted
-    /// memory, since killing those processes takes the desktop or a service with it. A loaded
-    /// image with no signature match is reported, and stopped only in an unsigned program that
-    /// started during the pause.
     fn respond(finding: &MemoryFinding, started_during_pause: bool) -> Vec<String> {
         let path = std::path::Path::new(&finding.image);
         let name = path
@@ -483,8 +436,6 @@ mod platform {
             finding.base,
             finding.size
         );
-        // Packed and protected legitimate programs unpack themselves this way too, so an image
-        // with no match only stops an unsigned program that started during the pause.
         if finding.threat.is_none() && (signed || !started_during_pause) {
             return vec![format!("{name}: {what}, left running; check it")];
         }
@@ -500,12 +451,10 @@ mod platform {
         }
     }
 
-    /// Terminates the threads of `process_id` whose start address lies in `[base, base + size)`.
     fn kill_threads_in(process_id: u32, base: usize, size: usize) -> usize {
         const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
         const THREAD_QUERY_INFORMATION: u32 = 0x0040;
         const THREAD_TERMINATE: u32 = 0x0001;
-        /// `THREADINFOCLASS::ThreadQuerySetWin32StartAddress`.
         const THREAD_START_ADDRESS: u32 = 9;
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot == -1 || snapshot == 0 {
@@ -605,12 +554,10 @@ mod tests {
     #[test]
     fn a_hollowed_image_no_longer_matches_its_file() {
         let mut file = image(0x8664);
-        // Link time, entry point and image size in the PE and optional headers.
         file[0x80 + 8..0x80 + 12].copy_from_slice(&0x6000_0000u32.to_le_bytes());
         file[0x80 + 24 + 16..0x80 + 24 + 20].copy_from_slice(&0x1234u32.to_le_bytes());
         file[0x80 + 24 + 56..0x80 + 24 + 60].copy_from_slice(&0x9000u32.to_le_bytes());
         let mut loaded = file.clone();
-        // Loading changes the image base field, not what identifies the program.
         loaded[0x80 + 24 + 24..0x80 + 24 + 32].copy_from_slice(&0x7FF6_0000_0000u64.to_le_bytes());
         assert!(!hollowed(&loaded, &file));
 

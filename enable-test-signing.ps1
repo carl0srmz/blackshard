@@ -13,15 +13,10 @@ if (-not (Test-Path -LiteralPath $driverPath)) {
 }
 
 $subject = "CN=blackshard development test"
-# Anything left in LocalMachine\My under this subject is a signing key from an earlier run of an
-# older copy of this script, which kept its key. Any administrator, or malware running as one,
-# could use it to sign code this machine trusts as a root, so it goes.
 Get-ChildItem -LiteralPath "Cert:\LocalMachine\My" |
     Where-Object Subject -eq $subject |
     ForEach-Object { Remove-Item -LiteralPath $_.PSPath -DeleteKey }
 
-# A fresh certificate every run, whose private key exists only until blackshard.sys is signed.
-# Only its public half stays, in Root and TrustedPublisher, where it can verify but never sign.
 $certificate = New-SelfSignedCertificate `
     -Type CodeSigningCert `
     -Subject $subject `

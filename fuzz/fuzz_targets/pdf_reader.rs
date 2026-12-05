@@ -3,8 +3,6 @@
 use blackshard::pdf;
 use libfuzzer_sys::fuzz_target;
 
-// The PDF reader on its own, at libFuzzer's speed rather than the whole pipeline's: objects and
-// their values, object streams, every stream filter, and what the document does by itself.
 fuzz_target!(|data: &[u8]| {
     if data.len() > 1024 * 1024 {
         return;

@@ -1,5 +1,3 @@
-// A GUI program: started from the Start menu it used to open a console window beside itself.
-// Tests keep the console subsystem so their output is visible.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use blackshard::*;
@@ -407,8 +405,6 @@ fn apply_service_health(runtime: &SharedUiState, health: ServiceHealthSnapshot) 
     };
     state.tier = health.tier;
     state.driver = match (health.tier, &health.connection) {
-        // With no driver installed the service never opens the port, so the connection state is
-        // meaningless here and would otherwise sit on "Checking" forever.
         (blackshard::readiness::ProtectionTier::Userland, _) => DriverStatus::NotRequired,
         (_, ServiceConnection::Connecting) => DriverStatus::Checking,
         (_, ServiceConnection::Connected) => DriverStatus::Connected,
@@ -435,8 +431,6 @@ fn apply_service_health(runtime: &SharedUiState, health: ServiceHealthSnapshot) 
                     .to_owned(),
             )
         }
-        // Readiness already accounts for the tier, so a userland install that reached Ready is
-        // genuinely active; requiring a kernel connection here would have contradicted it.
         ServiceLifecycle::Running
             if matches!(health.readiness, Some(readiness::ReadinessState::Ready))
                 && (health.tier == readiness::ProtectionTier::Userland
@@ -487,8 +481,6 @@ fn start_service_health_monitor(runtime: SharedUiState) {
         Ok(health) => apply_service_health(runtime, health),
         Err(error) => set_health_read_error(runtime, &error),
     };
-    // Once before the window exists, so the app knows whether the service is up before it
-    // tries to talk to it.
     read_health(&runtime);
     thread::spawn(move || loop {
         thread::sleep(HEALTH_POLL_INTERVAL);
@@ -609,8 +601,6 @@ fn run_ui() -> Result<(), Box<dyn Error>> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            // Fits a 1024 by 768 screen with the taskbar and title bar, as on a small laptop or
-            // a test VM; the layout holds down to the minimum.
             .with_inner_size([960.0, 660.0])
             .with_min_inner_size([720.0, 480.0])
             .with_icon(
@@ -619,8 +609,6 @@ fn run_ui() -> Result<(), Box<dyn Error>> {
             ),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        // Windows otherwise cascades new windows from the top left, and on a small screen this
-        // one opened partly off its right edge.
         centered: true,
         ..Default::default()
     };
@@ -637,7 +625,6 @@ fn run_ui() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // Before anything can load a DLL by name: see blackshard::dll_search.
     let dll_search_restricted = blackshard::dll_search::restrict();
     if matches!(
         std::env::args().nth(1).as_deref(),
@@ -672,8 +659,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(exit_code) = corpus_evaluation_exit_code() {
         std::process::exit(exit_code);
     }
-    // The sign-in Run key starts the notification helper through this windowless program: the
-    // helper is the service program, which would otherwise open a console window to run in.
     if std::env::args().nth(1).as_deref() == Some(NOTIFICATION_AGENT_ARGUMENT) {
         std::process::exit(match ui::start_notification_agent() {
             Ok(()) => 0,
@@ -683,8 +668,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     run_ui().inspect_err(|error| show_startup_error(&error.to_string()))
 }
 
-/// The command-line modes write to the terminal they were started from; a GUI program has no
-/// console of its own.
 #[cfg(windows)]
 fn attach_parent_console() {
     #[link(name = "kernel32")]
@@ -692,15 +675,12 @@ fn attach_parent_console() {
         fn AttachConsole(process_id: u32) -> i32;
     }
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-    // Fails harmlessly when there is no parent console, as when started from Explorer.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
-/// Without a console, a window that fails to open (no usable graphics adapter, say) would leave
-/// nothing behind at all.
 #[cfg(windows)]
 fn show_startup_error(message: &str) {
     #[link(name = "user32")]

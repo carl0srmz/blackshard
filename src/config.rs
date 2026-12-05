@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
-/// Far more than any real exclusion list; the service reads this file before it has anything else.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
-/// The longest a pause may last; real-time protection comes back on by itself after it.
 pub const MAX_PAUSE_MINUTES: i64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,32 +19,21 @@ pub struct Settings {
     pub ransomware_protection: bool,
 
     pub ransomware_block_mode: bool,
-    /// Keep a copy of a document before an unknown program changes it, so a program that turns
-    /// out to be ransomware can be undone. Part of ransomware protection.
     pub rollback_documents: bool,
     pub automatic_quarantine: bool,
     pub notify_on_detection: bool,
     pub scan_archives: bool,
     pub scan_network_drives: bool,
     pub low_resource_mode: bool,
-    /// Also convict potentially unwanted programs: adware, bundlers, scareware. Off by default,
-    /// since it flags some legitimate software too.
     pub detect_pua: bool,
     pub max_file_size_mb: u64,
     pub worker_count: usize,
     pub definition_update_interval_hours: u64,
     pub exclusions: Vec<PathBuf>,
-    /// Set by the service when it sends settings to someone who is not an administrator, with
-    /// `exclusions` left empty: the list says exactly where blackshard does not look. Settings
-    /// saved back with this set add their `exclusions` to the real list instead of replacing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclusions_withheld: bool,
-    /// Real-time protection is off until this moment, then back on by itself.
     pub paused_until: Option<DateTime<Utc>>,
-    /// When the latest pause began. Kept after it ends, so the turbo hunt that follows knows which
-    /// programs started while protection was down.
     pub paused_at: Option<DateTime<Utc>>,
-    /// `exclusions` resolved to comparison keys, computed on first use. See `is_excluded`.
     #[serde(skip)]
     exclusion_keys: OnceLock<Vec<String>>,
 }
@@ -60,7 +47,6 @@ impl Default for Settings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             real_time_protection: true,
             ransomware_protection: true,
-            // Stopping the writer is the point; audit mode only watches files get encrypted.
             ransomware_block_mode: true,
             rollback_documents: true,
             automatic_quarantine: true,
@@ -83,7 +69,6 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> io::Result<Self> {
-        // Not following links, and bounded, like every other file the service reads at startup.
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -118,18 +103,14 @@ impl Settings {
         atomic_file::write(path, &bytes)
     }
 
-    /// Whether a timed pause is in effect right now.
     pub fn is_paused(&self) -> bool {
         self.paused_until.is_some_and(|until| Utc::now() < until)
     }
 
-    /// Whether files are checked as they open and run: switched on and not paused. Every
-    /// real-time decision asks this rather than reading `real_time_protection` directly.
     pub fn real_time_active(&self) -> bool {
         self.real_time_protection && !self.is_paused()
     }
 
-    /// Pauses real-time protection for `minutes`, at most [`MAX_PAUSE_MINUTES`].
     pub fn pause_for(&mut self, minutes: i64) {
         let now = Utc::now();
         self.paused_at = Some(now);
@@ -137,14 +118,11 @@ impl Settings {
             Some(now + chrono::Duration::minutes(minutes.clamp(1, MAX_PAUSE_MINUTES)));
     }
 
-    /// Ends any pause and switches real-time protection on.
     pub fn resume(&mut self) {
         self.real_time_protection = true;
         self.paused_until = None;
     }
 
-    /// What changes if `self` replaces `current`, one plain line each, for the administrator to
-    /// confirm in the elevated helper's own window. Changes that weaken protection come first.
     pub fn describe_changes_from(&self, current: &Settings) -> Vec<String> {
         let mut weaker = Vec::new();
         let mut other = Vec::new();
@@ -263,17 +241,10 @@ impl Settings {
         weaker
     }
 
-    /// In the private `State` folder: the exclusions say exactly where blackshard does not look.
     pub fn default_machine_path() -> PathBuf {
         crate::paths::state_dir().join("settings.json")
     }
 
-    /// Whether `path` is an exclusion or lies inside one.
-    ///
-    /// This runs for every real-time event, so it touches no file system: the exclusions are
-    /// resolved once, and the candidate is compared as text. Callers therefore pass a path that is
-    /// already final: the path of an opened handle, a kernel device path, or a path found under a
-    /// canonicalised scan root.
     pub fn is_excluded(&self, path: &Path) -> bool {
         let candidate = comparison_key(path);
         self.exclusion_keys().iter().any(|exclusion| {
@@ -283,8 +254,6 @@ impl Settings {
         })
     }
 
-    /// Each exclusion canonicalised, in both its drive-letter and kernel device form, since
-    /// real-time events arrive as `\Device\HarddiskVolumeN\...` paths.
     fn exclusion_keys(&self) -> &[String] {
         self.exclusion_keys.get_or_init(|| {
             let mut keys = Vec::new();
@@ -309,13 +278,10 @@ impl Settings {
 
     fn validate(&mut self) {
         self.schema_version = SETTINGS_SCHEMA_VERSION;
-        // Only ever meaningful in transit; a file always holds the whole list.
         self.exclusions_withheld = false;
         self.max_file_size_mb = self.max_file_size_mb.clamp(1, 4_096);
         self.worker_count = self.worker_count.clamp(1, 16);
         self.definition_update_interval_hours = self.definition_update_interval_hours.clamp(1, 24);
-        // A pause that ends in the past is over; one set further out than the limit is cut back,
-        // so a hand-edited or stale file cannot leave protection off for days.
         let latest = Utc::now() + chrono::Duration::minutes(MAX_PAUSE_MINUTES);
         self.paused_until = self
             .paused_until
@@ -328,13 +294,10 @@ impl Settings {
     }
 }
 
-/// Canonicalises a path, then reduces it to its comparison key.
 fn resolved_key(path: &Path) -> String {
     comparison_key(&canonicalize_with_missing_tail(path))
 }
 
-/// Case-folded path text without Win32 namespace prefixes or trailing separators, so
-/// `\\?\C:\Temp\`, `C:/temp` and `\\?\GLOBALROOT\Device\X\temp` compare as their plain forms.
 fn comparison_key(path: &Path) -> String {
     let lower = path.to_string_lossy().replace('/', "\\").to_lowercase();
     let key = if let Some(rest) = lower.strip_prefix(r"\\?\globalroot") {
@@ -352,7 +315,6 @@ fn comparison_key(path: &Path) -> String {
     key.trim_end_matches('\\').to_owned()
 }
 
-/// Rewrites a `c:\...` key into the `\device\harddiskvolumen\...` form the minifilter reports.
 #[cfg(windows)]
 fn device_form(key: &str) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
@@ -368,7 +330,6 @@ fn device_form(key: &str) -> Option<String> {
     if written == 0 {
         return None;
     }
-    // The result is a list of NUL-terminated names; the first is the current mapping.
     let device = target.split(|unit| *unit == 0).next()?;
     let device = String::from_utf16(device).ok()?.to_lowercase();
     Some(format!("{device}{}", &key[2..]))
@@ -471,7 +432,6 @@ mod tests {
         let mut settings = Settings::default();
         settings.add_exclusion(excluded.clone());
 
-        // Callers pass final paths, so the test does too.
         let excluded = fs::canonicalize(&excluded).unwrap();
         let sibling = fs::canonicalize(&sibling).unwrap();
         assert!(settings.is_excluded(&excluded.join("file.bin")));

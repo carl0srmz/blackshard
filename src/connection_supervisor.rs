@@ -27,11 +27,6 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 const HRESULT_IO_PENDING: i32 = (0x8007_0000u32 | ERROR_IO_PENDING) as i32;
 const RECEIVE_WAIT_MILLISECONDS: u32 = 250;
 
-/// How many real-time scan workers to run: one per CPU, at least two and at most eight.
-///
-/// This used to be the "scan workers" setting, which low-resource mode keeps small to throttle
-/// on-demand scans: one worker on a two-CPU machine. Real-time requests are a person or a program
-/// waiting, and an idle worker costs nothing, so they are not throttled with it.
 fn realtime_worker_count() -> usize {
     thread::available_parallelism()
         .map(usize::from)
@@ -39,12 +34,6 @@ fn realtime_worker_count() -> usize {
         .clamp(2, 8)
 }
 
-/// How long a request may wait for a free worker when every one is busy: half of what the driver
-/// waits for its verdict (blackshard_driver.c), leaving the other half for the scan.
-///
-/// A full queue used to let the request through unscanned at once, though the driver would have
-/// waited a second and a half for an open and longer for anything else: a burst of opens behind
-/// one large file was enough to let files past unjudged.
 fn queue_wait_budget(operation: u32) -> Duration {
     Duration::from_millis(match operation {
         OPERATION_EXECUTE_SECTION => 15_000,
@@ -54,9 +43,6 @@ fn queue_wait_budget(operation: u32) -> Duration {
     })
 }
 
-/// Queues `item` for a worker, waiting up to its [`queue_wait_budget`] for room. Returns a request
-/// the driver had already stopped waiting for, dropped to make room (see `deadline_queue`). Gives
-/// the item back if the queue stayed full, or if the workers are gone.
 fn queue_for_worker(
     queue: &DeadlineQueue<Box<WorkItem>>,
     mut item: Box<WorkItem>,
@@ -229,8 +215,6 @@ pub fn connection_loop(
         let worker_count = realtime_worker_count();
 
         log::info!("Spawning {} realtime workers", worker_count);
-        // Requests are about 6 KB each (a path and a command line), so the queue holds boxes:
-        // handing one over moves a pointer.
         let queue = DeadlineQueue::<Box<WorkItem>>::new(worker_count * 32);
         let follow_ups = DeadlineQueue::<FollowUp>::new(FOLLOW_UP_QUEUE);
         let follow_up_thread = {
@@ -277,7 +261,6 @@ pub fn connection_loop(
             let worker_verdict_cache = Arc::clone(&verdict_cache);
             let worker_definition_generation = Arc::clone(&definition_generation);
             let worker_follow_ups = Arc::clone(&follow_ups);
-            // Named, so a panic in the service log says which thread it took down.
             let spawned = thread::Builder::new()
                 .name(format!("realtime-worker-{index}"))
                 .spawn(move || {
@@ -329,7 +312,6 @@ pub fn connection_loop(
             }
 
             let path = notification_path(&message.notification);
-            // Telemetry the driver does not wait on; nothing to scan or reply to yet.
             if message.notification.operation == OPERATION_IMAGE_LOAD {
                 log::debug!(
                     "Process {} loaded {path:?}",
@@ -347,7 +329,6 @@ pub fn connection_loop(
             match queue_for_worker(&queue, item, &stop) {
                 Ok(None) => {}
                 Ok(Some(stale)) => {
-                    // Already let through by the driver; its file is scanned at its next open.
                     let dropped = counters
                         .lock()
                         .map(|mut value| {
@@ -445,7 +426,6 @@ mod tests {
     use crate::realtime::OPERATION_OPEN;
 
     fn item(operation: u32) -> Box<WorkItem> {
-        // A notification is plain data; zeros are a valid, empty one.
         let mut message: BlackshardMessage = unsafe { std::mem::zeroed() };
         message.notification.operation = operation;
         Box::new(WorkItem {
@@ -464,7 +444,6 @@ mod tests {
         let consumer = queue.consumer();
         let stop = AtomicBool::new(false);
         queue_for_worker(&queue, item(OPERATION_OPEN), &stop).unwrap();
-        // A worker frees a slot after 50 ms, well within an open's budget.
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
             let first = consumer.take().unwrap();
@@ -493,7 +472,6 @@ mod tests {
         let waited = started.elapsed();
         assert!(waited >= queue_wait_budget(OPERATION_OPEN), "{waited:?}");
         assert!(waited < Duration::from_secs(1), "{waited:?}");
-        // Program starts get longer than opens; the driver waits longer for them too.
         assert!(queue_wait_budget(OPERATION_PROCESS_CREATE) > queue_wait_budget(OPERATION_OPEN));
     }
 
@@ -503,7 +481,6 @@ mod tests {
         let queue = DeadlineQueue::new(1);
         let _consumer = queue.consumer();
         let stop = AtomicBool::new(false);
-        // Received long enough ago that the driver stopped waiting for it.
         let mut stale = item(OPERATION_OPEN);
         stale.received_at = Instant::now() - Duration::from_secs(5);
         assert!(queue_for_worker(&queue, stale, &stop).unwrap().is_none());
@@ -512,11 +489,9 @@ mod tests {
         let dropped = queue_for_worker(&queue, item(OPERATION_OPEN), &stop)
             .unwrap()
             .expect("the stale request makes room");
-        // At once, without waiting for a worker.
         assert!(started.elapsed() < queue_wait_budget(OPERATION_OPEN));
         assert_eq!(crate::scan_priority::realtime_in_flight(), 2);
         drop(dropped);
-        // Dropped, it no longer holds on-demand scans back.
         assert_eq!(crate::scan_priority::realtime_in_flight(), 1);
         assert_eq!(queue.len(), 1);
     }
