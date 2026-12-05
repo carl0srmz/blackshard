@@ -205,6 +205,9 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Windows' own Cortana scripts are no longer flagged as `Suspicious.Office.AutoExecShell`: between
+  them they name `autoOpen`, `createObject` and `rundll32`. The macro rule now also needs Visual
+  Basic (`End Sub`, `End Function` or `Attribute VB_`), which every macro module Office stores has.
 - React bundles are no longer taken for HTML smuggling pages. React writes `<script>` into an
   element it creates, so a script built with it that also makes blob downloads and carries a
   base64 asset met every part of the check; Windows' own shell has one. A page now starts with

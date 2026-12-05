@@ -78,11 +78,16 @@ rule blackshard_office_macro_autoexec_shell_chain {
         $payload1 = "powershell" ascii wide nocase
         $payload2 = "mshta" ascii wide nocase
         $payload3 = "rundll32" ascii wide nocase
+        $vba1 = "End Sub" ascii wide nocase
+        $vba2 = "End Function" ascii wide nocase
+        $vba3 = "Attribute VB_" ascii wide
     condition:
         // Executables mention these words as ordinary strings, and so do large scripts and
-        // bundles; the macro text this looks for is a few kilobytes of Visual Basic.
+        // bundles; the macro text this looks for is a few kilobytes of Visual Basic, which ends
+        // its procedures and names its modules as no JavaScript does (Windows' own Cortana
+        // scripts have an `autoOpen`, a `createObject` and a `rundll32` between them).
         not (uint16(0) == 0x5A4D) and filesize < 1MB
-            and 1 of ($auto*) and 1 of ($shell*) and 1 of ($payload*)
+            and 1 of ($auto*) and 1 of ($shell*) and 1 of ($payload*) and 1 of ($vba*)
 }
 "#;
 
@@ -562,6 +567,13 @@ mod tests {
         let mut large = macro_text.as_bytes().to_vec();
         large.resize(2 << 20, b' ');
         assert!(!matched(&large));
+        // A script naming the same things, as Windows' own Cortana scripts do: no Visual Basic.
+        let script = b"function autoOpen(){var s=createObject('x');run('rundll32 a.dll')}";
+        assert!(!matched(script));
+        // A module as Office stores it, once decompressed, names itself.
+        let module = b"Attribute VB_Name = \"Module1\"\r\nSub Document_Open()\r\n\
+            CreateObject(\"Shell.Application\").ShellExecute \"mshta\", u\r\n";
+        assert!(matched(module));
     }
 
     #[test]
