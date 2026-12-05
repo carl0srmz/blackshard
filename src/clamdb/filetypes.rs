@@ -17,11 +17,21 @@ const FUNCTIONALITY_LEVEL: u32 = 255;
 /// How much of a file ClamAV reads to type it.
 const TYPED_BYTES: usize = 1024;
 
+/// How ClamAV would treat a file, by its type: what it matches it as, beyond its own bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Typing {
+    /// A mail message: the signatures for mail apply to its own bytes.
+    pub mail: bool,
+    /// A page, normalized as HTML (see `htmlnorm`).
+    pub html: bool,
+    /// Text, normalized as text (see `textnorm`).
+    pub text: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileTypes {
-    /// Bytes at a fixed place, and whether the type they give is a script, which is normalized as
-    /// text whatever it looks like.
-    fixed: Vec<(usize, Vec<u8>, bool)>,
+    /// Bytes at a fixed place, and the type they give.
+    fixed: Vec<(usize, Vec<u8>, String)>,
     /// Magic in body-signature form, each named by the type it gives, matched against a file's
     /// first kilobyte.
     head: PatternSet,
@@ -53,7 +63,7 @@ impl FileTypes {
                 let (Ok(offset), Ok(magic)) = (offset.parse::<usize>(), hex::decode(magic)) else {
                     return false;
                 };
-                self.fixed.push((offset, magic, *given == "CL_TYPE_SCRIPT"));
+                self.fixed.push((offset, magic, (*given).to_owned()));
                 true
             }
             // A rule placed from the end of the file cannot be judged on its first kilobyte.
@@ -74,33 +84,88 @@ impl FileTypes {
         self.html.build();
     }
 
-    /// Whether ClamAV normalizes `bytes`, a whole file, as text.
-    pub fn normalizes_as_text(&self, bytes: &[u8]) -> bool {
-        if let Some(script) = self
-            .fixed
+    /// The type magic at a fixed place gives `bytes`, if any does.
+    fn fixed_type(&self, bytes: &[u8]) -> Option<&str> {
+        self.fixed
             .iter()
             .find(|(offset, magic, _)| {
                 bytes
                     .get(*offset..)
                     .is_some_and(|rest| rest.starts_with(magic))
             })
-            .map(|(.., script)| *script)
-        {
-            return script;
+            .map(|(.., given)| given.as_str())
+    }
+
+    /// How ClamAV treats `bytes`, all of a file when `whole` and otherwise its start, which is
+    /// typed for mail only: the HTML magic is searched for in the whole file.
+    ///
+    /// - Mail: magic at a fixed place (`From: `, `Received: `, ...), or mail magic in the first
+    ///   kilobyte of a text file.
+    /// - HTML: a text file (ASCII; UTF-16 pages ClamAV converts first, which is not done here), or
+    ///   a GIF, which a page can hide behind, in which the HTML magic turns up, and whose first
+    ///   kilobyte no other magic retypes.
+    /// - Text: a script by its magic, whatever it looks like, or a text file no magic retypes, in
+    ///   which no HTML magic turns up.
+    pub fn classify(&self, bytes: &[u8], whole: bool) -> Typing {
+        let head = &bytes[..bytes.len().min(TYPED_BYTES)];
+        let retype = || self.head.scan(head, head.len() as u64, false).found;
+        let html_anywhere = || {
+            whole
+                && self
+                    .html
+                    .scan(bytes, bytes.len() as u64, false)
+                    .found
+                    .is_some()
+        };
+        if let Some(given) = self.fixed_type(bytes) {
+            let gif =
+                matches!(given, "CL_TYPE_GIF" | "CL_TYPE_GRAPHICS") && bytes.starts_with(b"GIF");
+            let html = gif
+                && whole
+                && match retype() {
+                    Some(retyped) => retyped == "CL_TYPE_HTML",
+                    None => html_anywhere(),
+                };
+            return Typing {
+                mail: given == "CL_TYPE_MAIL",
+                html,
+                text: whole && given == "CL_TYPE_SCRIPT",
+            };
         }
         if !super::textnorm::is_text(bytes) {
-            return false;
+            return Typing::default();
         }
-        let head = &bytes[..bytes.len().min(TYPED_BYTES)];
-        self.head
-            .scan(head, head.len() as u64, false)
-            .found
-            .is_none()
-            && self
-                .html
-                .scan(bytes, bytes.len() as u64, false)
-                .found
-                .is_none()
+        match retype() {
+            Some(retyped) => Typing {
+                mail: retyped == "CL_TYPE_MAIL",
+                html: whole && retyped == "CL_TYPE_HTML" && !bytes.starts_with(&[0xff, 0xfe]),
+                text: false,
+            },
+            None if !whole => Typing::default(),
+            None => {
+                let page = html_anywhere();
+                Typing {
+                    mail: false,
+                    html: page && !bytes.starts_with(&[0xff, 0xfe]),
+                    text: !page,
+                }
+            }
+        }
+    }
+
+    /// Whether ClamAV normalizes `bytes`, a whole file, as text.
+    pub fn normalizes_as_text(&self, bytes: &[u8]) -> bool {
+        self.classify(bytes, true).text
+    }
+
+    /// Whether ClamAV normalizes `bytes`, a whole file, as HTML.
+    pub fn normalizes_as_html(&self, bytes: &[u8]) -> bool {
+        self.classify(bytes, true).html
+    }
+
+    /// Whether ClamAV takes `bytes`, a whole file or its start, for a mail message.
+    pub fn types_as_mail(&self, bytes: &[u8]) -> bool {
+        self.classify(bytes, false).mail
     }
 
     /// How many rules were kept, for tests.

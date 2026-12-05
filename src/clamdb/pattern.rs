@@ -55,10 +55,14 @@ enum Target {
     Java,
     /// Text as ClamAV normalizes it (see `textnorm`): never a file's own bytes.
     Text,
+    /// A page as ClamAV normalizes HTML (see `htmlnorm`): never a file's own bytes either.
+    Html,
+    /// A mail message, as ClamAV's file type magic tells one (see `filetypes`): its own bytes.
+    Mail,
 }
 
 impl Target {
-    const ALL: [Target; 9] = [
+    const ALL: [Target; 11] = [
         Self::Any,
         Self::Pe,
         Self::Ole2,
@@ -68,6 +72,8 @@ impl Target {
         Self::Graphics,
         Self::Java,
         Self::Text,
+        Self::Html,
+        Self::Mail,
     ];
 
     fn index(self) -> usize {
@@ -81,6 +87,8 @@ impl Target {
             Self::Graphics => 6,
             Self::Java => 7,
             Self::Text => 8,
+            Self::Html => 9,
+            Self::Mail => 10,
         }
     }
 
@@ -90,6 +98,8 @@ impl Target {
             "0" => Self::Any,
             "1" => Self::Pe,
             "2" => Self::Ole2,
+            "3" => Self::Html,
+            "4" => Self::Mail,
             "5" => Self::Graphics,
             "6" => Self::Elf,
             "7" => Self::Text,
@@ -134,7 +144,8 @@ impl Target {
                 head.starts_with(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0])
                     && matches!(head[7], 0x20..=0x3f)
             }),
-            Self::Text => false,
+            // Mail is told by the database's file type magic, which the caller holds.
+            Self::Text | Self::Html | Self::Mail => false,
         }
     }
 }
@@ -837,7 +848,7 @@ fn classes_of(signature: &Signature) -> u16 {
             // the kinds, and normalized text is scanned as a file of no kind.
             None if matches!(
                 signature.target,
-                Target::Graphics | Target::Java | Target::Text
+                Target::Graphics | Target::Java | Target::Text | Target::Html | Target::Mail
             ) =>
             {
                 kind == 0
@@ -1747,10 +1758,24 @@ impl PatternSet {
         truncated: bool,
         container: Option<super::container::Container>,
     ) -> Scanned<'_> {
-        let view = View {
+        self.scan_typed(text, file_size, truncated, container, false)
+    }
+
+    /// [`PatternSet::scan_in`], and with `mail` the signatures for mail apply too: ClamAV matches
+    /// them against the raw bytes of a file its file type magic calls a mail message.
+    pub fn scan_typed(
+        &self,
+        text: &[u8],
+        file_size: u64,
+        truncated: bool,
+        container: Option<super::container::Container>,
+        mail: bool,
+    ) -> Scanned<'_> {
+        let mut view = View {
             container,
             ..View::of(text, file_size, truncated)
         };
+        view.applies[Target::Mail.index()] = mail;
         self.scan_as(text, view)
     }
 
@@ -1761,9 +1786,28 @@ impl PatternSet {
         normalized: &[u8],
         container: Option<super::container::Container>,
     ) -> Scanned<'_> {
+        self.scan_normalized(normalized, Target::Text, container)
+    }
+
+    /// [`PatternSet::scan`] for one of the texts ClamAV makes of a page (see `htmlnorm`): matched
+    /// against the signatures for HTML and those for any file, as a whole file of its own.
+    pub fn scan_normalized_html(
+        &self,
+        normalized: &[u8],
+        container: Option<super::container::Container>,
+    ) -> Scanned<'_> {
+        self.scan_normalized(normalized, Target::Html, container)
+    }
+
+    fn scan_normalized(
+        &self,
+        normalized: &[u8],
+        target: Target,
+        container: Option<super::container::Container>,
+    ) -> Scanned<'_> {
         let mut applies = [false; Target::ALL.len()];
         applies[Target::Any.index()] = true;
-        applies[Target::Text.index()] = true;
+        applies[target.index()] = true;
         let view = View {
             file_size: normalized.len() as u64,
             truncated: false,
@@ -2422,7 +2466,7 @@ fn parse_line_with(line: &str, min_fixed: usize) -> Parsed {
         return Parsed::Unsupported("ndb: malformed line");
     }
     let Some(target) = Target::from_number(fields[1].trim()) else {
-        return Parsed::Unsupported("ndb: target type (HTML, mail, Flash, ...)");
+        return Parsed::Unsupported("ndb: target type (Flash, ...)");
     };
     let Some(offset) = parse_offset(fields[2].trim()) else {
         return Parsed::Unsupported("ndb: offset form");
@@ -3985,7 +4029,7 @@ mod tests {
             "Unsupported.Nested:0:*:(aa|(bb|cc))11223344556677889900",
             "Unsupported.Offset:1:VI:11223344556677889900",
             "Unsupported.EpOutsidePe:0:EP+0:11223344556677889900",
-            "Unsupported.Html:3:*:11223344556677889900",
+            "Unsupported.Flash:11:*:11223344556677889900",
             "garbage",
             "",
         ]);

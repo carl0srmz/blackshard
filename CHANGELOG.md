@@ -91,6 +91,11 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- ClamAV's signatures for web pages and mail are used: 5,741 more signatures (phishing pages and
+  mails, script droppers, exploit pages). A page is matched as ClamAV normalizes it, without
+  comments and then without tags, in lower case with single spaces and character references
+  decoded, so the way a page writes its text does not hide it; mail signatures are matched
+  against files ClamAV's file type magic calls mail.
 - HTML smuggling is flagged as suspicious (`Suspicious.HTML.Smuggling`): a page that carries a
   program, script, disk image or archive inside itself as base64 and builds a download of it in
   the browser, which brings the payload past mail and web filters. Every part is needed: the page,

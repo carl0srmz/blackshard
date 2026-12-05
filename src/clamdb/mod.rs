@@ -2,6 +2,7 @@ pub mod container;
 pub mod cvd;
 pub mod downloader;
 pub mod filetypes;
+pub mod htmlnorm;
 pub mod logical;
 pub mod native_index;
 pub mod pattern;

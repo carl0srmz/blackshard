@@ -677,17 +677,44 @@ impl NativeIndex {
             threat_name: name.to_owned(),
             origin: MatchOrigin::Pattern,
         };
+        // Typed once: a page or text is normalized only when all of it is here, and not too big.
+        let whole = !truncated && file_size <= super::htmlnorm::MAX_NORMALIZED_PAGE;
+        let typing = self.file_types.classify(sample, whole);
+        // A mail message is matched as it is against the signatures for mail.
         let raw = self
             .patterns
-            .scan_in(sample, file_size, truncated, container);
-        if raw.found.is_some()
-            || truncated
-            || file_size > super::textnorm::MAX_NORMALIZED_FILE
-            || !self.file_types.normalizes_as_text(sample)
-        {
+            .scan_typed(sample, file_size, truncated, container, typing.mail);
+        if raw.found.is_some() || truncated {
             return PatternOutcome {
                 matched: raw.found.map(found),
                 complete: raw.complete,
+            };
+        }
+        let mut complete = raw.complete;
+        if typing.html {
+            // A page is matched against HTML signatures only as ClamAV normalizes it: its text
+            // without comments, then (for a page of up to 2 MB) its text without tags.
+            let page = super::htmlnorm::normalize(sample);
+            let mut texts = vec![&page.nocomment];
+            if file_size <= super::htmlnorm::MAX_NOTAGS_PAGE {
+                texts.push(&page.notags);
+            }
+            for text in texts {
+                let scanned = self.patterns.scan_normalized_html(text, container);
+                complete &= scanned.complete;
+                if let Some(name) = scanned.found {
+                    return PatternOutcome {
+                        matched: Some(found(name)),
+                        complete,
+                    };
+                }
+            }
+            // A page is not normalized as text too: ClamAV leaves it to the HTML signatures.
+        }
+        if file_size > super::textnorm::MAX_NORMALIZED_FILE || !typing.text {
+            return PatternOutcome {
+                matched: None,
+                complete,
             };
         }
         // Text ClamAV would normalize is matched again, normalized, against the signatures
@@ -696,7 +723,7 @@ impl NativeIndex {
         let text = self.patterns.scan_normalized_text(&normalized, container);
         PatternOutcome {
             matched: text.found.map(found),
-            complete: raw.complete && text.complete,
+            complete: complete && text.complete,
         }
     }
 
@@ -1035,7 +1062,7 @@ mod tests {
         write(
             directory.path(),
             "main.ndb",
-            "Win.Test.Family:0:*:deadbeef00112233\nUnsupported.Sig:3:*:11223344556677889900",
+            "Win.Test.Family:0:*:deadbeef00112233\nUnsupported.Sig:11:*:11223344556677889900",
         );
         let mut index = NativeIndex::new();
         let stats = index
@@ -1653,5 +1680,96 @@ mod tests {
             b' ',
         );
         assert_eq!(matched(&index, &big), None);
+    }
+
+    /// A database of signatures written against normalized HTML, with the magic that types a
+    /// page.
+    fn html_index() -> NativeIndex {
+        let directory = tempfile::tempdir().unwrap();
+        write(
+            directory.path(),
+            "daily.ndb",
+            &format!(
+                "Html.Test.PhishLink:3:*:{}
+Html.Test.Words:3:*:{}",
+                hex::encode("http://login-verify.example.test/secure"),
+                hex::encode("your account will be suspended")
+            ),
+        );
+        write(
+            directory.path(),
+            "daily.ftm",
+            "1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+             1:*:3c6120*(68|48)(72|52)6566:HTML data:CL_TYPE_ANY:CL_TYPE_HTML",
+        );
+        let mut index = NativeIndex::new();
+        let stats = index
+            .load_from_directory(directory.path(), LoadOptions::default())
+            .unwrap();
+        assert_eq!(stats.patterns, 2);
+        index
+    }
+
+    #[test]
+    fn html_signatures_match_pages_as_clamav_normalizes_them() {
+        let index = html_index();
+        // The link, written in capitals and quoted with apostrophes, as a page would.
+        let page = b"<html><body><!-- tracking -->
+<A HREF='HTTP://Login-Verify.Example.TEST/secure?id=1'>                     Sign in</A></body></html>";
+        assert_eq!(
+            matched(&index, page).as_deref(),
+            Some("Html.Test.PhishLink")
+        );
+        // Words split over lines, with a character reference in them.
+        let warning = b"<html>Your  account
+ will be&#32;SUSPENDED today</html>";
+        assert_eq!(matched(&index, warning).as_deref(), Some("Html.Test.Words"));
+        // The same bytes in a file that is no page, or as a page's raw bytes only: nothing.
+        let plain = b"http://login-verify.example.test/secure is in this text file";
+        assert_eq!(matched(&index, plain), None);
+        let commented = b"<html><!-- your account will be suspended --></html>";
+        assert_eq!(matched(&index, commented), None);
+    }
+
+    #[test]
+    fn mail_signatures_match_only_files_typed_as_mail() {
+        let directory = tempfile::tempdir().unwrap();
+        write(
+            directory.path(),
+            "daily.ndb",
+            &format!(
+                "Email.Test.Lure:4:*:{}",
+                hex::encode("please verify your mailbox quota now")
+            ),
+        );
+        write(
+            directory.path(),
+            "daily.ftm",
+            "0:0:46726f6d3a20:Exim mail:CL_TYPE_ANY:CL_TYPE_MAIL
+             0:0:52656365697665643a20:Raw mail:CL_TYPE_ANY:CL_TYPE_MAIL",
+        );
+        let mut index = NativeIndex::new();
+        index
+            .load_from_directory(directory.path(), LoadOptions::default())
+            .unwrap();
+        let lure = "please verify your mailbox quota now";
+        let message = format!(
+            "Received: from x
+From: it@example.test
+
+{lure}
+"
+        );
+        assert_eq!(
+            matched(&index, message.as_bytes()).as_deref(),
+            Some("Email.Test.Lure")
+        );
+        // The same words in a file that is no message.
+        let note = format!(
+            "notes
+{lure}
+"
+        );
+        assert_eq!(matched(&index, note.as_bytes()), None);
     }
 }
