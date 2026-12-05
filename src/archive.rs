@@ -3,10 +3,13 @@ use crate::detection::{DetectionReport, DetectionVerdict};
 use crate::mail;
 use crate::pdf;
 use crate::vba;
+use crate::zip_local::{self, Extraction, Listed, Outcome};
 use flate2::read::MultiGzDecoder;
+use memchr::memmem;
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::time::{Duration, Instant};
-use zip::ZipArchive;
+use zip::{CompressionMethod, ZipArchive};
 
 const MAX_ARCHIVE_DEPTH: u8 = 3;
 const MAX_ARCHIVE_ENTRIES: usize = 256;
@@ -375,19 +378,63 @@ fn walk_zip<F>(
         state.report.incomplete = true;
         return;
     }
-    let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
-        Ok(archive) => archive,
+    let level = ZipLevel {
+        bytes,
+        prefix,
+        depth,
+        zips,
+    };
+    let mut listed = HashMap::new();
+    let kind = match ZipArchive::new(Cursor::new(bytes)) {
+        Ok(mut archive) => {
+            let names: Vec<_> = archive
+                .file_names_raw()
+                .map(String::from_utf8_lossy)
+                .collect();
+            let kind = Container::of_zip(names.iter().map(|name| name.as_ref()));
+            drop(names);
+            walk_directory(&level, &mut archive, kind, &mut listed, state, scan_leaf);
+            kind
+        }
         Err(_) => {
             state.report.malformed = true;
-            return;
+            let names = local_names(bytes);
+            Container::of_zip(names.iter().map(|name| name.as_ref()))
         }
     };
+    walk_local_headers(&level, kind, &listed, state, scan_leaf);
+}
+
+struct ZipLevel<'a> {
+    bytes: &'a [u8],
+    prefix: &'a str,
+    depth: u8,
+    zips: u8,
+}
+
+impl ZipLevel<'_> {
+    fn path(&self, name: &str) -> String {
+        if self.prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}!/{name}", self.prefix)
+        }
+    }
+}
+
+fn walk_directory<F>(
+    level: &ZipLevel<'_>,
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    kind: Container,
+    listed: &mut HashMap<usize, Listed>,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
     if archive.len() > MAX_ARCHIVE_ENTRIES.saturating_sub(state.report.scanned_entries) {
         state.report.incomplete = true;
     }
-    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
-    let kind = Container::of_zip(names.iter().map(String::as_str));
-
     for index in 0..archive.len() {
         if state.report.scanned_entries >= MAX_ARCHIVE_ENTRIES
             || state.started.elapsed() > inspection_time()
@@ -395,7 +442,7 @@ fn walk_zip<F>(
             state.report.incomplete = true;
             break;
         }
-        let mut entry = match archive.by_index(index) {
+        let entry = match archive.by_index_raw(index) {
             Ok(entry) => entry,
             Err(_) => {
                 state.report.malformed = true;
@@ -405,78 +452,336 @@ fn walk_zip<F>(
         if !entry.is_file() {
             continue;
         }
-        state.report.scanned_entries += 1;
-        let Some(enclosed) = entry.enclosed_name() else {
-            state.report.rejected_paths += 1;
+        let Some(data_start) = entry
+            .data_start()
+            .and_then(|start| usize::try_from(start).ok())
+            .filter(|start| *start <= level.bytes.len())
+        else {
+            state.report.malformed = true;
             continue;
         };
-        let entry_name = enclosed.to_string_lossy().replace('\\', "/");
-        if entry_name.chars().count() > MAX_ENTRY_NAME_CHARS {
-            state.report.rejected_paths += 1;
-            continue;
-        }
-        let full_name = if prefix.is_empty() {
-            entry_name.clone()
-        } else {
-            format!("{prefix}!/{entry_name}")
+        let method = match entry.compression() {
+            CompressionMethod::Stored => Some(zip_local::STORED),
+            CompressionMethod::Deflated => Some(zip_local::DEFLATED),
+            _ => None,
         };
-        observe_office_structure(&entry_name, &mut state.report);
+        let enclosed = entry
+            .enclosed_name()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .filter(|name| name.chars().count() <= MAX_ENTRY_NAME_CHARS);
+        let rejected = enclosed.is_none();
+        let entry_name = enclosed.unwrap_or_else(|| shortened_name(entry.name_raw()));
+        let (encrypted, expanded, compressed, checksum) = (
+            entry.encrypted(),
+            entry.size(),
+            entry.compressed_size(),
+            entry.crc32(),
+        );
+        drop(entry);
 
-        if entry.encrypted() {
+        state.report.scanned_entries += 1;
+        if rejected {
+            state.report.rejected_paths += 1;
+        }
+        observe_office_structure(&entry_name, &mut state.report);
+        let mut note = |outcome| {
+            listed.insert(
+                data_start,
+                Listed {
+                    method,
+                    compressed,
+                    size: expanded,
+                    outcome,
+                },
+            );
+        };
+
+        if encrypted {
             state.report.encrypted_entries += 1;
+            note(Outcome::Encrypted);
             continue;
         }
-        let expanded = entry.size();
-        let compressed = entry.compressed_size();
-        let ratio_exceeded = expanded > 1024 * 1024
-            && (compressed == 0 || expanded / compressed.max(1) > MAX_COMPRESSION_RATIO);
-        if ratio_exceeded {
+        let Some(method) = method else {
+            state.report.incomplete = true;
+            note(Outcome::Left);
+            continue;
+        };
+        if ratio_exceeded(expanded, compressed) {
             state.report.limit_triggered = true;
+            note(Outcome::Left);
             continue;
         }
         if expanded > MAX_ENTRY_BYTES
             || state.report.expanded_bytes.saturating_add(expanded) > MAX_TOTAL_EXPANDED_BYTES
         {
             state.report.incomplete = true;
+            note(Outcome::Left);
             continue;
         }
 
-        let mut contents = Vec::with_capacity(expanded.min(MAX_ENTRY_BYTES) as usize);
-        if entry
-            .by_ref()
-            .take(MAX_ENTRY_BYTES + 1)
-            .read_to_end(&mut contents)
-            .is_err()
-            || contents.len() as u64 != expanded
+        let rest = &level.bytes[data_start..];
+        let declared = usize::try_from(compressed).unwrap_or(usize::MAX);
+        let data = &rest[..rest.len().min(declared)];
+        let cut_short = data.len() < declared;
+        match zip_local::extract(method, data, expansion_room(&state.report), expanded) {
+            Extraction::TooLarge { consumed } => {
+                charge_abandoned(&mut state.report);
+                note(Outcome::Oversized { consumed });
+            }
+            Extraction::Content {
+                contents,
+                consumed,
+                whole,
+            } => {
+                note(Outcome::Read {
+                    consumed,
+                    length: contents.len(),
+                    whole: whole && !cut_short,
+                });
+                state.report.expanded_bytes = state
+                    .report
+                    .expanded_bytes
+                    .saturating_add(contents.len() as u64);
+                if ratio_exceeded(contents.len() as u64, consumed as u64) {
+                    state.report.limit_triggered = true;
+                    continue;
+                }
+                if !whole
+                    || cut_short
+                    || contents.len() as u64 != expanded
+                    || checksum_of(&contents) != checksum
+                {
+                    state.report.malformed = true;
+                    if contents.is_empty() {
+                        continue;
+                    }
+                }
+                let path = level.path(&entry_name);
+                visit_entry(level, &entry_name, &path, &contents, kind, state, scan_leaf);
+            }
+        }
+    }
+}
+
+fn walk_local_headers<F>(
+    level: &ZipLevel<'_>,
+    kind: Container,
+    listed: &HashMap<usize, Listed>,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    let finder = memmem::Finder::new(zip_local::LOCAL_SIGNATURE);
+    let bytes = level.bytes;
+    let mut cursor = 0;
+    let mut unbounded = false;
+    while let Some(found) = bytes.get(cursor..).and_then(|rest| finder.find(rest)) {
+        let at = cursor + found;
+        cursor = at + zip_local::LOCAL_SIGNATURE.len();
+        let Some(header) = zip_local::local_header(bytes, at) else {
+            continue;
+        };
+        if let Some(end) = listed
+            .get(&header.data_start)
+            .and_then(|entry| entry.answers(bytes, &header))
         {
-            state.report.malformed = true;
+            cursor = cursor.max(end);
             continue;
         }
+        if state.started.elapsed() > inspection_time() {
+            state.report.incomplete = true;
+            break;
+        }
+        let rest = &bytes[header.data_start..];
+        let declared = usize::try_from(header.compressed).unwrap_or(usize::MAX);
+        let sized_end = header.data_start + rest.len().min(declared);
+        if header.encrypted() {
+            if header.streamed() || header.compressed > 0 {
+                state.report.encrypted_entries += 1;
+                cursor = cursor.max(sized_end);
+            }
+            continue;
+        }
+        if header.method != zip_local::STORED && header.method != zip_local::DEFLATED {
+            if header.streamed() || header.compressed > 0 {
+                state.report.incomplete = true;
+                cursor = cursor.max(sized_end);
+            }
+            continue;
+        }
+        let data = if !header.streamed() {
+            &rest[..rest.len().min(declared)]
+        } else if header.method == zip_local::DEFLATED {
+            rest
+        } else {
+            if unbounded {
+                continue;
+            }
+            let limit = MAX_ENTRY_BYTES as usize;
+            match zip_local::stored_extent(bytes, header.data_start, limit) {
+                Some(length) => &rest[..length],
+                None => {
+                    state.report.incomplete = true;
+                    unbounded = true;
+                    continue;
+                }
+            }
+        };
+        let cut_short = !header.streamed() && data.len() < declared;
+        if data.is_empty() {
+            continue;
+        }
+        if state.report.scanned_entries >= MAX_ARCHIVE_ENTRIES {
+            state.report.incomplete = true;
+            break;
+        }
+        if !header.streamed() && ratio_exceeded(header.size, header.compressed) {
+            state.report.limit_triggered = true;
+            cursor = cursor.max(sized_end);
+            continue;
+        }
+        let room = expansion_room(&state.report);
+        if room == 0 {
+            state.report.incomplete = true;
+            break;
+        }
+        let (contents, consumed, whole) =
+            match zip_local::extract(header.method, data, room, header.size) {
+                Extraction::TooLarge { consumed } => {
+                    state.report.scanned_entries += 1;
+                    charge_abandoned(&mut state.report);
+                    cursor = cursor.max(header.data_start + consumed);
+                    continue;
+                }
+                Extraction::Content {
+                    contents,
+                    consumed,
+                    whole,
+                } => (contents, consumed, whole && !cut_short),
+            };
+        cursor = cursor.max(header.data_start + consumed);
+        if contents.is_empty() {
+            continue;
+        }
+        state.report.scanned_entries += 1;
         state.report.expanded_bytes = state
             .report
             .expanded_bytes
             .saturating_add(contents.len() as u64);
-        if entry_name.ends_with(".rels") {
-            state.report.external_relationships = state
-                .report
-                .external_relationships
-                .saturating_add(count_external_relationships(&contents));
+        if ratio_exceeded(contents.len() as u64, consumed as u64) {
+            state.report.limit_triggered = true;
+            continue;
         }
+        state.report.malformed |= !whole;
+        let name = shortened_name(header.name);
+        if leaves_its_folder(&name) {
+            state.report.rejected_paths += 1;
+        }
+        observe_office_structure(&name, &mut state.report);
+        let path = level.path(&format!("{name}#local-header"));
+        visit_entry(level, &name, &path, &contents, kind, state, scan_leaf);
+    }
+}
 
-        let scanned = container::within(kind, || scan_leaf(&contents));
-        record_finding(&full_name, depth, scanned, &mut state.report);
-        if contents.starts_with(b"PK\x03\x04") {
-            if zips == MAX_ARCHIVE_DEPTH {
-                state.report.limit_triggered = true;
-            } else if depth == MAX_ARCHIVE_DEPTH {
-                state.report.incomplete = true;
-            } else {
-                walk_zip(&contents, &full_name, depth + 1, zips + 1, state, scan_leaf);
-            }
+fn visit_entry<F>(
+    level: &ZipLevel<'_>,
+    name: &str,
+    path: &str,
+    contents: &[u8],
+    kind: Container,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    if name.ends_with(".rels") {
+        state.report.external_relationships = state
+            .report
+            .external_relationships
+            .saturating_add(count_external_relationships(contents));
+    }
+    let scanned = container::within(kind, || scan_leaf(contents));
+    record_finding(path, level.depth, scanned, &mut state.report);
+    if contents.starts_with(zip_local::LOCAL_SIGNATURE) {
+        if level.zips == MAX_ARCHIVE_DEPTH {
+            state.report.limit_triggered = true;
+        } else if level.depth == MAX_ARCHIVE_DEPTH {
+            state.report.incomplete = true;
         } else {
-            open_nested(&contents, &full_name, depth, state, scan_leaf);
+            walk_zip(
+                contents,
+                path,
+                level.depth + 1,
+                level.zips + 1,
+                state,
+                scan_leaf,
+            );
+        }
+    } else {
+        open_nested(contents, path, level.depth, state, scan_leaf);
+    }
+}
+
+fn expansion_room(report: &ContainerInspection) -> usize {
+    MAX_TOTAL_EXPANDED_BYTES
+        .saturating_sub(report.expanded_bytes)
+        .min(MAX_ENTRY_BYTES) as usize
+}
+
+fn charge_abandoned(report: &mut ContainerInspection) {
+    report.incomplete = true;
+    report.expanded_bytes = report
+        .expanded_bytes
+        .saturating_add(expansion_room(report) as u64);
+}
+
+fn ratio_exceeded(expanded: u64, compressed: u64) -> bool {
+    expanded > 1024 * 1024 && expanded / compressed.max(1) > MAX_COMPRESSION_RATIO
+}
+
+fn checksum_of(bytes: &[u8]) -> u32 {
+    let mut checksum = flate2::Crc::new();
+    checksum.update(bytes);
+    checksum.sum()
+}
+
+fn shortened_name(raw: &[u8]) -> String {
+    let raw = &raw[..raw.len().min(MAX_ENTRY_NAME_CHARS * 4)];
+    String::from_utf8_lossy(raw)
+        .chars()
+        .take(MAX_ENTRY_NAME_CHARS)
+        .map(|character| if character == '\\' { '/' } else { character })
+        .collect()
+}
+
+fn leaves_its_folder(name: &str) -> bool {
+    if name.starts_with('/') || name.as_bytes().get(1) == Some(&b':') {
+        return true;
+    }
+    let mut depth = 0usize;
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match depth.checked_sub(1) {
+                Some(left) => depth = left,
+                None => return true,
+            },
+            _ => depth += 1,
         }
     }
+    false
+}
+
+fn local_names(bytes: &[u8]) -> Vec<std::borrow::Cow<'_, str>> {
+    memmem::find_iter(bytes, zip_local::LOCAL_SIGNATURE)
+        .filter_map(|at| zip_local::local_header(bytes, at))
+        .take(MAX_ARCHIVE_ENTRIES)
+        .map(|header| {
+            let name = &header.name[..header.name.len().min(MAX_ENTRY_NAME_CHARS)];
+            String::from_utf8_lossy(name)
+        })
+        .collect()
 }
 
 fn walk_mail<F>(
@@ -875,12 +1180,364 @@ mod tests {
     }
 
     #[test]
-    fn traversal_names_are_rejected_without_extraction() {
-        let zip = make_zip(&[("../../outside.exe", b"not executable")]);
+    fn traversal_names_are_counted_and_their_content_is_still_scanned() {
+        let zip = make_zip(&[("../../outside.exe", crate::self_test::PAYLOAD)]);
         let engine = DetectionEngine::builtin().unwrap();
         let result = inspect_zip(&zip, |bytes| engine.scan_leaf_bytes(bytes));
         assert_eq!(result.rejected_paths, 1);
+        assert_eq!(result.scanned_entries, 1);
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].path, "../../outside.exe");
+    }
+
+    #[derive(Clone)]
+    struct Packed {
+        name: &'static str,
+        method: u16,
+        flags: u16,
+        data: Vec<u8>,
+        compressed: u32,
+        size: u32,
+        checksum: u32,
+    }
+
+    impl Packed {
+        fn stored(name: &'static str, contents: &[u8]) -> Self {
+            Self {
+                name,
+                method: 0,
+                flags: 0,
+                data: contents.to_vec(),
+                compressed: contents.len() as u32,
+                size: contents.len() as u32,
+                checksum: checksum_of(contents),
+            }
+        }
+
+        fn deflated(name: &'static str, contents: &[u8]) -> Self {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(contents).unwrap();
+            let data = encoder.finish().unwrap();
+            Self {
+                method: 8,
+                compressed: data.len() as u32,
+                data,
+                ..Self::stored(name, contents)
+            }
+        }
+
+        fn header(&self, signature: &[u8]) -> Vec<u8> {
+            let streamed = self.flags & 8 != 0 && signature == b"PK\x03\x04";
+            let mut out = signature.to_vec();
+            if signature == b"PK\x01\x02" {
+                out.extend(20u16.to_le_bytes());
+            }
+            out.extend(20u16.to_le_bytes());
+            out.extend(self.flags.to_le_bytes());
+            out.extend(self.method.to_le_bytes());
+            out.extend([0u8; 4]);
+            for value in [self.checksum, self.compressed, self.size] {
+                out.extend(if streamed { 0 } else { value }.to_le_bytes());
+            }
+            out.extend((self.name.len() as u16).to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out
+        }
+
+        fn local(&self) -> Vec<u8> {
+            let mut out = self.header(b"PK\x03\x04");
+            out.extend(self.name.bytes());
+            out.extend(&self.data);
+            out
+        }
+
+        fn descriptor(&self) -> Vec<u8> {
+            let mut out = b"PK\x07\x08".to_vec();
+            for value in [self.checksum, self.compressed, self.size] {
+                out.extend(value.to_le_bytes());
+            }
+            out
+        }
+
+        fn central(&self, offset: u32) -> Vec<u8> {
+            let mut out = self.header(b"PK\x01\x02");
+            out.extend([0u8; 10]);
+            out.extend(offset.to_le_bytes());
+            out.extend(self.name.bytes());
+            out
+        }
+    }
+
+    fn hand_zip(items: &[(Vec<u8>, Option<Packed>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut directory = Vec::new();
+        let mut listed = 0u16;
+        for (local, central) in items {
+            if let Some(central) = central {
+                directory.extend(central.central(out.len() as u32));
+                listed += 1;
+            }
+            out.extend(local);
+        }
+        let start = out.len() as u32;
+        out.extend(&directory);
+        out.extend(b"PK\x05\x06\0\0\0\0");
+        out.extend(listed.to_le_bytes());
+        out.extend(listed.to_le_bytes());
+        out.extend((directory.len() as u32).to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    fn listed(entry: Packed) -> (Vec<u8>, Option<Packed>) {
+        (entry.local(), Some(entry))
+    }
+
+    fn found_paths(zip: &[u8]) -> (ContainerInspection, Vec<String>) {
+        let engine = DetectionEngine::builtin().unwrap();
+        let result = inspect_zip(zip, |bytes| engine.scan_leaf_bytes(bytes));
+        let paths = result
+            .findings
+            .iter()
+            .map(|finding| finding.path.clone())
+            .collect();
+        (result, paths)
+    }
+
+    #[test]
+    fn an_entry_missing_from_the_central_directory_is_scanned() {
+        let hidden = Packed::deflated("b.bin", crate::self_test::PAYLOAD);
+        let zip = hand_zip(&[
+            listed(Packed::stored("a.txt", b"plain")),
+            (hidden.local(), None),
+        ]);
+        let (result, paths) = found_paths(&zip);
+        assert_eq!(paths, ["b.bin#local-header"]);
+        assert_eq!(result.scanned_entries, 2);
+        assert!(!result.malformed && !result.incomplete);
+        let engine = DetectionEngine::builtin().unwrap();
+        assert!(engine.scan_bytes(&zip).should_quarantine());
+    }
+
+    #[test]
+    fn a_local_header_that_disagrees_with_the_directory_is_read_its_own_way() {
+        let whole = Packed::stored("a.com", crate::self_test::PAYLOAD);
+        let mut short = whole.clone();
+        short.compressed = 4;
+        short.size = 4;
+        short.checksum = checksum_of(&whole.data[..4]);
+        let (_, paths) = found_paths(&hand_zip(&[(whole.local(), Some(short))]));
+        assert_eq!(paths, ["a.com#local-header"]);
+
+        let packed = Packed::deflated("a.com", crate::self_test::PAYLOAD);
+        let mut as_stored = packed.clone();
+        as_stored.method = 0;
+        as_stored.size = as_stored.compressed;
+        as_stored.checksum = checksum_of(&as_stored.data);
+        let (_, paths) = found_paths(&hand_zip(&[(packed.local(), Some(as_stored))]));
+        assert_eq!(paths, ["a.com#local-header"]);
+
+        let open = Packed::deflated("a.com", crate::self_test::PAYLOAD);
+        let mut as_encrypted = open.clone();
+        as_encrypted.flags = 1;
+        let (result, paths) = found_paths(&hand_zip(&[(open.local(), Some(as_encrypted))]));
+        assert_eq!(paths, ["a.com#local-header"]);
+        assert_eq!(result.encrypted_entries, 1);
+
+        let mut as_unknown = open.clone();
+        as_unknown.method = 12;
+        let (result, paths) = found_paths(&hand_zip(&[(open.local(), Some(as_unknown.clone()))]));
+        assert_eq!(paths, ["a.com#local-header"]);
+        assert!(result.incomplete);
+        let (result, paths) = found_paths(&hand_zip(&[listed(as_unknown)]));
+        assert!(paths.is_empty());
+        assert!(result.incomplete);
+    }
+
+    #[test]
+    fn an_earlier_entry_sharing_a_name_is_scanned() {
+        let zip = hand_zip(&[
+            listed(Packed::stored("a.txt", crate::self_test::PAYLOAD)),
+            listed(Packed::stored("a.txt", b"plain")),
+        ]);
+        let (result, paths) = found_paths(&zip);
+        assert_eq!(paths, ["a.txt#local-header"]);
+        assert_eq!(result.scanned_entries, 2);
+    }
+
+    #[test]
+    fn wrong_checksums_and_declared_sizes_do_not_hide_content() {
+        let mut checksum = Packed::deflated("a.com", crate::self_test::PAYLOAD);
+        checksum.checksum ^= 1;
+        let mut size = Packed::deflated("a.com", crate::self_test::PAYLOAD);
+        size.size = 3;
+        for entry in [checksum, size] {
+            let (result, paths) = found_paths(&hand_zip(&[listed(entry)]));
+            assert_eq!(paths, ["a.com"]);
+            assert_eq!(result.scanned_entries, 1);
+            assert!(result.malformed);
+        }
+    }
+
+    #[test]
+    fn entries_of_an_archive_without_a_directory_are_scanned() {
+        let mut broken = Packed::stored("readme.txt", b"plain").local();
+        broken.extend(Packed::deflated("a.com", crate::self_test::PAYLOAD).local());
+        let (result, paths) = found_paths(&broken);
+        assert_eq!(paths, ["a.com#local-header"]);
+        assert_eq!(result.scanned_entries, 2);
+        assert!(result.malformed);
+        let engine = DetectionEngine::builtin().unwrap();
+        assert!(engine.scan_bytes(&broken).should_quarantine());
+    }
+
+    #[test]
+    fn streamed_entries_are_walked_to_where_their_data_ends() {
+        let mut deflated = Packed::deflated("a.com", crate::self_test::PAYLOAD);
+        deflated.flags = 8;
+        let record = [deflated.local(), deflated.descriptor()].concat();
+        let (result, paths) = found_paths(&hand_zip(&[(record.clone(), Some(deflated.clone()))]));
+        assert_eq!(paths, ["a.com"]);
+        assert_eq!(result.scanned_entries, 1);
+        assert_eq!(
+            result.expanded_bytes,
+            crate::self_test::PAYLOAD.len() as u64
+        );
+        let (_, paths) = found_paths(&hand_zip(&[(record, None)]));
+        assert_eq!(paths, ["a.com#local-header"]);
+
+        let mut stored = Packed::stored("b.com", crate::self_test::PAYLOAD);
+        stored.flags = 8;
+        let record = [stored.local(), stored.descriptor()].concat();
+        let (result, paths) = found_paths(&hand_zip(&[(record.clone(), Some(stored.clone()))]));
+        assert_eq!(paths, ["b.com"]);
+        assert_eq!(result.scanned_entries, 1);
+        let (result, paths) = found_paths(&hand_zip(&[(record, None)]));
+        assert_eq!(paths, ["b.com#local-header"]);
+        assert!(!result.incomplete);
+
+        let (result, paths) = found_paths(&hand_zip(&[(stored.local(), None)]));
+        assert!(paths.is_empty());
+        assert!(result.incomplete);
+    }
+
+    #[test]
+    fn wide_sizes_in_a_local_header_are_followed() {
+        let entry = Packed::stored("a.com", crate::self_test::PAYLOAD);
+        let mut record = entry.header(b"PK\x03\x04");
+        record[18..26].fill(0xff);
+        record[28..30].copy_from_slice(&20u16.to_le_bytes());
+        record.extend(entry.name.bytes());
+        record.extend(1u16.to_le_bytes());
+        record.extend(16u16.to_le_bytes());
+        record.extend(u64::from(entry.size).to_le_bytes());
+        record.extend(u64::from(entry.compressed).to_le_bytes());
+        record.extend(&entry.data);
+        let (result, paths) = found_paths(&hand_zip(&[(record, None)]));
+        assert_eq!(paths, ["a.com#local-header"]);
+        assert!(!result.malformed && !result.incomplete);
+    }
+
+    #[test]
+    fn an_ordinary_archive_is_read_once() {
+        let inner = make_zip(&[("deep.txt", b"deep text")]);
+        let mut output = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut output);
+            writer
+                .add_directory("folder/", SimpleFileOptions::default())
+                .unwrap();
+            writer
+                .start_file("folder/a.txt", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&b"plain text ".repeat(500)).unwrap();
+            writer
+                .start_file(
+                    "inner.zip",
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer.write_all(&inner).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut streamed = zip::ZipWriter::new_stream(Vec::new());
+        streamed
+            .start_file("a.txt", SimpleFileOptions::default())
+            .unwrap();
+        streamed.write_all(&b"plain text ".repeat(500)).unwrap();
+        streamed
+            .start_file("b.txt", SimpleFileOptions::default())
+            .unwrap();
+        streamed.write_all(b"more").unwrap();
+        let streamed = streamed.finish().unwrap().into_inner();
+        assert_eq!(streamed[6] & 8, 8);
+
+        for (zip, entries, bytes) in [
+            (output.into_inner(), 3, 5500 + inner.len() + 9),
+            (streamed, 2, 5504),
+        ] {
+            let mut scanned = 0;
+            let result = inspect_zip(&zip, |_| {
+                scanned += 1;
+                DetectionReport::error("not scanned", Duration::ZERO)
+            });
+            assert_eq!((result.scanned_entries, scanned), (entries, entries));
+            assert_eq!(result.expanded_bytes, bytes as u64);
+            assert!(!result.malformed && !result.incomplete);
+        }
+    }
+
+    fn unscanned(zip: &[u8]) -> ContainerInspection {
+        inspect_zip(zip, |_| {
+            DetectionReport::error("not scanned", Duration::ZERO)
+        })
+    }
+
+    #[test]
+    fn countless_unlisted_entries_are_bounded() {
+        let tiny = Packed::stored("t", b"x").local().repeat(100_000);
+        let result = unscanned(&hand_zip(&[(tiny, None)]));
+        assert_eq!(result.scanned_entries, MAX_ARCHIVE_ENTRIES);
+        assert!(result.incomplete);
+
+        let mut empty = Packed::stored("t", b"");
+        empty.flags = 8;
+        empty.method = 8;
+        let flood = empty.local().repeat(100_000);
+        let started = Instant::now();
+        let result = unscanned(&hand_zip(&[(flood, None)]));
+        assert!(result.expanded_bytes <= MAX_TOTAL_EXPANDED_BYTES);
+        let mut unbounded = Packed::stored("t", b"x");
+        unbounded.flags = 8;
+        let result = unscanned(&hand_zip(&[(unbounded.local().repeat(100_000), None)]));
+        assert!(result.incomplete);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn unlisted_expansion_bombs_are_bounded() {
+        let mut declared = Packed::deflated("huge", b"tiny");
+        declared.size = u32::MAX - 1;
+        let result = unscanned(&hand_zip(&[(declared.local(), None)]));
+        assert!(result.limit_triggered);
         assert_eq!(result.expanded_bytes, 0);
+
+        let mut lying = Packed::deflated("zeros", &vec![0u8; MAX_ENTRY_BYTES as usize + 1]);
+        lying.size = 10;
+        let result = unscanned(&hand_zip(&[(lying.local().repeat(12), None)]));
+        assert!(result.incomplete);
+        assert_eq!(result.expanded_bytes, MAX_TOTAL_EXPANDED_BYTES);
+        let result = unscanned(&hand_zip(&[listed(lying)]));
+        assert!(result.incomplete);
+        assert_eq!(result.expanded_bytes, MAX_ENTRY_BYTES);
+
+        let mut dense = Packed::deflated("zeros", &vec![0u8; 4 << 20]);
+        dense.flags = 8;
+        let result = unscanned(&hand_zip(&[(dense.local(), None)]));
+        assert!(result.limit_triggered);
+        assert_eq!(result.scanned_entries, 1);
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub mod update_client;
 pub mod updater;
 pub mod vba;
 pub mod verdict_cache;
+mod zip_local;
 
 pub mod clamdb;
 pub mod command_rules;
