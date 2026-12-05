@@ -88,14 +88,26 @@ mod tests {
         assert!(yield_to_realtime() < Duration::from_millis(5));
 
         let request = RealtimeRequest::begin();
+        let (sender, receiver) = std::sync::mpsc::channel();
         let answer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
+            let answered = Instant::now();
             drop(request);
+            sender.send(answered).unwrap();
         });
+        let started = Instant::now();
         let waited = yield_to_realtime();
         answer.join().unwrap();
+        let answered = receiver.recv().unwrap();
+        // It held back until the request was answered, or for its most, whichever came first.
+        // How soon after that it noticed depends on how busy the machine is, so that is only
+        // bounded loosely: a test run with builds alongside once took over 70 ms to wake it.
         assert!(waited >= Duration::from_millis(25), "waited {waited:?}");
-        assert!(waited < MAX_YIELD, "waited {waited:?}");
+        assert!(
+            started + waited >= answered || waited >= MAX_YIELD,
+            "went on before the answer: waited {waited:?}"
+        );
+        assert!(waited < MAX_YIELD * 3, "waited {waited:?}");
         assert_eq!(realtime_in_flight(), 0);
     }
 

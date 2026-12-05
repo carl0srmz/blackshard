@@ -19,6 +19,7 @@ const VALIDATE_RELEASE_CONFIGURATION_ARGUMENT: &str = "--validate-release-config
 const VALIDATE_DEFINITION_PAYLOAD_ARGUMENT: &str = "--validate-definition-payload";
 const VERIFY_DEFINITION_UPDATE_ARGUMENT: &str = "--verify-definition-update";
 const EVALUATE_CORPUS_ARGUMENT: &str = "--evaluate-corpus";
+const CLAMAV_LOAD_REPORT_ARGUMENT: &str = "--clamav-load-report";
 
 fn requested_mode() -> Option<String> {
     std::env::args().nth(1)
@@ -190,6 +191,41 @@ struct CorpusReport {
     latency_p95_micros: u64,
     latency_p99_micros: u64,
     results: Vec<CorpusFileResult>,
+}
+
+/// `--clamav-load-report <unpacked databases>`: loads them and prints how many body and logical
+/// signatures loaded, and why the rest were skipped, most common first, to show what to model next.
+fn clamav_load_report_exit_code() -> Option<i32> {
+    let mut arguments = std::env::args_os();
+    arguments.next();
+    if arguments.next().as_deref() != Some(OsStr::new(CLAMAV_LOAD_REPORT_ARGUMENT)) {
+        return None;
+    }
+    let (Some(root), None) = (arguments.next(), arguments.next()) else {
+        return Some(2);
+    };
+    let started = std::time::Instant::now();
+    let mut index = clamdb::native_index::NativeIndex::new();
+    let stats = match index.load_from_directory(&root, clamdb::native_index::LoadOptions::default())
+    {
+        Ok(stats) => stats,
+        Err(error) => {
+            eprintln!("the databases did not load: {error}");
+            return Some(1);
+        }
+    };
+    println!(
+        "loaded {} body and logical signatures, skipped {}, in {:.2?}",
+        stats.patterns,
+        stats.patterns_skipped,
+        started.elapsed()
+    );
+    let mut reasons: Vec<_> = stats.pattern_skip_reasons.iter().collect();
+    reasons.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
+    for (reason, count) in reasons {
+        println!("  skipped {count:>7}  {reason}");
+    }
+    Some(0)
 }
 
 fn corpus_evaluation_exit_code() -> Option<i32> {
@@ -529,6 +565,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::process::exit(exit_code);
     }
     if let Some(exit_code) = definition_update_verification_exit_code() {
+        std::process::exit(exit_code);
+    }
+    if let Some(exit_code) = clamav_load_report_exit_code() {
         std::process::exit(exit_code);
     }
     if let Some(exit_code) = corpus_evaluation_exit_code() {

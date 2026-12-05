@@ -372,6 +372,9 @@ changes are listed here, newest first.
 ### Changed
 - The status page no longer shows a count of skipped checks. The count stays in the service's
   health file (`checks_skipped_since_ready`) and log for diagnosis.
+- A normal `cargo test` runs every test, with none ignored. The test that downloads about 110 MB
+  from the live ClamAV mirror is behind the `live-mirror-tests` feature. The report of why
+  signatures were skipped is now `blackshard-service --clamav-load-report <databases>`.
 - ClamAV body signatures are found 11 times as fast in large files, with identical verdicts:
   the matcher alone reads 25 files of 18 to 172 MB at 656 MiB/s instead of 58 on a 12-core
   machine (289 MiB/s on 2 cores, 172 on one), and a whole scan of them at 154 MiB/s instead of

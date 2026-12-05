@@ -846,10 +846,12 @@ mod tests {
         assert!(error.contains("fallback.invalid"), "{error}");
     }
 
-    /// Fetches, verifies and unpacks the real containers from blackshard's copy. Run it with
-    /// `cargo test --lib -- --ignored fallback_mirror` after changing the mirror or the downloader.
+    /// Fetches, verifies and unpacks the real containers from blackshard's copy: about 110 MB from
+    /// the live mirror, so it is built only when asked for. Run it with
+    /// `cargo test --lib --features live-mirror-tests fallback_mirror` after changing the mirror
+    /// or the downloader.
     #[test]
-    #[ignore = "downloads about 110 MB"]
+    #[cfg(feature = "live-mirror-tests")]
     fn the_fallback_mirror_serves_verifiable_definitions() {
         let directory = tempfile::tempdir().unwrap();
         refresh(&directory.path().join("ClamAV"), None, FALLBACK_MIRROR).unwrap();
