@@ -205,6 +205,10 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- React bundles are no longer taken for HTML smuggling pages. React writes `<script>` into an
+  element it creates, so a script built with it that also makes blob downloads and carries a
+  base64 asset met every part of the check; Windows' own shell has one. A page now starts with
+  markup, or has its first page tag within its first 4 KB.
 - A ClamAV logical signature with a piece its expression never uses is loaded, as ClamAV loads
   it, instead of being refused as "pieces and expression disagree". That reason covered 510
   signatures; nearly all of them hold a regular expression, whose trigger piece is the unused

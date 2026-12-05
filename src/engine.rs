@@ -1232,6 +1232,10 @@ const MAX_SMUGGLING_PAGE_BYTES: usize = 20 * 1024 * 1024;
 /// How long a run of base64 a smuggled payload is at least: 1.5 KB decoded.
 const MIN_SMUGGLED_PAYLOAD: usize = 2000;
 
+/// How far into a file that does not start with markup its first page tag may be, for it to be
+/// taken for a page.
+const PAGE_TAG_WITHIN: usize = 4096;
+
 /// What a smuggled file is named, with the quote that closes its name: programs, scripts Windows
 /// runs, disk images and archives.
 const SMUGGLED_EXTENSIONS: &[&str] = &[
@@ -1262,7 +1266,19 @@ fn analyze_html_smuggling(bytes: &[u8], evidence: &mut Vec<Evidence>) {
     }
     let lower = bytes.to_ascii_lowercase();
     let has = |needle: &str| memmem::find(&lower, needle.as_bytes()).is_some();
-    let page = has("<html") || has("<script");
+    // A page: markup from its first byte, or a page tag near its start, past whatever text a
+    // smuggler puts before it. React, in every bundle built with it, writes `<script>` into an
+    // element it creates, deep inside a script that is no page; Windows' own shell has one.
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let starts_with_markup = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'<');
+    let first_tag = ["<html", "<script"]
+        .iter()
+        .filter_map(|tag| memmem::find(&lower, tag.as_bytes()))
+        .min();
+    let page = first_tag.is_some_and(|at| starts_with_markup || at < PAGE_TAG_WITHIN);
     let builds_blob = has("new blob(") && (has("atob(") || has("uint8array"));
     let triggers_download = (has("createobjecturl") && (has(".download") || has("download=")))
         || has("mssaveoropenblob");
@@ -2587,6 +2603,18 @@ mod tests {
             "QUFB".repeat(2048)
         );
         assert!(!smuggled(worker.as_bytes()));
+        // A script bundle that quotes a page in a template, builds blobs and downloads, and carries
+        // an embedded asset: Windows' own shell has one. It is not a page.
+        let bundle = format!(
+            "/*! bundle */(()=>{{var d=atob('{}');var b=new Blob([new Uint8Array(1)]);\n\
+             a.href=URL.createObjectURL(b);a.download='logs.7z';\n\
+             e.innerHTML=\"<script><\\/script>\";}})()",
+            "QUFB".repeat(2048)
+        );
+        assert!(!smuggled(bundle.as_bytes()));
+        // The same with a page tag near its start, past text put before it: a page.
+        let prefixed = format!("Loading...\n<script>{}</script>", &bundle[13..]);
+        assert!(smuggled(prefixed.as_bytes()));
         // A script with a long base64 string and a zip name, but no page and no download.
         let script = format!(
             "const payload = \"{}\"; const name = 'backup.zip';",
