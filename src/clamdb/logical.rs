@@ -100,6 +100,72 @@ impl Expr {
         }
     }
 
+    /// The count of sub-signature `slot` from which the expression's answer no longer changes as
+    /// it grows (0 if the expression does not use it): it need not be counted any further.
+    pub fn count_cap(&self, slot: usize) -> u32 {
+        match self {
+            Self::Seen(sub) => u32::from(*sub == slot),
+            Self::Count { sub, limit, .. } if *sub == slot => limit.saturating_add(1),
+            Self::Count { .. } => 0,
+            Self::All(items) | Self::Any(items) => items
+                .iter()
+                .map(|item| item.count_cap(slot))
+                .max()
+                .unwrap_or(0),
+            // How many of the sub-signatures matched at all only asks for one match of each.
+            Self::Total { subs, limit, .. } if subs.contains(&slot) => {
+                limit.saturating_add(1).max(1)
+            }
+            Self::Total { .. } => 0,
+        }
+    }
+
+    /// Whether the expression holds, as far as `count` knows: `None` for a sub-signature whose
+    /// count is not known yet. `None` back if the answer depends on one.
+    pub fn holds_known(&self, count: &dyn Fn(usize) -> Option<u32>) -> Option<bool> {
+        match self {
+            Self::Seen(sub) => count(*sub).map(|seen| seen > 0),
+            Self::Count {
+                sub,
+                compare,
+                limit,
+            } => count(*sub).map(|seen| compare.holds(seen, *limit)),
+            Self::All(items) => {
+                let mut known = Some(true);
+                for item in items {
+                    match item.holds_known(count) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => known = None,
+                    }
+                }
+                known
+            }
+            Self::Any(items) => {
+                let mut known = Some(false);
+                for item in items {
+                    match item.holds_known(count) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => known = None,
+                    }
+                }
+                known
+            }
+            Self::Total { subs, .. } => {
+                let mut counts = Vec::with_capacity(subs.len());
+                for sub in subs {
+                    counts.push(count(*sub)?);
+                }
+                let mut by_sub = vec![0u32; subs.iter().max().map_or(0, |most| most + 1)];
+                for (sub, seen) in subs.iter().zip(counts) {
+                    by_sub[*sub] = seen;
+                }
+                Some(self.holds(&by_sub))
+            }
+        }
+    }
+
     /// How many fixed bytes a file must contain for this to hold, given `fixed[sub]` for each
     /// sub-signature: the weakest way of satisfying it. Anything that holds without a match, or
     /// that asks for few, counts for nothing.
@@ -313,5 +379,32 @@ mod tests {
         Expr::parse("0&(1|2)>3&4").unwrap().subsignatures(&mut subs);
         subs.sort_unstable();
         assert_eq!(subs, [0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn an_answer_is_known_once_no_unknown_count_can_change_it() {
+        // Sub-signature 1 is not counted yet.
+        let known = |text: &str, counts: [u32; 3]| {
+            Expr::parse(text)
+                .unwrap()
+                .holds_known(&|sub| (sub != 1).then(|| counts[sub]))
+        };
+        assert_eq!(known("0&1", [0, 0, 0]), Some(false));
+        assert_eq!(known("0&1", [1, 0, 0]), None);
+        assert_eq!(known("0|1", [1, 0, 0]), Some(true));
+        assert_eq!(known("0|1", [0, 0, 0]), None);
+        assert_eq!(known("(0|1|2)>3", [9, 0, 9]), None);
+        assert_eq!(known("0&2", [1, 0, 1]), Some(true));
+    }
+
+    #[test]
+    fn counts_matter_only_up_to_what_the_expression_compares() {
+        let cap = |text: &str, sub: usize| Expr::parse(text).unwrap().count_cap(sub);
+        assert_eq!(cap("0&1", 1), 1);
+        assert_eq!(cap("0&(1>3)", 1), 4);
+        assert_eq!(cap("(0&(1=2))|1", 1), 3);
+        assert_eq!(cap("(0|1|2)>5,2", 2), 6);
+        assert_eq!(cap("(0|1)>0,2", 1), 1);
+        assert_eq!(cap("0&1", 2), 0);
     }
 }

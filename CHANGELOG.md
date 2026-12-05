@@ -91,6 +91,11 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- ClamAV logical signatures with pieces too short to search for are used: 1,109 more signatures
+  (Android apps, shortcuts, documents, pickled models, programs for Windows, Linux and macOS),
+  whose strong piece is found as before and whose short pieces, such as a file's first two or
+  three bytes, are counted once the scan is over, as ClamAV counts them, only where they can
+  change the answer. A signature its short pieces alone could satisfy is still left out.
 - ClamAV logical signatures with regular expressions are used: 682 more signatures (script
   droppers and downloaders, document exploits, phishing SVGs, pickled code). They run as ClamAV
   runs them, once their trigger holds, from their offset, with ClamAV's flags; a pattern that

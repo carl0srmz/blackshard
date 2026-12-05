@@ -309,6 +309,11 @@ struct Draft {
     fold: bool,
     /// The match must not touch a letter or digit on either side (`::f`).
     fullword: bool,
+    /// A piece with no anchor to be found by: it is counted only once the scan is over, where its
+    /// logical signature is in question (see [`count_deferred`]). Its anchor fields name its
+    /// probe instead: the run of fixed bytes looked for, or, for a piece tied to a place, its
+    /// first part.
+    deferred: bool,
 }
 
 /// A stored part of a signature: its bytes are in the set's [`Pool`].
@@ -358,6 +363,8 @@ struct Signature {
     fold: bool,
     /// The match must not touch a letter or digit on either side (`::f`).
     fullword: bool,
+    /// See [`Draft::deferred`].
+    deferred: bool,
 }
 
 /// Where every signature of a set keeps its parts, bytes and name, end to end, so a million
@@ -526,6 +533,7 @@ impl Pool {
             piece: draft.piece,
             fold: draft.fold,
             fullword: draft.fullword,
+            deferred: draft.deferred,
         }
     }
 
@@ -631,6 +639,7 @@ fn piece_key(pool: &Pool, signature: &Signature) -> u64 {
         signature.offset,
         signature.fold,
         signature.fullword,
+        signature.deferred,
     )
         .hash(&mut hasher);
     for part in pool.parts(signature.parts) {
@@ -656,6 +665,7 @@ fn same_piece(left_pool: &Pool, left: &Signature, right_pool: &Pool, right: &Sig
         && left.offset == right.offset
         && left.fold == right.fold
         && left.fullword == right.fullword
+        && left.deferred == right.deferred
         && left.parts.1 == right.parts.1
         && left_pool
             .parts(left.parts)
@@ -1712,6 +1722,10 @@ impl PatternSet {
             .iter()
             .map(|signature| {
                 let start = text.len();
+                // A deferred piece is counted after the scan, not found by an anchor.
+                if signature.deferred {
+                    return (start as u32, 0);
+                }
                 text.extend(
                     self.pool
                         .anchor(signature)
@@ -2027,18 +2041,38 @@ impl PatternSet {
                         text,
                         layout: &layout,
                     };
-                    Scanned {
-                        found: self.judge(scratch, &facts),
-                        complete: true,
-                    }
+                    // What counting deferred pieces after the scan may spend in all.
+                    let mut left =
+                        MAX_COUNTED_STEPS.saturating_mul(crate::scan_budget::factor() as usize);
+                    let (found, complete) = self.judge(scratch, &facts, truncated, &mut left);
+                    Scanned { found, complete }
                 }
             }
         })
     }
 
     /// The first logical signature the pieces counted in `scratch` satisfy, given the file's
-    /// size. Leaves `scratch` clear.
-    fn judge(&self, scratch: &mut Scratch, facts: &Facts) -> Option<&str> {
+    /// size, and whether every one in question could be judged: a deferred piece that cost too
+    /// much to count, of the `left` steps there are for them, leaves its signature unjudged.
+    /// Leaves `scratch` clear.
+    fn judge(
+        &self,
+        scratch: &mut Scratch,
+        facts: &Facts,
+        truncated: bool,
+        left: &mut usize,
+    ) -> (Option<&str>, bool) {
+        let context = Context {
+            text: facts.text,
+            file_size: facts.file_size,
+            truncated,
+            layout: facts.layout,
+        };
+        let deadline = crate::scan_budget::deadline();
+        // Deferred pieces counted so far in this text, shared by the signatures that use them,
+        // and how far each was counted.
+        let mut deferred_counts: HashMap<u32, (Option<u32>, u32)> = HashMap::new();
+        let mut complete = true;
         // Judge, once, each logical signature that has a piece in this file.
         for piece in 0..scratch.touched.len() {
             for &user in self.users.of(scratch.touched[piece] as usize) {
@@ -2061,10 +2095,69 @@ impl PatternSet {
             scratch.gathered.clear();
             scratch.gathered.resize(usize::from(logical.slots), 0);
             let (pieces, slots) = self.pieces_of(logical);
+            let mut unknown = 0u64;
             for (piece, slot) in pieces.iter().zip(slots) {
+                if self.signatures[*piece as usize].deferred {
+                    unknown |= 1 << slot;
+                    continue;
+                }
                 let seen = scratch.counts[*piece as usize];
                 let total = &mut scratch.gathered[*slot as usize];
                 *total = total.saturating_add(seen);
+            }
+            if unknown != 0 {
+                // Deferred pieces are counted only if what was found leaves the answer open,
+                // and regular expressions are not known yet either.
+                for pcre in logical.pcre.iter() {
+                    unknown |= 1 << pcre.slot;
+                }
+                let gathered = &scratch.gathered;
+                let known = |sub: usize| {
+                    (unknown & (1 << sub) == 0).then(|| gathered.get(sub).copied().unwrap_or(0))
+                };
+                if logical.expression.holds_known(&known) == Some(false) {
+                    continue;
+                }
+                let mut counted = true;
+                for (piece, slot) in pieces.iter().zip(slots) {
+                    let signature = &self.signatures[*piece as usize];
+                    if !signature.deferred {
+                        continue;
+                    }
+                    // Counting stops where the answer can no longer change.
+                    let slot = usize::from(*slot);
+                    let cap = logical
+                        .pcre
+                        .iter()
+                        .map(|pcre| pcre.trigger.count_cap(slot))
+                        .fold(logical.expression.count_cap(slot), u32::max);
+                    let known = deferred_counts.get(piece).copied();
+                    let seen = match known {
+                        // Counted to the end, or as far as this signature needs, or given up.
+                        Some((seen, counted_to))
+                            if seen.is_none_or(|seen| seen < counted_to || cap <= counted_to) =>
+                        {
+                            seen
+                        }
+                        _ => {
+                            let seen = count_deferred(
+                                signature, &self.pool, &context, deadline, left, cap,
+                            );
+                            deferred_counts.insert(*piece, (seen, cap));
+                            seen
+                        }
+                    };
+                    let Some(seen) = seen else {
+                        counted = false;
+                        break;
+                    };
+                    let total = &mut scratch.gathered[slot];
+                    *total = total.saturating_add(seen);
+                }
+                if !counted {
+                    complete = false;
+                    continue;
+                }
             }
             for pcre in logical.pcre.iter() {
                 let matches = pcre.matches(&scratch.gathered, facts);
@@ -2075,7 +2168,10 @@ impl PatternSet {
             }
         }
         scratch.clear();
-        found.map(|logical| self.pool.name(self.logicals[logical as usize].name))
+        (
+            found.map(|logical| self.pool.name(self.logicals[logical as usize].name)),
+            complete,
+        )
     }
 }
 
@@ -2476,6 +2572,28 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
     for pcre in &pcre {
         fixed[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&fixed);
     }
+    // A logical signature is judged only once one of its pieces is found, so one found by its
+    // anchor must be needed for it to hold: deferred pieces are only counted then.
+    if built.iter().flatten().any(|piece| piece.deferred) {
+        let mut anchored: Vec<usize> = built
+            .iter()
+            .zip(&fixed)
+            .map(|(variants, fixed)| {
+                if variants.iter().any(|piece| piece.deferred) {
+                    0
+                } else {
+                    *fixed
+                }
+            })
+            .collect();
+        for pcre in &pcre {
+            anchored[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&anchored);
+        }
+        if expression.required_bytes(&anchored) == 0 {
+            return Err(Parsed::TooWeak);
+        }
+    }
+    defer_placed_pieces(&expression, &pcre, &fixed, &mut built);
     let needed = expression.required_bytes(&fixed);
     let floor = if matches!(expression, Expr::Seen(_)) {
         MIN_FIXED_BYTES
@@ -2500,6 +2618,61 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
         pieces,
         pcre,
     })
+}
+
+/// The longest shift a piece tied to a place may have to be checked there rather than searched
+/// for: each place it may start at is tried.
+const MAX_PLACED_SHIFT: u32 = 64 << 10;
+
+/// Defers the pieces of a logical signature that are tied to a place (`0:4d5a9000`, `EP+0:e8`),
+/// so they are checked there once the scan is over, where the signature is in question, rather
+/// than searched for in every file: a short anchor such as a line break and some spaces at the
+/// start of a file is found all through other files, and each time checked for nothing. The
+/// count is the same either way. A piece stays searched for if the expression could otherwise
+/// hold without any piece found by its anchor, since the signature is only judged once one is.
+fn defer_placed_pieces(
+    expression: &Expr,
+    pcre: &[Pcre],
+    fixed: &[usize],
+    built: &mut [Vec<Draft>],
+) {
+    let placeable = |variants: &Vec<Draft>| {
+        !variants.is_empty() && variants.iter().all(|draft| {
+            !draft.deferred
+                && draft.offset.base != Base::Anywhere
+                && draft.offset.shift <= MAX_PLACED_SHIFT
+                && matches!(draft.parts.first(), Some(DraftPart::Bytes(bytes)) if !bytes.is_empty())
+        })
+    };
+    let mut anchored: Vec<usize> = built
+        .iter()
+        .zip(fixed)
+        .map(|(variants, fixed)| {
+            if variants.iter().any(|draft| draft.deferred) {
+                0
+            } else {
+                *fixed
+            }
+        })
+        .collect();
+    for slot in 0..built.len() {
+        if !placeable(&built[slot]) {
+            continue;
+        }
+        let kept = std::mem::replace(&mut anchored[slot], 0);
+        let mut trial = anchored.clone();
+        for pcre in pcre {
+            trial[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&trial);
+        }
+        if expression.required_bytes(&trial) == 0 {
+            anchored[slot] = kept;
+            continue;
+        }
+        for draft in &mut built[slot] {
+            draft.deferred = true;
+            (draft.anchor_part, draft.anchor_start, draft.anchor_len) = (0, 0, 0);
+        }
+    }
 }
 
 fn parse_line(line: &str) -> Parsed {
@@ -2559,6 +2732,83 @@ fn build_signature(
         piece: false,
         fold: false,
         fullword: false,
+        deferred: false,
+    })
+}
+
+/// A piece of a logical signature from its parts, like [`build_signature`] with the floor of
+/// [`MIN_ANCHOR`] fixed bytes; one with no anchor to be found by is kept deferred (see
+/// [`Draft::deferred`]) if it can be counted cheaply: tied to a place by its first part, or with
+/// a run of at least [`MIN_PROBE`] fixed bytes to look for. How strong its logical signature is
+/// in all is judged on all of its pieces.
+fn build_piece(name: &str, target: Target, offset: Offset, hex: &str) -> Result<Draft, Parsed> {
+    match build_signature(name, target, offset, hex, MIN_ANCHOR) {
+        Parsed::Kept(draft) => Ok(draft),
+        Parsed::TooWeak => {
+            let parts = parse_hex(hex).map_err(Parsed::Unsupported)?;
+            deferred_draft(name, target, offset, parts).ok_or(Parsed::TooWeak)
+        }
+        other => Err(other),
+    }
+}
+
+/// The shortest run of fixed bytes a deferred piece that may be anywhere is looked for by.
+const MIN_PROBE: usize = 2;
+
+/// `parts` as a deferred piece, with its probe; `None` if it has none it can be counted by.
+fn deferred_draft(
+    name: &str,
+    target: Target,
+    offset: Offset,
+    parts: Vec<DraftPart>,
+) -> Option<Draft> {
+    let (anchor_part, anchor_start, anchor_len) = if offset.base == Base::Anywhere {
+        // The rarest window of up to `MAX_ANCHOR` fixed bytes, as an anchor is chosen: each place
+        // the probe is found costs a check of the whole piece. `04 00 00 00`, the longest run of
+        // one piece, is in a 60 MB .NET library millions of times; `c7 44 24`, another, hardly.
+        let mut best: Option<(f32, usize, usize, usize)> = None;
+        for (index, part) in parts.iter().enumerate() {
+            let DraftPart::Bytes(bytes) = part else {
+                continue;
+            };
+            let mut start = 0;
+            while start < bytes.len() {
+                let run: Vec<u8> = bytes[start..]
+                    .iter()
+                    .map_while(|unit| unit.byte())
+                    .collect();
+                if run.len() >= MIN_PROBE {
+                    let width = run.len().min(MAX_ANCHOR);
+                    for offset in 0..=run.len() - width {
+                        let score = window_score(&run[offset..offset + width]);
+                        if best.is_none_or(|(top, ..)| score > top) {
+                            best = Some((score, index, start + offset, width));
+                        }
+                    }
+                }
+                start += run.len().max(1);
+            }
+        }
+        best.map(|(_, index, start, width)| (index, start, width))?
+    } else {
+        // Tied to a place: checked there, from its first part, which must be bytes.
+        match parts.first() {
+            Some(DraftPart::Bytes(bytes)) if !bytes.is_empty() => (0, 0, 0),
+            _ => return None,
+        }
+    };
+    Some(Draft {
+        name: name.into(),
+        target,
+        offset,
+        parts: parts.into_boxed_slice(),
+        anchor_part,
+        anchor_start,
+        anchor_len,
+        piece: false,
+        fold: false,
+        fullword: false,
+        deferred: true,
     })
 }
 
@@ -3100,10 +3350,7 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Par
         ));
     }
     let Some(modifiers) = modifiers else {
-        return match build_signature(name, target, offset, hex, MIN_ANCHOR) {
-            Parsed::Kept(signature) => Ok(vec![signature]),
-            other => Err(other),
-        };
+        return build_piece(name, target, offset, hex).map(|signature| vec![signature]);
     };
 
     let (mut fold, mut wide, mut ascii, mut fullword) = (false, false, false, false);
@@ -3131,8 +3378,8 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Par
     }
     // Case folding and fullword work on any pattern: only wide needs plain bytes.
     let Some(literal) = literal else {
-        return match build_signature(name, target, offset, hex, MIN_ANCHOR) {
-            Parsed::Kept(mut signature) => {
+        return match build_piece(name, target, offset, hex) {
+            Ok(mut signature) => {
                 // ClamAV refuses a negated alternative in a piece with any modifier.
                 if signature
                     .parts
@@ -3158,12 +3405,9 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Par
                 signature.fullword = fullword;
                 Ok(vec![signature])
             }
-            other => Err(other),
+            Err(reason) => Err(reason),
         };
     };
-    if literal.len() < MIN_ANCHOR {
-        return Err(Parsed::TooWeak);
-    }
     // `w` alone is wide only; `wa` is both; no `w` is ascii.
     let mut forms = Vec::new();
     if !wide || ascii {
@@ -3177,8 +3421,13 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Par
         let parts = vec![DraftPart::Bytes(
             bytes.into_iter().map(Unit::fixed).collect(),
         )];
-        let Some((anchor_part, anchor_start, anchor_len)) = best_anchor(&parts) else {
-            return Err(Parsed::TooWeak);
+        let anchor = best_anchor(&parts).filter(|_| literal.len() >= MIN_ANCHOR);
+        let Some((anchor_part, anchor_start, anchor_len)) = anchor else {
+            let mut draft = deferred_draft(name, target, offset, parts).ok_or(Parsed::TooWeak)?;
+            draft.fold = fold;
+            draft.fullword = fullword;
+            signatures.push(draft);
+            continue;
         };
         signatures.push(Draft {
             name: name.into(),
@@ -3191,6 +3440,7 @@ fn parse_piece(name: &str, target: Target, text: &str) -> Result<Vec<Draft>, Par
             piece: false,
             fold,
             fullword,
+            deferred: false,
         });
     }
     Ok(signatures)
@@ -3605,6 +3855,118 @@ struct Context<'a> {
     file_size: u64,
     truncated: bool,
     layout: &'a PeLayout,
+}
+
+/// What counting deferred pieces after the scan may spend in one scan, as [`verify`] counts it:
+/// some 60 ms of one core, times a deep analysis's factor.
+const MAX_COUNTED_STEPS: usize = 16 * MAX_VERIFY_STEPS;
+
+/// How many times a deferred piece matches in `context`'s text, counted as an anchored one is:
+/// once at each place its probe is found and the whole piece matches around it (or, tied to a
+/// place, at each place it may start). `None` if that cost more than [`MAX_VERIFY_STEPS`] (times
+/// a deep analysis's factor, see `scan_budget`) or than is `left`, or the scan's deadline passed:
+/// a probe of two bytes can be everywhere in some files. What it cost is taken from `left`.
+/// Counting stops at `cap`, where what the count is for can no longer tell it apart.
+fn count_deferred(
+    signature: &Signature,
+    pool: &Pool,
+    context: &Context<'_>,
+    deadline: Option<std::time::Instant>,
+    left: &mut usize,
+    cap: u32,
+) -> Option<u32> {
+    let budget = MAX_VERIFY_STEPS
+        .saturating_mul(crate::scan_budget::factor() as usize)
+        .min(*left);
+    let mut steps = 0usize;
+    let count = count_within(signature, pool, context, deadline, budget, cap, &mut steps);
+    *left = left.saturating_sub(steps);
+    count
+}
+
+/// [`count_deferred`] within `budget` steps, counted in `steps`.
+fn count_within(
+    signature: &Signature,
+    pool: &Pool,
+    context: &Context<'_>,
+    deadline: Option<std::time::Instant>,
+    budget: usize,
+    cap: u32,
+    steps: &mut usize,
+) -> Option<u32> {
+    let text = context.text;
+    let mut memo = GapMemo::default();
+    let mut count = 0u32;
+    let mut tried = 0usize;
+    let spent = |steps: usize, tried: usize| {
+        steps > budget || (tried.is_multiple_of(256) && crate::scan_budget::passed(deadline))
+    };
+    let offset = signature.offset;
+    if offset.base != Base::Anywhere {
+        if matches!(offset.base, Base::FromEnd(_)) && context.truncated {
+            return Some(0);
+        }
+        let Some(first) = context.layout.resolve(offset.base, text.len()) else {
+            return Some(0);
+        };
+        let last = first.saturating_add(offset.shift as usize);
+        for start in (first..=last).take_while(|start| *start < text.len()) {
+            *steps += 1;
+            if verify(signature, pool, context, start, steps, &mut memo) {
+                count = count.saturating_add(1);
+                if count >= cap {
+                    break;
+                }
+            }
+            tried += 1;
+            if spent(*steps, tried) {
+                return None;
+            }
+        }
+        return Some(count);
+    }
+    let Part::Bytes {
+        start: bytes_start,
+        len,
+        wild,
+    } = pool.parts(signature.parts)[usize::from(signature.anchor_part)]
+    else {
+        return Some(0);
+    };
+    let (values, _) = pool.bytes_of(bytes_start, len, wild);
+    let from = usize::from(signature.anchor_start);
+    let probe = &values[from..from + usize::from(signature.anchor_len)];
+    let Some(&lead) = probe.first() else {
+        return Some(0);
+    };
+    // Every place the probe is, overlapping ones too, as anchors are found.
+    let mut at = 0;
+    while at + probe.len() <= text.len() {
+        let rest = &text[at..];
+        let found = if signature.fold {
+            memchr::memchr2(lead.to_ascii_lowercase(), lead.to_ascii_uppercase(), rest)
+        } else {
+            memchr::memmem::find(rest, probe)
+        };
+        let Some(found) = found else {
+            break;
+        };
+        let place = at + found;
+        *steps += found / SEARCHED_PER_STEP + 1;
+        // `verify` checks the probe's whole part, in either case with `fold`.
+        if verify(signature, pool, context, place, steps, &mut memo) {
+            count = count.saturating_add(1);
+            if count >= cap {
+                break;
+            }
+        }
+        tried += 1;
+        if spent(*steps, tried) {
+            return None;
+        }
+        at = place + 1;
+    }
+    Some(count)
 }
 
 /// Whether the whole signature matches with its anchor found at `anchor_at`. What the check cost,
@@ -4496,6 +4858,125 @@ mod tests {
         ];
         assert_eq!(scan(&set, &text), Some("Win.Test.Unused"));
         assert_eq!(scan(&set, &text[..8]), None);
+    }
+
+    #[test]
+    fn a_piece_too_short_to_search_for_is_counted_once_its_signature_is_in_question() {
+        // ".mysection...." is found by its anchor; 12 34, two bytes, is counted afterwards, as
+        // ClamAV counts it: here more than three times.
+        let (set, stats) =
+            logical_set(&["Win.Test.Short;Target:0;0&(1>3);2e6d7973656374696f6e2e2e2e2e;1234"]);
+        assert_eq!(stats.loaded, 1);
+        let mut text = b".mysection....".to_vec();
+        text.extend_from_slice(&[0x12, 0x34, 0, 0x12, 0x34, 0, 0x12, 0x34]);
+        assert_eq!(scan(&set, &text), None);
+        text.extend_from_slice(&[0x12, 0x34]);
+        assert_eq!(scan(&set, &text), Some("Win.Test.Short"));
+        // Without the piece found by its anchor the signature is not judged at all.
+        assert_eq!(scan(&set, &text[14..]), None);
+        // Overlapping matches count, as they do for a piece found by its anchor.
+        let (overlap, _) =
+            logical_set(&["Win.Test.Overlap;Target:0;0&(1=3);2e6d7973656374696f6e2e2e2e2e;5656"]);
+        assert_eq!(
+            scan(&overlap, b".mysection....VVVV"),
+            Some("Win.Test.Overlap")
+        );
+        assert_eq!(scan(&overlap, b".mysection....VVVVV"), None);
+        // The piece is looked for by its longest fixed run, wherever that is in it.
+        let (inner, stats) =
+            logical_set(&["Win.Test.Inner;Target:0;0&1;2e6d7973656374696f6e2e2e2e2e;41??4243"]);
+        assert_eq!(stats.loaded, 1);
+        assert_eq!(scan(&inner, b".mysection....AxBC"), Some("Win.Test.Inner"));
+        assert_eq!(scan(&inner, b".mysection....xxBC"), None);
+        assert_eq!(scan(&inner, b"BC.mysection....A"), None);
+    }
+
+    #[test]
+    fn a_short_piece_tied_to_a_place_is_checked_there() {
+        let (set, stats) =
+            logical_set(&["Win.Test.Placed;Target:0;0&1;0:4d5a;2e6d7973656374696f6e2e2e2e2e2e2e"]);
+        assert_eq!(stats.loaded, 1);
+        assert_eq!(scan(&set, b"MZ......mysection....."), None);
+        assert_eq!(
+            scan(&set, b"MZ......mysection......"),
+            Some("Win.Test.Placed")
+        );
+        assert_eq!(scan(&set, b"xMZ......mysection......"), None);
+    }
+
+    #[test]
+    fn a_piece_tied_to_a_place_is_checked_there_rather_than_searched_for() {
+        let (set, stats) = logical_set(&[
+            // A line break and four spaces at the start: an anchor, but one found all through
+            // text files.
+            "Win.Test.Header;Target:0;0&1;0:0d0a20202020;2e6d7973656374696f6e2e2e2e2e2e2e",
+            // Its only piece: the signature is judged once that is found, so it is searched for.
+            "Win.Test.Alone;Target:0;0;0:6d79686561646572",
+            // Either piece may be enough, so neither is deferred.
+            "Win.Test.Either;Target:0;0|1;0:0d0a2020202020202020202020202020;2e6d7973656374696f6e2e2e2e2e2e2e",
+        ]);
+        assert_eq!(stats.loaded, 3);
+        let deferred = set
+            .signatures
+            .iter()
+            .filter(|signature| signature.deferred)
+            .count();
+        assert_eq!(deferred, 1);
+        assert_eq!(
+            scan(&set, b"\r\n    .mysection......"),
+            Some("Win.Test.Header")
+        );
+        assert_eq!(scan(&set, b"\r\n    .mysection....."), None);
+        assert_eq!(
+            scan(&set, b"x\r\n    .mysection......"),
+            Some("Win.Test.Either")
+        );
+        assert_eq!(scan(&set, b"\r\n              "), Some("Win.Test.Either"));
+        assert_eq!(scan(&set, b"myheader...."), Some("Win.Test.Alone"));
+        assert_eq!(scan(&set, b".myheader..."), None);
+    }
+
+    #[test]
+    fn a_signature_its_short_pieces_alone_could_satisfy_stays_too_weak() {
+        // A logical signature is judged only once a piece found by its anchor is there, so this
+        // one would never be judged on the short piece alone, which is all `0|1` needs.
+        let (set, stats) = logical_set(&[
+            "Win.Test.Either;Target:0;0|1;1234;2e6d7973656374696f6e2e2e2e2e2e2e2e2e2e",
+        ]);
+        assert_eq!((stats.loaded, stats.too_weak), (0, 1));
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn a_short_piece_that_costs_too_much_to_count_leaves_the_scan_incomplete() {
+        // Two zero bytes, every run of the piece, are at every place of a file of zeros, and each
+        // costs 31 tries of the four bytes after the gap, which end in 01.
+        let (set, _) = logical_set(&[
+            "Win.Test.Zeros;Target:0;0&(1>2);2e6d7973656374696f6e2e2e2e2e;0000{0-30}0000??01",
+        ]);
+        let file = |zeros: usize| {
+            let mut text = b".mysection....".to_vec();
+            text.resize(14 + zeros, 0);
+            text
+        };
+        let small = file(16 << 10);
+        let scanned = set.scan(&small, small.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, true));
+        let large = file(256 << 10);
+        let scanned = set.scan(&large, large.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, false));
+        // The deep follow-up of such a file has the larger budget it has everywhere else.
+        let scanned = crate::scan_budget::deep(|| set.scan(&large, large.len() as u64, false));
+        assert_eq!((scanned.found, scanned.complete), (None, true));
+        // Counted only as far as the expression can tell apart: three matches settle `1>2`, and
+        // the rest of the file is not looked at.
+        let mut early = large.clone();
+        early[14..32].copy_from_slice(&[0, 0, 0, 0, 0, 1].repeat(3));
+        let scanned = set.scan(&early, early.len() as u64, false);
+        assert_eq!(
+            (scanned.found, scanned.complete),
+            (Some("Win.Test.Zeros"), true)
+        );
     }
 
     #[test]
@@ -5419,7 +5900,8 @@ mod tests {
                 text,
                 layout: &layout,
             };
-            set.judge(&mut scratch, &facts)
+            let mut left = MAX_COUNTED_STEPS;
+            set.judge(&mut scratch, &facts, truncated, &mut left).0
         })
     }
 
