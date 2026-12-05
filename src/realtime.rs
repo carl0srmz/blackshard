@@ -22,7 +22,7 @@ use std::thread::{self, JoinHandle};
 #[path = "connection_supervisor.rs"]
 mod connection_supervisor;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -527,6 +527,41 @@ impl WorkItem {
     pub(crate) fn deadline(&self) -> std::time::Instant {
         self.received_at + driver_wait(self.message.notification.operation)
     }
+
+    /// When the scan for this request must stop to answer in time, or `None` once the driver has
+    /// stopped waiting: the scan is then not hurried, since its verdict can only be cached and
+    /// acted on (see `answer_by`).
+    pub(crate) fn answer_by(&self) -> Option<std::time::Instant> {
+        answer_by(
+            self.deadline(),
+            driver_wait(self.message.notification.operation),
+            std::time::Instant::now(),
+        )
+    }
+}
+
+/// What a real-time scan keeps back from the driver's wait for its reply to reach the driver, on
+/// top of a twentieth of the wait: 375 ms of an open's 1.5 s, 1.8 s of an image mapping's 30 s.
+/// The driver started waiting a little before the service received the request, so the deadline
+/// reckoned from that moment is, if anything, late.
+const ANSWER_MARGIN: Duration = Duration::from_millis(300);
+
+/// When a scan for a request the driver waits `wait` for, until `deadline`, must stop to answer in
+/// time, as seen at `now`.
+///
+/// Every check of the scan that can stop early stops then (see `crate::scan_budget::until`), and
+/// the driver is answered with what they found. Its waiting itself out used to let the file
+/// through with nothing checked at all, counted as a skipped check: 136 of them in 20 minutes of a
+/// two-CPU machine's start-up. A scan cut short is marked incomplete, never cached as clean, and
+/// finished in the background (`needs_follow_up`).
+fn answer_by(deadline: Instant, wait: Duration, now: Instant) -> Option<Instant> {
+    if now >= deadline {
+        return None;
+    }
+    let by = deadline
+        .checked_sub(ANSWER_MARGIN + wait / 20)
+        .unwrap_or(now);
+    Some(by.max(now))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -690,10 +725,23 @@ pub(crate) fn realtime_worker(
                         // Another request for this very version of the file, already being
                         // scanned, gets that scan's answer rather than a second scan. An error
                         // is not shared: it may be this handle's alone.
+                        // A request with a deadline waits for another's scan only until then. A
+                        // scan cut short by its own request's deadline is not shared either: a
+                        // request with longer to wait scans the file in full itself.
+                        let patience =
+                            crate::scan_budget::deadline().map_or(SHARED_SCAN_PATIENCE, |by| {
+                                SHARED_SCAN_PATIENCE
+                                    .min(by.saturating_duration_since(Instant::now()))
+                            });
                         let (report, shared) = SCANS_IN_FLIGHT.run(
                             &(key.clone(), current_gen),
-                            SHARED_SCAN_PATIENCE,
-                            |report: &DetectionReport| report.verdict != DetectionVerdict::Error,
+                            patience,
+                            |report: &DetectionReport| {
+                                report.verdict != DetectionVerdict::Error
+                                    && (crate::verdict_cache::repeats_on_rescan(
+                                        report.analysis_completeness,
+                                    ) || report.should_block())
+                            },
                             || {
                                 // What an on-demand scan or an earlier open found clean, in this
                                 // or another copy of the file, is not analysed again: see
@@ -745,6 +793,12 @@ pub(crate) fn realtime_worker(
                 kernel_path.clone()
             };
             (report, path, scanned_key)
+        };
+        // Answered in time with whatever fits, rather than not at all: see `answer_by`.
+        let answer_by = item.answer_by();
+        let scan = || match answer_by {
+            Some(by) => crate::scan_budget::until(by, scan),
+            None => scan(),
         };
         let (mut report, mut path, mut scanned_key) = scan();
         // An execution that could not be judged: the file changed underneath the scan, was swapped
@@ -2907,6 +2961,42 @@ mod tests {
     /// by its digest, the driver answering as `answer` says. Returns what the worker decided and
     /// recorded.
     /// A harmless file in a new folder, and an engine that knows it by its digest.
+    #[test]
+    fn a_request_is_answered_a_margin_before_the_driver_stops_waiting() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        let open = ms(1_500);
+        let deadline = now + open;
+        assert_eq!(answer_by(deadline, open, now), Some(deadline - ms(375)));
+        // Inside the margin already: stop at once, and answer.
+        let late = deadline - ms(100);
+        assert_eq!(answer_by(deadline, open, late), Some(late));
+        // Once the driver has stopped waiting there is no one to answer in time.
+        assert_eq!(answer_by(deadline, open, deadline), None);
+        let map = Duration::from_secs(30);
+        assert_eq!(answer_by(now + map, map, now), Some(now + map - ms(1_800)));
+    }
+
+    #[test]
+    fn a_scan_past_its_deadline_is_cut_short_followed_up_and_never_cached() {
+        let (_root, sample, engine) = known_sample();
+        let file = File::open(&sample).unwrap();
+        let gone = Instant::now() - Duration::from_millis(1);
+        let report = crate::scan_budget::until(gone, || engine.scan_open_file(&file));
+        assert_eq!(report.verdict, DetectionVerdict::Clean);
+        assert_eq!(
+            report.analysis_completeness,
+            crate::engine::AnalysisCompleteness::TimedOut
+        );
+        assert!(report.sha256.is_none());
+        assert!(needs_follow_up(&report));
+        assert!(!CachedVerdict::from_report(&report, 1).is_cacheable());
+        // With the time, the same file is convicted by its digest.
+        let later = Instant::now() + Duration::from_secs(60);
+        let report = crate::scan_budget::until(later, || engine.scan_open_file(&file));
+        assert_eq!(report.verdict, DetectionVerdict::Malicious);
+    }
+
     fn known_sample() -> (tempfile::TempDir, PathBuf, DetectionEngine) {
         use crate::engine::{ScanConfig, ScanEngine, SignatureDatabase};
         let root = tempfile::tempdir().unwrap();

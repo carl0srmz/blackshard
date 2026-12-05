@@ -127,7 +127,6 @@ pub struct UiRuntimeState {
     pub protection_test: ProtectionTestStatus,
     pub realtime_scanned_files: u64,
     pub realtime_blocked_files: u64,
-    pub realtime_bypassed_requests: u64,
     pub last_realtime_path: Option<PathBuf>,
     pub desired_real_time_protection: bool,
     pub update_check_requested: bool,
@@ -154,7 +153,6 @@ impl Default for UiRuntimeState {
             protection_test: ProtectionTestStatus::Idle,
             realtime_scanned_files: 0,
             realtime_blocked_files: 0,
-            realtime_bypassed_requests: 0,
             last_realtime_path: None,
             desired_real_time_protection: true,
             update_check_requested: false,
@@ -1121,23 +1119,6 @@ impl BlackshardApp {
                 "in quarantine",
                 TEXT,
             );
-            if runtime.realtime_bypassed_requests > 0 {
-                let skipped = runtime.realtime_bypassed_requests;
-                fact(
-                    ui,
-                    skipped,
-                    if skipped == 1 {
-                        "check skipped"
-                    } else {
-                        "checks skipped"
-                    },
-                    ATTENTION,
-                )
-                .on_hover_text(
-                    "files opened or started since protection began that were let through \
-                     without a verdict, because the service did not answer in time",
-                );
-            }
         });
 
         let mut scan_request = None;

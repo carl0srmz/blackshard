@@ -87,6 +87,25 @@ impl DetectionReport {
         }
     }
 
+    /// A real-time scan whose deadline came before the file was even read whole: nothing was
+    /// found in what was read, but the whole-file hashes were never taken, so no finding stands.
+    /// The driver gets an answer instead of waiting itself out, the verdict is never cached, and
+    /// the file is analysed in full afterwards (see `crate::realtime`).
+    pub(crate) fn cut_short(file_size: u64, bytes_read: usize, elapsed: Duration) -> Self {
+        Self {
+            verdict: DetectionVerdict::Clean,
+            file_size,
+            bytes_scanned: bytes_read,
+            truncated: true,
+            analysis_completeness: crate::engine::AnalysisCompleteness::TimedOut,
+            error: Some(
+                "the real-time deadline came before the file was read whole; it is analysed again                  afterwards"
+                    .to_owned(),
+            ),
+            ..Self::error("", elapsed)
+        }
+    }
+
     pub(crate) fn ransomware_behavior(
         _distinct_files: usize,
         block: bool,
@@ -381,6 +400,9 @@ impl DetectionEngine {
             );
         }
 
+        if !digests.whole {
+            return DetectionReport::cut_short(before.len(), sample.len(), started.elapsed());
+        }
         let declared_size = before.len().max(digests.length);
         let identity = self.identity();
         if let Some(clean) = clean {
@@ -407,7 +429,14 @@ impl DetectionEngine {
         let native_index_duration = native_index_start.elapsed();
 
         let yara_start = Instant::now();
-        let (rule_matches, rule_failure) = self.scan_rules(&sample);
+        let (rule_matches, rule_failure) = if crate::scan_budget::past_deadline() {
+            (
+                Vec::new(),
+                Some("the real-time deadline came before the rules ran".to_owned()),
+            )
+        } else {
+            self.scan_rules(&sample)
+        };
         let yara_duration = yara_start.elapsed();
 
         let ml_start = Instant::now();
@@ -767,6 +796,9 @@ impl DetectionEngine {
 
 /// Digests of an entire file, however large.
 struct WholeFileDigests {
+    /// False when this thread's scan deadline came before the end of the file: the digests are
+    /// then of a prefix, and must not be looked up as the file's.
+    whole: bool,
     sha256: [u8; 32],
     /// Only computed when the native index could use it; see `NativeIndex::wants_file_md5`.
     md5: Option<[u8; 16]>,
@@ -788,7 +820,14 @@ fn read_and_hash(
     let mut md5 = with_md5.then(Md5::new);
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut length = 0u64;
+    let mut whole = true;
     loop {
+        // On a real-time scan whose deadline has come, the rest is left for the follow-up: every
+        // later check would stop at once anyway, and the driver is better served by an answer.
+        if crate::scan_budget::past_deadline() {
+            whole = false;
+            break;
+        }
         let read = match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -807,6 +846,7 @@ fn read_and_hash(
     Ok((
         sample,
         WholeFileDigests {
+            whole,
             sha256: sha256.finalize().into(),
             md5: md5.map(|md5| md5.finalize().into()),
             length,
@@ -1229,7 +1269,9 @@ fn container_completeness(
 ) -> crate::engine::AnalysisCompleteness {
     use crate::engine::AnalysisCompleteness;
     let budget = ARCHIVE_INSPECTION_TIME_BUDGET * crate::scan_budget::factor();
-    if entry_gave_up || (incomplete && elapsed >= budget) {
+    // A real-time deadline can cut the inspection shorter than its own budget (see
+    // `archive::inspection_time`); it has come by the time the inspection returns.
+    if entry_gave_up || (incomplete && (elapsed >= budget || crate::scan_budget::past_deadline())) {
         AnalysisCompleteness::TimedOut
     } else if incomplete && current == AnalysisCompleteness::Complete {
         // Part of the container went unread, so a clean result says less than it seems to.

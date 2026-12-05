@@ -205,6 +205,16 @@ changes are listed here, newest first.
   ClamAV signatures, and fails on any detection; it also fails on driver analyzer findings.
 
 ### Fixed
+- Real-time scans now always answer the driver before it stops waiting. Every check that can
+  stop early stops at a deadline taken from the driver's own wait: an open's 1.5 s, less 375 ms
+  for the reply. This covers reading and hashing the file, the ClamAV byte patterns, the archive
+  inspection and the YARA rules, so the driver gets an answer built on everything that fitted.
+  Before, a scan that ran over left the driver to wait itself out and let the file through with
+  nothing checked at all: 136 times in 20 minutes of a two-CPU machine's start-up. A scan cut
+  short is marked incomplete, never cached as clean, and finished in the background at sixteen
+  times the budget, then quarantined if it convicts. A request waiting on another's scan of the
+  same file waits only until its own deadline, and a cut-short answer is not shared with a
+  request that has longer to wait.
 - YARA rule scans no longer time out at random. YARA-X counts its timeout in ticks of a clock
   that ticks once a second, so the quarter-second timeout ran out at the next tick, anywhere from
   at once to a second later: scans of a few milliseconds failed (2 of 7,738 clean files in one
@@ -360,6 +370,8 @@ changes are listed here, newest first.
 - The UI opens without a console window.
 
 ### Changed
+- The status page no longer shows a count of skipped checks. The count stays in the service's
+  health file (`checks_skipped_since_ready`) and log for diagnosis.
 - ClamAV body signatures are found 11 times as fast in large files, with identical verdicts:
   the matcher alone reads 25 files of 18 to 172 MB at 656 MiB/s instead of 58 on a 12-core
   machine (289 MiB/s on 2 cores, 172 on one), and a whole scan of them at 154 MiB/s instead of

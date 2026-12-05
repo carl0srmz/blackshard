@@ -15,9 +15,14 @@ const MAX_ENTRY_NAME_CHARS: usize = 512;
 const MAX_FINDINGS: usize = 32;
 const MAX_INSPECTION_TIME: Duration = Duration::from_millis(750);
 
-/// [`MAX_INSPECTION_TIME`], or more in a deep analysis (see `scan_budget`).
+/// [`MAX_INSPECTION_TIME`], or more in a deep analysis, or less when a real-time scan's deadline
+/// comes sooner (see `scan_budget`).
 fn inspection_time() -> Duration {
-    MAX_INSPECTION_TIME * crate::scan_budget::factor()
+    let budget = MAX_INSPECTION_TIME * crate::scan_budget::factor();
+    match crate::scan_budget::deadline() {
+        Some(deadline) => budget.min(deadline.saturating_duration_since(std::time::Instant::now())),
+        None => budget,
+    }
 }
 
 #[derive(Debug, Clone)]

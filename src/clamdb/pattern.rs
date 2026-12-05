@@ -1938,6 +1938,8 @@ impl PatternSet {
             filter: &anchors.filters[class_of(&applies, truncated)],
             applies,
             max_steps,
+            // Read here, on the calling thread: the chunk walkers run on threads of their own.
+            deadline: crate::scan_budget::deadline(),
             context: Context {
                 text,
                 file_size,
@@ -2105,6 +2107,8 @@ struct Walker<'a> {
     applies: [bool; Target::ALL.len()],
     /// What the scan may spend in all: [`MAX_SCAN_STEPS`], but for tests.
     max_steps: usize,
+    /// When the scan must stop, whatever is left: a real-time scan's (see `scan_budget::until`).
+    deadline: Option<std::time::Instant>,
     context: Context<'a>,
 }
 
@@ -2123,7 +2127,7 @@ impl Walker<'_> {
         let mut unbilled = 0usize;
         let bill = |steps: usize| -> bool {
             let total = spent.fetch_add(steps, Ordering::Relaxed) + steps;
-            total <= self.max_steps
+            total <= self.max_steps && !crate::scan_budget::passed(self.deadline)
         };
         self.filter
             .for_each_match(self.context.text, positions, |group, start| {
@@ -2212,6 +2216,7 @@ impl Walker<'_> {
                             if chunk >= chunks
                                 || chunk > first_stop.load(Ordering::Relaxed)
                                 || spent.load(Ordering::Relaxed) > self.max_steps
+                                || crate::scan_budget::passed(self.deadline)
                             {
                                 return done;
                             }
@@ -5365,6 +5370,40 @@ mod tests {
             }
         );
         assert_eq!(set.scan(&text, size, false), set.scan(&text, size, false));
+    }
+
+    #[test]
+    fn a_scan_whose_deadline_has_come_stops_and_says_it_is_incomplete() {
+        let (set, _) = set(&["Win.Test.Late:0:*:0102030405060708"]);
+        let mut text = costly_filler(1_200_000);
+        let size = text.len() as u64;
+        // Planted near the end: a scan that stops early never gets there.
+        plant(&mut text, 1_150_000, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let split = Split {
+            chunk_bytes: 50_000,
+            threads: 3,
+        };
+        let gone = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert_eq!(
+            crate::scan_budget::until(gone, || {
+                scan_within(&set, &text, size, false, split, MAX_SCAN_STEPS)
+            }),
+            Scanned {
+                found: None,
+                complete: false
+            }
+        );
+        // With time to spare, the same scan finds it.
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(
+            crate::scan_budget::until(later, || {
+                scan_within(&set, &text, size, false, split, MAX_SCAN_STEPS)
+            }),
+            Scanned {
+                found: Some("Win.Test.Late"),
+                complete: true
+            }
+        );
     }
 
     #[test]
