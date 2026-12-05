@@ -1861,6 +1861,21 @@ impl PatternSet {
         self.scan_normalized(normalized, Target::Html, container)
     }
 
+    /// [`PatternSet::scan`] for text ClamAV extracts from a file and matches as a type of its own
+    /// (see [`super::container::Extracted`]), as a whole file of its own.
+    pub fn scan_extracted(
+        &self,
+        text: &[u8],
+        kind: super::container::Extracted,
+        container: Option<super::container::Container>,
+    ) -> Scanned<'_> {
+        let target = match kind {
+            super::container::Extracted::VbaModule => Target::Ole2,
+            super::container::Extracted::VbaProject => Target::Any,
+        };
+        self.scan_normalized(text, target, container)
+    }
+
     fn scan_normalized(
         &self,
         normalized: &[u8],

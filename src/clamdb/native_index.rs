@@ -677,6 +677,14 @@ impl NativeIndex {
             threat_name: name.to_owned(),
             origin: MatchOrigin::Pattern,
         };
+        // Text ClamAV extracts is matched as the type it hands it over as, untyped and as it is.
+        if let Some(kind) = super::container::extracted() {
+            let scanned = self.patterns.scan_extracted(sample, kind, container);
+            return PatternOutcome {
+                matched: scanned.found.map(found),
+                complete: scanned.complete,
+            };
+        }
         // Typed once: a page or text is normalized only when all of it is here, and not too big.
         let whole = !truncated && file_size <= super::htmlnorm::MAX_NORMALIZED_PAGE;
         let typing = self.file_types.classify(sample, whole);

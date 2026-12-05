@@ -58,6 +58,36 @@ impl Container {
 
 thread_local! {
     static CURRENT: Cell<Option<Container>> = const { Cell::new(None) };
+    static EXTRACTED: Cell<Option<Extracted>> = const { Cell::new(None) };
+}
+
+/// Text ClamAV makes of part of a file and hands to its matcher as a type of its own, rather
+/// than typing it by what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extracted {
+    /// A VBA module's decompressed source, matched as `CL_TYPE_MSOLE2`: against the signatures
+    /// for OLE2 files and those for any file (`vba_scandata`).
+    VbaModule,
+    /// ClamAV's text of a whole VBA project ("extracted-vba-project", see `vba::Project`),
+    /// matched as `CL_TYPE_SCRIPT`, which no target covers: against the signatures for any file.
+    VbaProject,
+}
+
+/// Runs `scan` with what it scans taken as text extracted as `kind`, on this thread.
+pub fn extracted_as<T>(kind: Extracted, scan: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Extracted>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXTRACTED.with(|current| current.set(self.0));
+        }
+    }
+    let _restore = Restore(EXTRACTED.with(|current| current.replace(Some(kind))));
+    scan()
+}
+
+/// What the text being scanned on this thread was extracted as, if it was.
+pub fn extracted() -> Option<Extracted> {
+    EXTRACTED.with(Cell::get)
 }
 
 /// Runs `scan` with `container` as the container of what it scans, on this thread.

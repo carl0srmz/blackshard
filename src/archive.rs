@@ -143,6 +143,8 @@ where
         report.incomplete = true;
     }
     let started = Instant::now();
+    // The streams of VBA storages, kept to read their projects once every stream is scanned.
+    let mut vba_streams: Vec<(String, Vec<u8>)> = Vec::new();
     for (path, size, name) in entries.into_iter().take(MAX_ARCHIVE_ENTRIES) {
         if started.elapsed() > inspection_time() {
             report.incomplete = true;
@@ -187,29 +189,92 @@ where
         report.expanded_bytes = report.expanded_bytes.saturating_add(contents.len() as u64);
         let scanned = container::within(Container::Ole2, || scan_leaf(&contents));
         record_finding(&path_text, 1, scanned, &mut report);
-
         if is_vba {
-            for offset in contents
-                .iter()
-                .enumerate()
-                .filter_map(|(offset, byte)| (*byte == 1).then_some(offset))
-                .take(16)
-            {
-                if let Ok(decompressed) = vba::decompress(&contents[offset..], 4 * 1024 * 1024) {
-                    if decompressed
-                        .windows(13)
-                        .any(|value| value == b"Attribute VB_")
-                    {
-                        let scanned =
-                            container::within(Container::Ole2, || scan_leaf(&decompressed));
-                        record_finding(
-                            &format!("{path_text}#decompressed-vba"),
-                            1,
-                            scanned,
-                            &mut report,
-                        );
-                        break;
-                    }
+            vba_streams.push((path_text, contents));
+        }
+    }
+
+    // Each VBA project its `dir` stream describes: the source of every module, and ClamAV's
+    // text of the whole project.
+    let mut read = vec![false; vba_streams.len()];
+    for (dir_at, (dir_path, dir)) in vba_streams.iter().enumerate() {
+        let Some((storage, name)) = dir_path.rsplit_once('/') else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("dir") {
+            continue;
+        }
+        let Some(project) = vba::decompress_partial(dir, vba::MAX_DECOMPRESSED)
+            .as_deref()
+            .and_then(vba::Project::read)
+        else {
+            continue;
+        };
+        read[dir_at] = true;
+        let mut sources = Vec::with_capacity(project.modules.len());
+        for module in &project.modules {
+            if started.elapsed() > inspection_time() {
+                report.incomplete = true;
+                return report;
+            }
+            let stream = vba_streams.iter().position(|(path, _)| {
+                path.rsplit_once('/').is_some_and(|(parent, name)| {
+                    parent == storage && name.eq_ignore_ascii_case(&module.stream)
+                })
+            });
+            let source = stream.and_then(|at| {
+                read[at] = true;
+                let contents = &vba_streams[at].1;
+                vba::decompress_partial(
+                    contents.get(module.offset as usize..)?,
+                    vba::MAX_DECOMPRESSED,
+                )
+            });
+            // ClamAV matches each module's source as an OLE2 file's contents.
+            if let (Some(source), Some(at)) = (&source, stream) {
+                let scanned = container::extracted_as(container::Extracted::VbaModule, || {
+                    container::within(Container::Ole2, || scan_leaf(source))
+                });
+                let path = format!("{}#vba-source", vba_streams[at].0);
+                record_finding(&path, 1, scanned, &mut report);
+            }
+            sources.push(source);
+        }
+        let text = project.extracted_text(&sources);
+        let scanned = container::extracted_as(container::Extracted::VbaProject, || {
+            container::within(Container::Ole2, || scan_leaf(&text))
+        });
+        record_finding(
+            &format!("{storage}#extracted-vba-project"),
+            1,
+            scanned,
+            &mut report,
+        );
+    }
+    // A stream no project led to is still decompressed where it seems to hold source.
+    for ((path_text, contents), read) in vba_streams.iter().zip(read) {
+        if read {
+            continue;
+        }
+        for offset in contents
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, byte)| (*byte == 1).then_some(offset))
+            .take(16)
+        {
+            if let Ok(decompressed) = vba::decompress(&contents[offset..], vba::MAX_DECOMPRESSED) {
+                if decompressed
+                    .windows(13)
+                    .any(|value| value == b"Attribute VB_")
+                {
+                    let scanned = container::within(Container::Ole2, || scan_leaf(&decompressed));
+                    record_finding(
+                        &format!("{path_text}#decompressed-vba"),
+                        1,
+                        scanned,
+                        &mut report,
+                    );
+                    break;
                 }
             }
         }
@@ -575,6 +640,80 @@ mod tests {
             result.findings
         );
         assert!(engine.scan_bytes(&zip).should_quarantine());
+    }
+
+    #[test]
+    fn vba_modules_and_projects_are_matched_as_clamav_matches_them() {
+        use crate::clamdb::native_index::NativeIndex;
+        let source = b"Attribute VB_Name = \"Module1\"\r\nSub Greet()\r\n    MsgBox  \"blackshard vba test\"\r\nEnd Sub\r\n";
+        // The compiled form comes first in a module's stream; its source starts after it.
+        let pcode = [0x01u8, 0x16, 0x03, 0x00, 0x01, 0xff, 0x01, 0x30, 0x00];
+        let mut module = pcode.to_vec();
+        module.extend(vba::compress_literally(source));
+        let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        compound.create_storage("/VBA").unwrap();
+        let dir = vba::compress_literally(&vba::test_dir(pcode.len() as u32));
+        for (name, contents) in [
+            ("/VBA/dir", dir.as_slice()),
+            ("/VBA/Module1", module.as_slice()),
+            ("/VBA/_VBA_PROJECT", &[0xcc, 0x61, 0xff, 0xff, 0x00][..]),
+        ] {
+            compound
+                .create_stream(name)
+                .unwrap()
+                .write_all(contents)
+                .unwrap();
+        }
+        let ole = compound.into_inner().into_inner();
+
+        let directory = tempfile::tempdir().unwrap();
+        // For an OLE2 file's contents: the module's source as it is.
+        std::fs::write(
+            directory.path().join("test.ndb"),
+            format!(
+                "Doc.Test.ModuleSource:2:*:{}\n",
+                hex::encode("MsgBox  \"blackshard vba test\"")
+            ),
+        )
+        .unwrap();
+        // For any file inside an OLE2 file: ClamAV's text of the project.
+        std::fs::write(
+            directory.path().join("test.ldb"),
+            format!(
+                "Doc.Test.Project;Engine:151-255,Container:CL_TYPE_MSOLE2,Target:0;0&1;{};{}\n",
+                hex::encode("REM MODULESTREAMNAME: Module1"),
+                hex::encode("msgbox \"blackshard vba test\"")
+            ),
+        )
+        .unwrap();
+        let mut index = NativeIndex::new();
+        index
+            .load_from_directory(directory.path(), Default::default())
+            .unwrap();
+        let engine = DetectionEngine::builtin().unwrap().with_native_index(index);
+        let result = inspect_ole(&ole, |bytes| engine.scan_leaf_bytes(bytes));
+        let found = |suffix: &str| {
+            result
+                .findings
+                .iter()
+                .find(|finding| finding.path.ends_with(suffix))
+                .and_then(|finding| finding.threat_name.clone())
+        };
+        assert_eq!(
+            found("VBA/Module1#vba-source").as_deref(),
+            Some("Doc.Test.ModuleSource"),
+            "findings were {:?}",
+            result.findings
+        );
+        assert_eq!(
+            found("VBA#extracted-vba-project").as_deref(),
+            Some("Doc.Test.Project")
+        );
+        // Neither is matched against the document as a whole, nor its streams as they are.
+        assert!(result
+            .findings
+            .iter()
+            .all(|finding| finding.path.contains('#') || finding.threat_name.is_none()));
     }
 
     #[test]

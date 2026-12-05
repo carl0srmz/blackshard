@@ -91,6 +91,12 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- Office macros are matched as ClamAV matches them: each VBA module's source, read from where the
+  project's `dir` stream says it starts, as a part of an OLE2 file, and ClamAV's text of the
+  whole project (the project and its modules described from that stream, then each module's
+  source in UTF-8, lowercased outside strings, blanks run together), which ClamAV's macro
+  signatures are written for. Before, the source was guessed at and matched as a text file of
+  its own, where signatures for Word, Excel and PowerPoint documents never apply.
 - 429 more ClamAV body signatures that have no run of four fixed bytes to search for are used, as
   ClamAV uses them: those tied to a place (Win.Worm.Allaple at a program's entry point) are
   checked there once the scan is over, and those whose alternatives, written out, each have such
