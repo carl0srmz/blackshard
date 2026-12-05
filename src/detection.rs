@@ -1,5 +1,5 @@
 use crate::amsi::{AmsiScanReport, AmsiScanner};
-use crate::archive::{inspect_gzip, inspect_ole, inspect_zip, ContainerInspection};
+use crate::archive::{inspect_gzip, inspect_mail, inspect_ole, inspect_zip, ContainerInspection};
 use crate::clamdb::native_index::{IndexMatch, MatchOrigin, NativeIndex};
 use crate::clean_digests::CleanDigests;
 use crate::definitions::{DefinitionMatchRateCircuitBreaker, DefinitionMatchRateState};
@@ -632,11 +632,24 @@ impl DetectionEngine {
         {
             content_type = Some(ContentType::Zip);
         }
-        if report.truncated
-            || !matches!(
+        // Saved mail, by the magic ClamAV types it by: text, or binary for its 8-bit parts.
+        let mail = !report.truncated
+            && matches!(
                 content_type,
-                Some(ContentType::Zip | ContentType::Gzip | ContentType::OleCompound)
+                Some(
+                    ContentType::Text
+                        | ContentType::Script(_)
+                        | ContentType::Binary
+                        | ContentType::Unknown
+                )
             )
+            && crate::mail::looks_like_mail(bytes);
+        if report.truncated
+            || !(mail
+                || matches!(
+                    content_type,
+                    Some(ContentType::Zip | ContentType::Gzip | ContentType::OleCompound)
+                ))
         {
             report.elapsed = started.elapsed();
             return report;
@@ -654,6 +667,7 @@ impl DetectionEngine {
         };
         let inspection_started = Instant::now();
         let inspection = match content_type {
+            _ if mail => inspect_mail(bytes, &mut scan_entry),
             Some(ContentType::Zip) => inspect_zip(bytes, &mut scan_entry),
             Some(ContentType::OleCompound) => inspect_ole(bytes, &mut scan_entry),
             Some(ContentType::Gzip) => inspect_gzip(bytes, &mut scan_entry),

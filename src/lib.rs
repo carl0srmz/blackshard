@@ -21,6 +21,7 @@ pub mod engine;
 pub mod history;
 pub mod ipc;
 pub mod lnk;
+pub mod mail;
 pub mod memory_scan;
 pub mod notification_agent;
 pub mod notifications;

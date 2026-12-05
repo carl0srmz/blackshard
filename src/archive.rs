@@ -1,5 +1,6 @@
 use crate::clamdb::container::{self, Container};
 use crate::detection::{DetectionReport, DetectionVerdict};
+use crate::mail;
 use crate::vba;
 use flate2::read::MultiGzDecoder;
 use std::io::{Cursor, Read};
@@ -14,6 +15,9 @@ const MAX_COMPRESSION_RATIO: u64 = 200;
 const MAX_ENTRY_NAME_CHARS: usize = 512;
 const MAX_FINDINGS: usize = 32;
 const MAX_INSPECTION_TIME: Duration = Duration::from_millis(750);
+/// The most multiparts a mail part may sit inside, counting the messages forwarded within it.
+/// Real mail nests four or five deep: a mixed message, its alternative bodies, related images.
+const MAX_MIME_NESTING: u8 = 16;
 
 /// [`MAX_INSPECTION_TIME`], or more in a deep analysis, or less when a real-time scan's deadline
 /// comes sooner (see `scan_budget`).
@@ -97,7 +101,22 @@ where
         started: Instant::now(),
         report: ContainerInspection::default(),
     };
-    walk_zip(bytes, "", 1, &mut state, &mut scan_leaf);
+    walk_zip(bytes, "", 1, 1, &mut state, &mut scan_leaf);
+    state.report
+}
+
+/// Inspects saved mail (an `.eml` file, a mailbox): every attachment and body of every message,
+/// decoded, is scanned as an entry with the mail as its container, and opened in turn when it is
+/// an archive, a document or a message of its own.
+pub fn inspect_mail<F>(bytes: &[u8], mut scan_leaf: F) -> ContainerInspection
+where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    let mut state = InspectionState {
+        started: Instant::now(),
+        report: ContainerInspection::default(),
+    };
+    walk_mail(bytes, "", 1, &mut state, &mut scan_leaf);
     state.report
 }
 
@@ -353,17 +372,23 @@ fn record_finding(
     }
 }
 
+/// The entries of a ZIP whose entries are `depth` containers deep, `zips` of them ZIPs.
 fn walk_zip<F>(
     bytes: &[u8],
     prefix: &str,
     depth: u8,
+    zips: u8,
     state: &mut InspectionState,
     scan_leaf: &mut F,
 ) where
     F: FnMut(&[u8]) -> DetectionReport,
 {
-    if depth > MAX_ARCHIVE_DEPTH {
+    if zips > MAX_ARCHIVE_DEPTH {
         state.report.limit_triggered = true;
+        return;
+    }
+    if depth > MAX_ARCHIVE_DEPTH {
+        state.report.incomplete = true;
         return;
     }
     if state.started.elapsed() > inspection_time() {
@@ -462,10 +487,14 @@ fn walk_zip<F>(
         let scanned = container::within(kind, || scan_leaf(&contents));
         record_finding(&full_name, depth, scanned, &mut state.report);
         if contents.starts_with(b"PK\x03\x04") {
-            if depth == MAX_ARCHIVE_DEPTH {
+            // ZIPs inside ZIPs that deep are how decompression bombs are built; other
+            // containers around them only make it deep.
+            if zips == MAX_ARCHIVE_DEPTH {
                 state.report.limit_triggered = true;
+            } else if depth == MAX_ARCHIVE_DEPTH {
+                state.report.incomplete = true;
             } else {
-                walk_zip(&contents, &full_name, depth + 1, state, scan_leaf);
+                walk_zip(&contents, &full_name, depth + 1, zips + 1, state, scan_leaf);
             }
         } else if contents.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
             let remaining = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(state.report.expanded_bytes);
@@ -475,6 +504,155 @@ fn walk_zip<F>(
                 let nested = inspect_ole_with_limit(&contents, scan_leaf, remaining);
                 merge_nested_inspection(&full_name, depth, nested, &mut state.report);
             }
+        } else if mail::looks_like_mail(&contents) {
+            if depth == MAX_ARCHIVE_DEPTH {
+                state.report.incomplete = true;
+            } else {
+                walk_mail(
+                    &contents,
+                    &format!("{full_name}!/"),
+                    depth + 1,
+                    state,
+                    scan_leaf,
+                );
+            }
+        }
+    }
+}
+
+/// The messages of saved mail whose parts are `depth` containers deep, a mailbox's each under
+/// its number; `prefix` leads every path.
+fn walk_mail<F>(
+    bytes: &[u8],
+    prefix: &str,
+    depth: u8,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    let mailbox = bytes.starts_with(b"From ");
+    for (index, message) in mail::messages(bytes).enumerate() {
+        if state.report.scanned_entries >= MAX_ARCHIVE_ENTRIES
+            || state.started.elapsed() > inspection_time()
+        {
+            state.report.incomplete = true;
+            break;
+        }
+        let prefix = if mailbox {
+            format!("{prefix}message{}/", index + 1)
+        } else {
+            prefix.to_owned()
+        };
+        walk_entity(message, &prefix, "", depth, 0, state, scan_leaf);
+    }
+}
+
+/// A message or one of its parts, numbered as IMAP numbers them (`1.2` is the second part of the
+/// first), `nesting` multiparts deep: a multipart's parts are walked, a forwarded message's
+/// messages, and anything else is decoded and scanned.
+fn walk_entity<F>(
+    bytes: &[u8],
+    prefix: &str,
+    number: &str,
+    depth: u8,
+    nesting: u8,
+    state: &mut InspectionState,
+    scan_leaf: &mut F,
+) where
+    F: FnMut(&[u8]) -> DetectionReport,
+{
+    if nesting > MAX_MIME_NESTING
+        || state.report.scanned_entries >= MAX_ARCHIVE_ENTRIES
+        || state.started.elapsed() > inspection_time()
+    {
+        state.report.incomplete = true;
+        return;
+    }
+    let entity = mail::Entity::parse(bytes);
+    if let Some(boundary) = &entity.boundary {
+        let mut any = false;
+        for (index, part) in mail::parts(entity.body, boundary).enumerate() {
+            any = true;
+            if state.report.scanned_entries >= MAX_ARCHIVE_ENTRIES
+                || state.started.elapsed() > inspection_time()
+            {
+                state.report.incomplete = true;
+                return;
+            }
+            let number = if number.is_empty() {
+                (index + 1).to_string()
+            } else {
+                format!("{number}.{}", index + 1)
+            };
+            walk_entity(part, prefix, &number, depth, nesting + 1, state, scan_leaf);
+        }
+        // A multipart whose boundary never comes is read as the text it is.
+        if any {
+            return;
+        }
+    }
+    // Every part counts, empty or not, so that a million of them is no more work than the most
+    // an archive may hold.
+    state.report.scanned_entries += 1;
+    let room = MAX_TOTAL_EXPANDED_BYTES
+        .saturating_sub(state.report.expanded_bytes)
+        .min(MAX_ENTRY_BYTES);
+    let Some(contents) = mail::decode(
+        entity.body,
+        entity.encoding,
+        usize::try_from(room).unwrap_or(usize::MAX),
+    ) else {
+        state.report.incomplete = true;
+        return;
+    };
+    let number = if number.is_empty() { "1" } else { number };
+    let path = match &entity.name {
+        Some(name) => format!("{prefix}{number}/{name}"),
+        None => format!("{prefix}{number}"),
+    };
+    if entity.is_message() {
+        if let std::borrow::Cow::Owned(decoded) = &contents {
+            state.report.expanded_bytes = state
+                .report
+                .expanded_bytes
+                .saturating_add(decoded.len() as u64);
+        }
+        if depth == MAX_ARCHIVE_DEPTH {
+            state.report.incomplete = true;
+        } else if nesting < MAX_MIME_NESTING {
+            walk_mail(&contents, &format!("{path}!/"), depth + 1, state, scan_leaf);
+        } else {
+            state.report.incomplete = true;
+        }
+        return;
+    }
+    if contents.is_empty() {
+        return;
+    }
+    state.report.expanded_bytes = state
+        .report
+        .expanded_bytes
+        .saturating_add(contents.len() as u64);
+    let scanned = container::within(Container::Mail, || scan_leaf(&contents));
+    record_finding(&path, depth, scanned, &mut state.report);
+
+    // What it holds, if blackshard opens it.
+    if contents.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        let remaining = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(state.report.expanded_bytes);
+        if remaining == 0 {
+            state.report.incomplete = true;
+        } else {
+            let nested = inspect_ole_with_limit(&contents, scan_leaf, remaining);
+            merge_nested_inspection(&path, depth, nested, &mut state.report);
+        }
+    } else if contents.starts_with(b"PK\x03\x04") || mail::looks_like_mail(&contents) {
+        if depth == MAX_ARCHIVE_DEPTH {
+            state.report.incomplete = true;
+        } else if contents.starts_with(b"PK\x03\x04") {
+            walk_zip(&contents, &path, depth + 1, 1, state, scan_leaf);
+        } else {
+            walk_mail(&contents, &format!("{path}!/"), depth + 1, state, scan_leaf);
         }
     }
 }
@@ -806,6 +984,290 @@ mod tests {
         assert_eq!(result.findings.len(), 1);
         assert!(result.findings[0].automatic_quarantine_eligible);
         assert!(engine.scan_bytes(&gzip).should_quarantine());
+    }
+
+    fn base64_lines(bytes: &[u8]) -> String {
+        use base64::Engine;
+        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+        text.as_bytes()
+            .chunks(76)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
+
+    /// A message with a short text body and each of `attachments` (its content type, what it
+    /// holds) in base64.
+    fn mail_with(attachments: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut mail = String::from(
+            "From: sender@example.invalid\r\nTo: reader@example.invalid\r\nSubject: papers\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"=_outer\"\r\n\r\n\
+             This is a multi-part message in MIME format.\r\n--=_outer\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+             Hello =E2=80=94 the papers are attached.\r\n",
+        );
+        for (content_type, contents) in attachments {
+            mail.push_str(&format!(
+                "--=_outer\r\nContent-Type: {content_type}\r\nContent-Disposition: attachment\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                base64_lines(contents)
+            ));
+        }
+        mail.push_str("--=_outer--\r\n");
+        mail.into_bytes()
+    }
+
+    #[test]
+    fn attachments_of_saved_mail_are_scanned_as_entries_of_the_mail() {
+        let zip = make_zip(&[("inner/payload.txt", crate::self_test::PAYLOAD)]);
+        let mail = mail_with(&[
+            (
+                "application/octet-stream; name=\"notes.txt\"",
+                crate::self_test::PAYLOAD,
+            ),
+            ("application/zip; name=\"papers.zip\"", &zip),
+        ]);
+        let engine = DetectionEngine::builtin().unwrap();
+        let mut scanned = Vec::new();
+        let result = inspect_mail(&mail, |entry| {
+            scanned.push((entry.to_vec(), container::current()));
+            engine.scan_leaf_bytes(entry)
+        });
+        // The body, decoded, then each attachment, then what the ZIP holds.
+        assert_eq!(
+            scanned[0],
+            (
+                "Hello \u{2014} the papers are attached."
+                    .as_bytes()
+                    .to_vec(),
+                Some(Container::Mail)
+            )
+        );
+        assert_eq!(scanned[1].0, crate::self_test::PAYLOAD);
+        assert_eq!(scanned[2], (zip.clone(), Some(Container::Mail)));
+        assert_eq!(
+            scanned[3],
+            (crate::self_test::PAYLOAD.to_vec(), Some(Container::Zip))
+        );
+        let paths: Vec<&str> = result
+            .findings
+            .iter()
+            .map(|finding| finding.path.as_str())
+            .collect();
+        assert_eq!(paths, ["2/notes.txt", "3/papers.zip!/inner/payload.txt"]);
+        assert!(!result.incomplete && !result.limit_triggered);
+
+        let report = engine.scan_bytes(&mail);
+        assert_eq!(report.verdict, DetectionVerdict::Malicious);
+        assert!(report.should_quarantine());
+    }
+
+    #[test]
+    fn forwarded_messages_are_opened_as_messages_of_their_own() {
+        let inner = mail_with(&[(
+            "application/octet-stream; name=\"forwarded.txt\"",
+            crate::self_test::PAYLOAD,
+        )]);
+        let forward = |encoding: &str, body: &str| {
+            format!(
+                "Received: from mx.example.invalid\r\nFrom: a@example.invalid\r\n\
+                 Content-Type: multipart/mixed; boundary=fw\r\n\r\n--fw\r\n\r\nFYI\r\n--fw\r\n\
+                 Content-Type: message/rfc822\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n\
+                 {body}\r\n--fw--\r\n"
+            )
+            .into_bytes()
+        };
+        let engine = DetectionEngine::builtin().unwrap();
+        for mail in [
+            forward("7bit", std::str::from_utf8(&inner).unwrap()),
+            // Encoded, though RFC 2046 forbids it, as some mailers write it anyway.
+            forward("base64", &base64_lines(&inner)),
+        ] {
+            let result = inspect_mail(&mail, |entry| engine.scan_leaf_bytes(entry));
+            let paths: Vec<&str> = result
+                .findings
+                .iter()
+                .map(|finding| finding.path.as_str())
+                .collect();
+            assert_eq!(paths, ["2!/2/forwarded.txt"]);
+            assert_eq!(result.findings[0].depth, 2);
+        }
+    }
+
+    #[test]
+    fn signatures_for_what_mail_holds_hold_only_inside_mail() {
+        use crate::clamdb::native_index::NativeIndex;
+        let directory = tempfile::tempdir().unwrap();
+        // As ClamAV's Email.* signatures are written: a ZIP attached to a message, by the name
+        // of what it holds.
+        std::fs::write(
+            directory.path().join("test.ldb"),
+            "Email.Test.Attached;Engine:81-255,Container:CL_TYPE_MAIL,Target:0;1;0:504b;\
+             0/blackshard-mail-test-[0-9]{4}\\.js/\n",
+        )
+        .unwrap();
+        let mut index = NativeIndex::new();
+        let stats = index
+            .load_from_directory(directory.path(), Default::default())
+            .unwrap();
+        assert_eq!(
+            (stats.patterns, stats.patterns_skipped),
+            (1, 0),
+            "{stats:?}"
+        );
+        let engine = DetectionEngine::builtin().unwrap().with_native_index(index);
+        let zip = make_zip(&[("blackshard-mail-test-2024.js", b"// nothing to see")]);
+        let mail = mail_with(&[("application/zip; name=\"a.zip\"", &zip)]);
+        let report = engine.scan_bytes(&mail);
+        assert_eq!(
+            report.threat_name.as_deref(),
+            Some("Container.Contains.Email.Test.Attached")
+        );
+        // The same ZIP on its own, or inside another, is no attachment.
+        assert_eq!(engine.scan_bytes(&zip).verdict, DetectionVerdict::Clean);
+        let outer = make_zip(&[("a.zip", &zip)]);
+        assert_eq!(engine.scan_bytes(&outer).verdict, DetectionVerdict::Clean);
+    }
+
+    #[test]
+    fn deeply_nested_multiparts_are_bounded() {
+        // Ten thousand multiparts one inside another, a text at the bottom.
+        let levels = 10_000;
+        let mut mail = b"From: a@example.invalid\r\n".to_vec();
+        for level in (0..levels).rev() {
+            mail.extend(
+                format!(
+                    "Content-Type: multipart/mixed; boundary=\"b{level}\"\r\n\r\n--b{level}\r\n"
+                )
+                .bytes(),
+            );
+        }
+        mail.extend_from_slice(b"Content-Type: text/plain\r\n\r\nthe bottom");
+        for level in 0..levels {
+            mail.extend(format!("\r\n--b{level}--\r\n").bytes());
+        }
+        let mut scanned = 0;
+        let started = Instant::now();
+        let result = inspect_mail(&mail, |_| {
+            scanned += 1;
+            DetectionReport::error("not scanned", Duration::ZERO)
+        });
+        assert!(result.incomplete, "{result:?}");
+        assert!(!result.limit_triggered);
+        assert_eq!(scanned, 0);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_message_of_countless_parts_is_bounded() {
+        let mut mail =
+            b"From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=p\r\n\r\n"
+                .to_vec();
+        for _ in 0..100_000 {
+            mail.extend_from_slice(b"--p\r\n\r\nx\r\n");
+        }
+        mail.extend_from_slice(b"--p--\r\n");
+        let mut scanned = 0;
+        let result = inspect_mail(&mail, |_| {
+            scanned += 1;
+            DetectionReport::error("not scanned", Duration::ZERO)
+        });
+        assert!(result.incomplete);
+        assert_eq!(result.scanned_entries, MAX_ARCHIVE_ENTRIES);
+        assert_eq!(scanned, MAX_ARCHIVE_ENTRIES);
+
+        // Nor are countless messages in a mailbox.
+        let mut mailbox = Vec::new();
+        for _ in 0..100_000 {
+            mailbox.extend_from_slice(
+                b"From a@example.invalid Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n\n",
+            );
+        }
+        let result = inspect_mail(&mailbox, |_| {
+            DetectionReport::error("not scanned", Duration::ZERO)
+        });
+        assert!(result.incomplete);
+        assert_eq!(result.scanned_entries, MAX_ARCHIVE_ENTRIES);
+    }
+
+    #[test]
+    fn an_attachment_too_large_to_decode_is_left_whole() {
+        let huge = vec![0u8; MAX_ENTRY_BYTES as usize + 1];
+        let mail = mail_with(&[("application/octet-stream; name=\"big.bin\"", &huge)]);
+        let mut largest = 0;
+        let result = inspect_mail(&mail, |entry| {
+            largest = largest.max(entry.len());
+            DetectionReport::error("not scanned", Duration::ZERO)
+        });
+        assert!(result.incomplete);
+        assert!(!result.limit_triggered);
+        // Only the body was scanned.
+        assert!(largest < 1024, "{largest}");
+        assert!(result.expanded_bytes < 1024);
+    }
+
+    #[test]
+    fn messages_forwarded_inside_messages_are_bounded() {
+        // Each message forwards the next, fifty deep; each holds the payload. The innermost are
+        // encoded, the rest as they are, each with a boundary of its own.
+        let mut mail = mail_with(&[("text/plain; name=\"p.txt\"", crate::self_test::PAYLOAD)]);
+        for level in 0..50 {
+            let encoding = if level < 3 { "base64" } else { "7bit" };
+            let mut outer = format!(
+                "From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=\"=_f{level}\"\r\n\r\n\
+                 --=_f{level}\r\nContent-Type: text/plain; name=\"p.txt\"\r\n\r\n"
+            )
+            .into_bytes();
+            outer.extend_from_slice(crate::self_test::PAYLOAD);
+            outer.extend(
+                format!(
+                    "\r\n--=_f{level}\r\nContent-Type: message/rfc822\r\n\
+                     Content-Transfer-Encoding: {encoding}\r\n\r\n"
+                )
+                .bytes(),
+            );
+            if level < 3 {
+                outer.extend(base64_lines(&mail).bytes());
+            } else {
+                outer.extend_from_slice(&mail);
+            }
+            outer.extend(format!("\r\n--=_f{level}--\r\n").bytes());
+            mail = outer;
+        }
+        let engine = DetectionEngine::builtin().unwrap();
+        let result = inspect_mail(&mail, |entry| engine.scan_leaf_bytes(entry));
+        assert!(result.incomplete);
+        assert!(!result.limit_triggered);
+        let depths: Vec<u8> = result
+            .findings
+            .iter()
+            .map(|finding| finding.depth)
+            .collect();
+        assert_eq!(depths, [1, 2, 3]);
+    }
+
+    #[test]
+    fn mail_and_archives_inside_one_another_are_bounded_without_alarm() {
+        // A ZIP holding a message whose attachment is a ZIP holding a message, and so on.
+        let mut contents = crate::self_test::PAYLOAD.to_vec();
+        for level in 0..21 {
+            contents = if level % 2 == 0 {
+                make_zip(&[("inner.eml", &contents)])
+            } else {
+                mail_with(&[("application/zip; name=\"inner.zip\"", &contents)])
+            };
+        }
+        let engine = DetectionEngine::builtin().unwrap();
+        let result = inspect_zip(&contents, |entry| engine.scan_leaf_bytes(entry));
+        assert!(result.incomplete);
+        assert!(!result.limit_triggered);
+        assert_eq!(result.structural_risk_score(), 0);
+        // Saved mail holding a ZIP within a ZIP is no decompression bomb either.
+        let zips = make_zip(&[("b.zip", &make_zip(&[("c.txt", b"text")]))]);
+        let mail = mail_with(&[("application/zip; name=\"a.zip\"", &zips)]);
+        let result = inspect_mail(&mail, |entry| engine.scan_leaf_bytes(entry));
+        assert!(!result.limit_triggered, "{result:?}");
     }
 
     #[test]

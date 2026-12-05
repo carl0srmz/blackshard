@@ -622,6 +622,8 @@ struct Logical {
     /// the sub-signatures, and for each the sub-signature it is. A sub-signature written for
     /// both ascii and wide text has two pieces.
     pieces: (u32, u16),
+    /// Judged in every file that comes out of its container, for want of a piece to find it by.
+    unanchored: bool,
 }
 
 /// A `.ldb` line parsed, its pieces still drafts.
@@ -632,6 +634,7 @@ struct LogicalDraft<'a> {
     slots: usize,
     pieces: Vec<(u8, Draft)>,
     pcre: Vec<Pcre>,
+    unanchored: bool,
 }
 
 /// A hash of what identifies a piece, so a piece shared by many logical signatures is kept, found
@@ -690,6 +693,7 @@ struct PendingLogical {
     /// Each piece, the sub-signature it stands for, and its [`piece_key`].
     pieces: Vec<(u8, Signature, u64)>,
     pcre: Vec<Pcre>,
+    unanchored: bool,
 }
 
 /// Signature lines parsed apart from any set, so the lines of a database file can be parsed on
@@ -757,6 +761,7 @@ impl ParsedLines {
                     slots: draft.slots as u8,
                     pieces,
                     pcre: draft.pcre,
+                    unanchored: draft.unanchored,
                 });
                 self.stats.loaded += 1;
                 true
@@ -848,6 +853,9 @@ pub struct PatternSet {
     /// file it applies to. ClamAV finds such a signature like any other, so it needs only the
     /// [`MIN_FIXED_BYTES`] every body signature needs.
     placed: Vec<u32>,
+    /// Logical signatures confined to a container with no piece to find them by: each is judged
+    /// in every file that comes out of its container.
+    unanchored: Vec<u32>,
     /// The pieces already stored, by [`piece_key`], so identical ones are shared.
     piece_index: HashMap<u64, u32>,
     users: PieceUsers,
@@ -1604,6 +1612,7 @@ impl Clone for PatternSet {
             piece_slots: self.piece_slots.clone(),
             anchors: None,
             placed: Vec::new(),
+            unanchored: Vec::new(),
             piece_index: self.piece_index.clone(),
             users: PieceUsers::default(),
             anchor_hits: AtomicU64::new(0),
@@ -1718,6 +1727,7 @@ impl PatternSet {
                 pcre: logical.pcre.into_boxed_slice(),
                 slots: logical.slots,
                 pieces: (first, logical.pieces.len() as u16),
+                unanchored: logical.unanchored,
             });
         }
         stats
@@ -1766,6 +1776,9 @@ impl PatternSet {
                 let signature = &self.signatures[index as usize];
                 signature.deferred && !signature.piece
             })
+            .collect();
+        self.unanchored = (0..self.logicals.len() as u32)
+            .filter(|&index| self.logicals[index as usize].unanchored)
             .collect();
         let classes: Vec<u16> = self.signatures.iter().map(classes_of).collect();
         let (pool, signatures) = (&self.pool, &self.signatures);
@@ -2057,9 +2070,28 @@ impl PatternSet {
                 layout: &layout,
             };
             let (placed, complete) = self.check_placed(&context, &applies, &mut left);
+            if placed.is_some() || container.is_none() || self.unanchored.is_empty() {
+                return Scanned {
+                    found: placed.map(|index| self.pool.name(self.signatures[index as usize].name)),
+                    complete,
+                };
+            }
+            // Signatures confined to the container the file came out of hold with nothing found.
+            let facts = Facts {
+                file_size,
+                sections: layout.section_count,
+                container,
+                text,
+                layout: &layout,
+            };
+            let (found, judged) = SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                scratch.prepare(self.signatures.len(), self.logicals.len());
+                self.judge(&mut scratch, &facts, truncated, &mut left)
+            });
             return Scanned {
-                found: placed.map(|index| self.pool.name(self.signatures[index as usize].name)),
-                complete,
+                found,
+                complete: complete && judged,
             };
         };
         let walker = Walker {
@@ -2183,9 +2215,18 @@ impl PatternSet {
         // and how far each was counted.
         let mut deferred_counts: HashMap<u32, (Option<u32>, u32)> = HashMap::new();
         let mut complete = true;
-        // Judge, once, each logical signature that has a piece in this file.
+        // Judge, once, each logical signature that has a piece in this file, and in a file out
+        // of a container, those confined to one with no piece to find them by.
         for piece in 0..scratch.touched.len() {
             for &user in self.users.of(scratch.touched[piece] as usize) {
+                if !scratch.marked[user as usize] {
+                    scratch.marked[user as usize] = true;
+                    scratch.candidates.push(user);
+                }
+            }
+        }
+        if facts.container.is_some() && !truncated {
+            for &user in &self.unanchored {
                 if !scratch.marked[user as usize] {
                     scratch.marked[user as usize] = true;
                     scratch.candidates.push(user);
@@ -2717,12 +2758,20 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
         fixed.push(variants.first().map_or(0, fixed_bytes_narrow));
         built.push(variants);
     }
-    // A regular expression is only tried once its trigger holds, so it is as strong as that.
+    // A regular expression is only tried once its trigger holds, so it is as strong as that. One
+    // in a signature confined to a container is as strong as the literal bytes it needs as well:
+    // such signatures may be judged with no piece found (see below), and ClamAV's for mail are
+    // just a ZIP's first two bytes and a name inside it (`0:504b` and `0/Remittance\.vbs/`).
+    let confined = conditions.container.is_some();
     for pcre in &pcre {
-        fixed[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&fixed);
+        let literal = if confined { pcre.literal_bytes } else { 0 };
+        fixed[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&fixed) + literal;
     }
     // A logical signature is judged only once one of its pieces is found, so one found by its
-    // anchor must be needed for it to hold: deferred pieces are only counted then.
+    // anchor must be needed for it to hold: deferred pieces are only counted then. One confined
+    // to a container is judged in every file that comes out of it instead, if it must be: few
+    // files do, and few signatures are so confined.
+    let mut unanchored = false;
     if built.iter().flatten().any(|piece| piece.deferred) {
         let mut anchored: Vec<usize> = built
             .iter()
@@ -2739,7 +2788,10 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
             anchored[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&anchored);
         }
         if expression.required_bytes(&anchored) == 0 {
-            return Err(Parsed::TooWeak);
+            if !confined {
+                return Err(Parsed::TooWeak);
+            }
+            unanchored = true;
         }
     }
     defer_placed_pieces(&expression, &pcre, &fixed, &mut built);
@@ -2767,6 +2819,7 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
         slots: subsignatures,
         pieces,
         pcre,
+        unanchored,
     })
 }
 
@@ -3414,6 +3467,8 @@ struct Pcre {
     /// Whether that end may also be just before a final newline, as PCRE has `$` without the `m`
     /// or `E` flags, and `\Z`.
     end_before_newline: bool,
+    /// How many bytes every match holds as written: `Remittance\.vbs` 14, `[0-9]{8}\.exe` 4.
+    literal_bytes: usize,
 }
 
 impl Pcre {
@@ -3525,6 +3580,22 @@ impl LazyRegex {
             .build()
     }
 
+    /// See [`literal_bytes`]; none if it cannot be read, which it could if it built.
+    fn literal_bytes(&self) -> usize {
+        let has = |flag: char| self.flags.contains(flag);
+        regex_syntax::ParserBuilder::new()
+            .unicode(false)
+            .utf8(false)
+            .case_insensitive(has('i'))
+            .multi_line(has('m'))
+            .dot_matches_new_line(has('s'))
+            .ignore_whitespace(has('x'))
+            .swap_greed(has('U'))
+            .build()
+            .parse(&self.source)
+            .map_or(0, |hir| literal_bytes(&hir))
+    }
+
     /// The built expression; `None` only if it no longer builds, which it did at load.
     fn get(&self) -> Option<&regex::bytes::Regex> {
         self.built.get_or_init(|| self.build().ok()).as_ref()
@@ -3626,6 +3697,7 @@ fn parse_pcre(text: &str, target: Target) -> Result<Pcre, Parsed> {
         respelled
     };
     let regex = LazyRegex::new(source, flags).map_err(|_| UNMODELLED)?;
+    let literal_bytes = regex.literal_bytes();
     Ok(Pcre {
         slot: 0,
         trigger,
@@ -3636,7 +3708,54 @@ fn parse_pcre(text: &str, target: Target) -> Result<Pcre, Parsed> {
         encompass: has('e'),
         ends_at_end: dollar || big_z || small_z,
         end_before_newline,
+        literal_bytes,
     })
+}
+
+/// How many bytes every match of `hir` holds as written: a literal byte, or a letter in either
+/// case, counts; a class of more, or anything optional, does not; of alternatives, the fewest.
+fn literal_bytes(hir: &regex_syntax::hir::Hir) -> usize {
+    use regex_syntax::hir::{Class, HirKind};
+    match hir.kind() {
+        HirKind::Literal(literal) => literal.0.len(),
+        HirKind::Class(class) => {
+            let mut members: Vec<u8> = Vec::new();
+            match class {
+                Class::Bytes(bytes) => {
+                    for range in bytes.iter() {
+                        if usize::from(range.end() - range.start()) + members.len() >= 2 {
+                            return 0;
+                        }
+                        members.extend(range.start()..=range.end());
+                    }
+                }
+                Class::Unicode(unicode) => {
+                    for range in unicode.iter() {
+                        let (start, end) = (u32::from(range.start()), u32::from(range.end()));
+                        if end > 0x7f || (end - start) as usize + members.len() >= 2 {
+                            return 0;
+                        }
+                        members.extend(start as u8..=end as u8);
+                    }
+                }
+            }
+            match members[..] {
+                [_] => 1,
+                [one, other] if one.eq_ignore_ascii_case(&other) && one.is_ascii_alphabetic() => 1,
+                _ => 0,
+            }
+        }
+        HirKind::Capture(capture) => literal_bytes(&capture.sub),
+        HirKind::Concat(parts) => parts
+            .iter()
+            .map(literal_bytes)
+            .fold(0, usize::saturating_add),
+        HirKind::Alternation(choices) => choices.iter().map(literal_bytes).min().unwrap_or(0),
+        HirKind::Repetition(repetition) => {
+            literal_bytes(&repetition.sub).saturating_mul(repetition.min.min(64) as usize)
+        }
+        HirKind::Empty | HirKind::Look(_) => 0,
+    }
 }
 
 /// One piece of a logical signature: `hex`, `offset:hex`, either followed by `::modifiers`.
@@ -7425,6 +7544,72 @@ mod tests {
             set.scan_in(&text, size, false, None).found,
             Some("Win.Test.Anywhere")
         );
+    }
+
+    #[test]
+    fn a_signature_confined_to_a_container_is_judged_in_its_files_with_no_piece_found() {
+        use super::super::container::Container;
+        // As ClamAV's signatures for what mail holds are written: a ZIP's first two bytes, and a
+        // name inside it.
+        let confined = r"Email.Test.Attached;Engine:81-255,Container:CL_TYPE_MAIL,Target:0;1;0:504b;0/invoice-[0-9]{4}\.js/";
+        let (set, stats) = logical_set(&[confined]);
+        assert_eq!(stats.loaded, 1, "{stats:?}");
+        let zip = b"PK\x03\x04 ... invoice-2024.js ...".to_vec();
+        let size = zip.len() as u64;
+        fn found<'a>(
+            set: &'a PatternSet,
+            text: &[u8],
+            container: Option<Container>,
+        ) -> Option<&'a str> {
+            set.scan_in(text, text.len() as u64, false, container).found
+        }
+        assert_eq!(
+            found(&set, &zip, Some(Container::Mail)),
+            Some("Email.Test.Attached")
+        );
+        assert_eq!(found(&set, &zip, Some(Container::Zip)), None);
+        assert_eq!(found(&set, &zip, None), None);
+        // Not a ZIP, or not the name.
+        assert_eq!(found(&set, &zip[1..], Some(Container::Mail)), None);
+        assert_eq!(
+            found(&set, b"PK\x03\x04 invoice-20.js", Some(Container::Mail)),
+            None
+        );
+        // Judged the same where other signatures have anchors to find.
+        let (both, _) = logical_set(&[
+            confined,
+            "Win.Test.Other;Target:0;0;a1b2c3d4e5f60718a1b2c3d4e5f60718",
+        ]);
+        assert_eq!(
+            both.scan_in(&zip, size, false, Some(Container::Mail)).found,
+            Some("Email.Test.Attached")
+        );
+        // Free of any container, it would be judged in every file: too weak to keep.
+        let (free, stats) = logical_set(&[&confined.replace("Container:CL_TYPE_MAIL,", "")]);
+        assert_eq!((stats.loaded, free.len()), (0, 0));
+        // Confined, but with too few literal bytes to convict on.
+        let (_, stats) = logical_set(&[
+            r"Email.Test.Weak;Engine:81-255,Container:CL_TYPE_MAIL,Target:0;1;0:504b;0/[0-9]{8}\.js/",
+        ]);
+        assert_eq!(stats.loaded, 0);
+    }
+
+    #[test]
+    fn a_regular_expression_is_as_strong_as_the_bytes_every_match_holds() {
+        let measure = |source: &str, flags: &str| {
+            LazyRegex::new(source.to_owned(), flags)
+                .unwrap()
+                .literal_bytes()
+        };
+        assert_eq!(measure(r"Remittance\.vbs", ""), 14);
+        assert_eq!(measure(r"[0-9]{8,12}\.[a-z]{3}\.wsf", ""), 5);
+        assert_eq!(measure(r"abc", "i"), 3);
+        assert_eq!(measure(r"[Ff]ile", ""), 4);
+        assert_eq!(measure(r"a(bc|d)e", ""), 3);
+        assert_eq!(measure(r"x?yz", ""), 2);
+        assert_eq!(measure(r"(ab){3}", ""), 6);
+        assert_eq!(measure(r"[ab]c", ""), 1);
+        assert_eq!(measure(r"\x00\xff", ""), 2);
     }
 
     #[test]

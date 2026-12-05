@@ -100,6 +100,16 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- Saved mail is opened like an archive: every message of an `.eml` file or a mailbox is read
+  apart into its parts (multipart bodies, base64 and quoted-printable, forwarded messages), and
+  each attachment and body is scanned as a file of its own, with the mail as its container, then
+  opened in turn when it is a ZIP, an OLE2 document or a message. ClamAV's 303 signatures for
+  what mail holds now load: a ZIP or RAR attached to a message, by the name of what it holds
+  (`Remittance.vbs`). They are judged in every file that comes out of mail, having no run of
+  bytes to be found by, and a regular expression in a signature so confined counts the literal
+  bytes it needs toward the signature's strength. Mail nests at most 16 multiparts deep and three
+  containers deep, and shares the archive limits: 256 parts, 16 MB a part, 64 MB in all, and the
+  same time budget.
 - Office macros are matched as ClamAV matches them: each VBA module's source, read from where the
   project's `dir` stream says it starts, as a part of an OLE2 file, and ClamAV's text of the
   whole project (the project and its modules described from that stream, then each module's

@@ -21,6 +21,9 @@ pub enum Container {
     OoxmlPpt,
     /// `CL_TYPE_GZ`.
     Gzip,
+    /// `CL_TYPE_MAIL`: a saved message, or a mailbox of them, whose attachments and bodies are
+    /// its entries.
+    Mail,
 }
 
 impl Container {
@@ -33,6 +36,7 @@ impl Container {
             "CL_TYPE_OOXML_XL" => Self::OoxmlXl,
             "CL_TYPE_OOXML_PPT" => Self::OoxmlPpt,
             "CL_TYPE_GZ" => Self::Gzip,
+            "CL_TYPE_MAIL" => Self::Mail,
             _ => return None,
         })
     }

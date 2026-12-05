@@ -58,6 +58,9 @@ md-5 = "0.11"
 memchr = "2.7"
 # ClamAV logical signatures' PCRE sub-signatures, for the syntax it shares with PCRE.
 regex = "1.10"
+# Its syntax tree: the literal bytes a sub-signature's expression needs, which measure how
+# strong it is.
+regex-syntax = "0.8"
 num-bigint = "0.5"
 
 [target.'cfg(windows)'.dependencies]
