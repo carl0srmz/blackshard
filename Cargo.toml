@@ -42,7 +42,7 @@ serde_json = "1.0"
 url = "2.5"
 uuid = { version = "1.10", features = ["serde", "v4"] }
 walkdir = "2.5"
-yara-x = { version = "1.19.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "console-module", "dotnet-module", "hash-module", "math-module", "pe-module", "string-module", "time-module"] }
+yara-x = { version = "1.25.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "console-module", "dotnet-module", "hash-module", "math-module", "pe-module", "string-module", "time-module"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 ureq = { version = "2.9.6", default-features = false, features = ["tls"] }
 log = "0.4.33"

@@ -1,21 +1,5 @@
 [advisories]
-ignore = [
-    "RUSTSEC-2023-0071",
-
-    "RUSTSEC-2026-0222",
-
-    "RUSTSEC-2026-0269",
-
-    "RUSTSEC-2026-0316",
-
-    "RUSTSEC-2026-0327",
-
-    "RUSTSEC-2026-0359",
-
-    "RUSTSEC-2026-0362",
-
-    "RUSTSEC-2026-0363",
-]
+ignore = []
 
 [target]
 arch = ["x86_64"]
