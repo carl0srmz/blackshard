@@ -1,0 +1,11 @@
+I'm continuing work on blackshard, my Windows antivirus (https://github.com/carl0srmz/blackshard), on my main PC. The previous conversation is gone; everything you need is in the repo.
+
+1. If there is no checkout yet, clone it. Then read pending/README.md and pending/smart-engine-plan.md fully before doing anything. Follow the standing rules in pending/README.md: commit and push straight to main, write no code comments and no docs, never download or run malware, never enter keys or passwords.
+
+2. Set up this PC as pending/README.md describes, check free disk space, and run the gates on main. Download the ClamAV definitions, build the verification corpora, and record a baseline.
+
+3. Then start the approved smart engine plan, beginning with Phase 0 (our own Rust tree evaluator and PE feature extractor, with the offline tools), then the unified deduplicated dataset corpus and the Phase 1 static model in shadow mode. This PC has an RX 9070 XT, but training is mostly CPU and RAM bound. Tell me before downloading more than 50 GB.
+
+Our priorities: speed and lightness first, never make existing detection or repair worse, catch never-seen malware, and later harden shardnet so network-known threats are rejected by lookup. Use every useful dataset without duplicates or conflicting labels. Datasets that contain malware are only used through the sealed extraction VM in the plan, and only when I start that step myself.
+
+Don't update the filming VM unless I ask. Tell me anything important in chat.
