@@ -91,6 +91,11 @@ changes are listed here, newest first.
 - Self-tests are administrator-only and rate-limited; clearing the history is recorded.
 
 ### Added
+- HTML smuggling is flagged as suspicious (`Suspicious.HTML.Smuggling`): a page that carries a
+  program, script, disk image or archive inside itself as base64 and builds a download of it in
+  the browser, which brings the payload past mail and web filters. Every part is needed: the page,
+  a blob built from decoded bytes, a download triggered from it, a dangerous file name, and a
+  payload of at least 1.5 KB. Pages up to 20 MB are read whole, since the payload comes first.
 - A repeat scan analyses only contents it has not found clean before. Every file is still read
   and hashed, which proves its contents are the ones found clean (timestamps prove nothing, and
   NTFS's change journal misses writes made through a mapped view after its handle is closed), but

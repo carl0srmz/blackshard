@@ -1133,6 +1133,14 @@ impl EvidenceCascade {
                         .first()
                         .map(|matched| matched.threat_name.clone())
                 })
+                .or_else(|| {
+                    // A finding that says what the file is doing names it.
+                    self.static_report
+                        .evidence
+                        .iter()
+                        .any(|item| item.code == "html.smuggling")
+                        .then(|| "Suspicious.HTML.Smuggling".to_owned())
+                })
                 .or_else(|| Some("Suspicious.StaticAnalysis".to_owned()));
 
             if similarity_score > 0

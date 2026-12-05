@@ -539,6 +539,10 @@ impl ScanEngine {
             }
         }
 
+        if matches!(content_type, ContentType::Script(_) | ContentType::Text) {
+            analyze_html_smuggling(bytes, &mut evidence);
+        }
+
         let heuristic_score = evidence
             .iter()
             .filter(|item| item.code != "signature.exact_sha256")
@@ -1219,6 +1223,68 @@ fn is_packer_section_name(name: &str) -> bool {
             | ".vmp1"
             | ".themida"
     )
+}
+
+/// The largest page searched for HTML smuggling: payloads run to megabytes, and the markers that
+/// hand them to the browser often come after them, past the sample other script checks read.
+const MAX_SMUGGLING_PAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// How long a run of base64 a smuggled payload is at least: 1.5 KB decoded.
+const MIN_SMUGGLED_PAYLOAD: usize = 2000;
+
+/// What a smuggled file is named, with the quote that closes its name: programs, scripts Windows
+/// runs, disk images and archives.
+const SMUGGLED_EXTENSIONS: &[&str] = &[
+    "iso", "img", "vhd", "vhdx", "exe", "scr", "msi", "hta", "lnk", "one", "jse", "vbs", "wsf",
+    "zip", "rar", "7z", "cab",
+];
+
+/// HTML smuggling: a page that carries a program or archive inside itself, base64, and builds a
+/// download of it in the browser, which brings the payload past the mail and web filters that
+/// would have stopped the file. Every part is needed: the page, a blob built from decoded bytes,
+/// a download triggered from it, a dangerous name, and a payload large enough to be a program.
+/// Pages that offer downloads they fetch, save what the visitor made, or run embedded code in a
+/// worker, lack one of them.
+fn analyze_html_smuggling(bytes: &[u8], evidence: &mut Vec<Evidence>) {
+    use memchr::memmem;
+    if bytes.len() > MAX_SMUGGLING_PAGE_BYTES
+        || (memmem::find(bytes, b"Blob").is_none() && memmem::find(bytes, b"blob").is_none())
+    {
+        return;
+    }
+    let longest_base64_run = bytes
+        .split(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')))
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    if longest_base64_run < MIN_SMUGGLED_PAYLOAD {
+        return;
+    }
+    let lower = bytes.to_ascii_lowercase();
+    let has = |needle: &str| memmem::find(&lower, needle.as_bytes()).is_some();
+    let page = has("<html") || has("<script");
+    let builds_blob = has("new blob(") && (has("atob(") || has("uint8array"));
+    let triggers_download = (has("createobjecturl") && (has(".download") || has("download=")))
+        || has("mssaveoropenblob");
+    if !(page && builds_blob && triggers_download) {
+        return;
+    }
+    let named = SMUGGLED_EXTENSIONS.iter().find(|extension| {
+        ['"', '\'', '`']
+            .iter()
+            .any(|quote| has(&format!(".{extension}{quote}")))
+    });
+    if let Some(extension) = named {
+        push_evidence(
+            evidence,
+            "html.smuggling",
+            EvidenceSeverity::High,
+            60,
+            format!(
+                "page builds a download of a .{extension} file from a base64 payload it carries"
+            ),
+        );
+    }
 }
 
 fn analyze_script(bytes: &[u8], sample_limit: usize, evidence: &mut Vec<Evidence>) {
@@ -2447,5 +2513,85 @@ mod tests {
             bytes[0x200] = 0xc3;
         }
         bytes
+    }
+
+    /// A page that builds a download from base64 it carries, as HTML smuggling does. The payload
+    /// is filler, not a program.
+    fn smuggling_page(file_name: &str, payload_len: usize) -> Vec<u8> {
+        let payload = "QUFB".repeat(payload_len / 4);
+        format!(
+            "<html><body><script>\n\
+             var data = atob(\"{payload}\");\n\
+             var bytes = new Uint8Array(data.length);\n\
+             for (var i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i);\n\
+             var blob = new Blob([bytes], {{type: 'application/octet-stream'}});\n\
+             var link = document.createElement('a');\n\
+             link.href = URL.createObjectURL(blob);\n\
+             link.download = '{file_name}';\n\
+             link.click();\n\
+             </script></body></html>"
+        )
+        .into_bytes()
+    }
+
+    fn smuggled(bytes: &[u8]) -> bool {
+        let report = ScanEngine::default().scan_bytes(bytes);
+        report
+            .evidence
+            .iter()
+            .any(|item| item.code == "html.smuggling")
+            && report.verdict == Verdict::Suspicious
+    }
+
+    #[test]
+    fn a_page_that_builds_a_program_download_from_its_own_payload_is_suspicious() {
+        for name in ["invoice.iso", "Scan_0412.zip", "update.exe", "doc.one"] {
+            assert!(smuggled(&smuggling_page(name, 8192)), "{name}");
+        }
+        // A payload of megabytes, with the download built after it.
+        assert!(smuggled(&smuggling_page("setup.msi", 3 << 20)));
+        // A picture or a document the page saves, or a payload too small to be a program.
+        assert!(!smuggled(&smuggling_page("chart.png", 8192)));
+        assert!(!smuggled(&smuggling_page("report.csv", 8192)));
+        assert!(!smuggled(&smuggling_page("setup.exe", 1024)));
+    }
+
+    #[test]
+    fn a_smuggling_page_is_named_for_what_it_does() {
+        let engine = crate::detection::DetectionEngine::builtin().unwrap();
+        let report = engine.scan_bytes(&smuggling_page("invoice.iso", 8192));
+        assert_eq!(
+            report.verdict,
+            crate::detection::DetectionVerdict::Suspicious
+        );
+        assert_eq!(
+            report.threat_name.as_deref(),
+            Some("Suspicious.HTML.Smuggling")
+        );
+        // Suspicious only: it is neither removed nor blocked.
+        assert!(!report.should_quarantine() && !report.should_block());
+    }
+
+    #[test]
+    fn pages_that_save_or_run_what_they_make_are_not_smuggling() {
+        // Saves what the visitor made, with no payload of its own.
+        let saver = b"<html><script>var blob = new Blob([text], {type: 'text/plain'});\n\
+            var a = document.createElement('a'); a.href = URL.createObjectURL(blob);\n\
+            a.download = 'notes.zip'; a.click();</script></html>";
+        assert!(!smuggled(saver));
+        // Runs an embedded WebAssembly module in a worker made from a blob.
+        let worker = format!(
+            "<html><script>var wasm = Uint8Array.from(atob('{}'), c => c.charCodeAt(0));\n\
+             var blob = new Blob([workerSource]); var worker = new Worker(URL.createObjectURL(blob));\n\
+             importScripts('engine.js'); fetch('data.zip');</script></html>",
+            "QUFB".repeat(2048)
+        );
+        assert!(!smuggled(worker.as_bytes()));
+        // A script with a long base64 string and a zip name, but no page and no download.
+        let script = format!(
+            "const payload = \"{}\"; const name = 'backup.zip';",
+            "QUFB".repeat(2048)
+        );
+        assert!(!smuggled(script.as_bytes()));
     }
 }
