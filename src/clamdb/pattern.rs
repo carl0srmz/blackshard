@@ -2135,7 +2135,8 @@ impl PatternSet {
                     continue;
                 }
                 let mut counted = true;
-                for (piece, slot) in pieces.iter().zip(slots) {
+                let mut settled = false;
+                for (at, (piece, slot)) in pieces.iter().zip(slots).enumerate() {
                     let signature = &self.signatures[*piece as usize];
                     if !signature.deferred {
                         continue;
@@ -2169,6 +2170,32 @@ impl PatternSet {
                     };
                     let total = &mut scratch.gathered[slot];
                     *total = total.saturating_add(seen);
+                    // Once a sub-signature's every piece is counted, what is known may already
+                    // settle the answer, and the rest need not be counted: in 0&1&2, a 1 not
+                    // found leaves 2 alone.
+                    let more =
+                        pieces[at + 1..]
+                            .iter()
+                            .zip(&slots[at + 1..])
+                            .any(|(piece, next)| {
+                                usize::from(*next) == slot
+                                    && self.signatures[*piece as usize].deferred
+                            });
+                    if !more {
+                        unknown &= !(1 << slot);
+                        let gathered = &scratch.gathered;
+                        let known = |sub: usize| {
+                            (unknown & (1 << sub) == 0)
+                                .then(|| gathered.get(sub).copied().unwrap_or(0))
+                        };
+                        if logical.expression.holds_known(&known) == Some(false) {
+                            settled = true;
+                            break;
+                        }
+                    }
+                }
+                if settled {
+                    continue;
                 }
                 if !counted {
                     complete = false;
@@ -2615,6 +2642,7 @@ fn parse_logical(line: &str) -> Result<LogicalDraft<'_>, Parsed> {
         }
     }
     defer_placed_pieces(&expression, &pcre, &fixed, &mut built);
+    defer_weak_pieces(&expression, &pcre, &fixed, &mut built);
     let needed = expression.required_bytes(&fixed);
     let floor = if matches!(expression, Expr::Seen(_)) {
         MIN_FIXED_BYTES
@@ -2692,6 +2720,80 @@ fn defer_placed_pieces(
         for draft in &mut built[slot] {
             draft.deferred = true;
             (draft.anchor_part, draft.anchor_start, draft.anchor_len) = (0, 0, 0);
+        }
+    }
+}
+
+/// How rare, in bits (see [`window_score`]), a piece's anchor must be for the piece to stand for
+/// its logical signature on its own: the 16 bytes of a URL or a code sequence score 80 to 120,
+/// "Microsoft" 38, and the latter is in two clean files out of three.
+const STRONG_ANCHOR_BITS: f32 = 48.0;
+
+/// How common, in the same bits, a piece's anchor must be for the piece to be counted after the
+/// scan rather than searched for, when a strong piece stands for its signature: UTF-16 "at"
+/// scores 3, "size" 13, "windows" 27. Each such piece is counted with a pass over the text of
+/// its own wherever its signature is in question, and a strong piece's anchor is still found
+/// often in a large library ("GetProcAddress"): deferring the pieces up to 32 bits as well cut
+/// the anchors found in the clean corpus by a further 17% but made 60 MB libraries 5% slower,
+/// and deferring them all made those take half as long again.
+const WEAK_ANCHOR_BITS: f32 = 24.0;
+
+/// How rare `draft`'s anchor is, as the scan finds it: in lowercase, whatever its case.
+fn anchor_bits(draft: &Draft) -> f32 {
+    let Some(DraftPart::Bytes(units)) = draft.parts.get(draft.anchor_part) else {
+        return 0.0;
+    };
+    let anchor: Vec<u8> = units
+        .iter()
+        .skip(draft.anchor_start)
+        .take(draft.anchor_len)
+        .filter_map(|unit| unit.byte())
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect();
+    window_score(&anchor)
+}
+
+/// Defers the weak pieces of a logical signature (see [`WEAK_ANCHOR_BITS`]) that cannot hold
+/// without one of its strong ones, whose anchor is rare (see [`STRONG_ANCHOR_BITS`]): the
+/// signature is only judged once a piece is found by its anchor, so a weak piece is then counted
+/// once the scan is over, as a deferred piece is, rather than searched for in every file. Four
+/// bytes of UTF-16 text, `at`, were found 386,000 times in the clean corpus for a signature that
+/// also needs the 66 bytes of a path. The count is the same either way. Pieces that match in
+/// either case stay searched for, since their probe could only be looked for byte by byte.
+fn defer_weak_pieces(expression: &Expr, pcre: &[Pcre], fixed: &[usize], built: &mut [Vec<Draft>]) {
+    let strong: Vec<bool> = built
+        .iter()
+        .map(|variants| {
+            !variants.is_empty()
+                && variants
+                    .iter()
+                    .all(|draft| !draft.deferred && anchor_bits(draft) >= STRONG_ANCHOR_BITS)
+        })
+        .collect();
+    let mut trial: Vec<usize> = fixed
+        .iter()
+        .zip(&strong)
+        .map(|(fixed, strong)| if *strong { *fixed } else { 0 })
+        .collect();
+    for pcre in pcre {
+        trial[usize::from(pcre.slot)] = pcre.trigger.required_bytes(&trial);
+    }
+    if expression.required_bytes(&trial) == 0 {
+        return;
+    }
+    for (variants, strong) in built.iter_mut().zip(strong) {
+        let deferrable = |draft: &Draft| {
+            draft.deferred
+                || (draft.offset.base == Base::Anywhere
+                    && !draft.fold
+                    && anchor_bits(draft) < WEAK_ANCHOR_BITS)
+        };
+        if strong || !variants.iter().all(deferrable) {
+            continue;
+        }
+        // An anchored piece's anchor is the rarest run it has, and serves as its probe.
+        for draft in variants {
+            draft.deferred = true;
         }
     }
 }
@@ -4955,6 +5057,74 @@ mod tests {
         assert_eq!(scan(&set, b"\r\n              "), Some("Win.Test.Either"));
         assert_eq!(scan(&set, b"myheader...."), Some("Win.Test.Alone"));
         assert_eq!(scan(&set, b".myheader..."), None);
+    }
+
+    #[test]
+    fn weak_pieces_are_counted_once_a_strong_piece_their_signature_needs_is_found() {
+        let (set, stats) = logical_set(&[
+            // "size" and UTF-16 "at" are in many clean files; the URL hardly ever is.
+            "Win.Test.Strong;Target:0;0&1&2;68747470733a2f2f6578616d706c652e636f6d2f706179;73697a65;61007400",
+            "Win.Test.Twice;Target:0;0&(1>1);68747470733a2f2f6578616d706c652e6f72672f67657421;73697a65",
+            // "windows" is found often, but not so often that counting it after the scan wherever
+            // the URL is pays.
+            "Win.Test.Common;Target:0;0&1;68747470733a2f2f6578616d706c652e636f6d2f676574;77696e646f7773",
+            // Either piece may be enough, so neither is deferred.
+            "Win.Test.Either;Target:0;0|1;68747470733a2f2f6578616d706c652e6e65742f72756e21;0d0a0d0a2020202020202020202020200d0a",
+            // A piece that matches in either case stays searched for.
+            "Win.Test.Folded;Target:0;0&1;68747470733a2f2f6578616d706c652e696e666f2f7570;77696e646f7773::i",
+        ]);
+        assert_eq!(stats.loaded, 5);
+        let deferred: Vec<String> = set
+            .signatures
+            .iter()
+            .filter(|signature| signature.deferred)
+            .map(|signature| hex::encode(set.pool.anchor(signature)))
+            .collect();
+        assert_eq!(deferred, ["73697a65", "61007400"]);
+        assert_eq!(
+            scan(&set, b"size https://example.com/pay a\0t\0"),
+            Some("Win.Test.Strong")
+        );
+        assert_eq!(scan(&set, b"size https://example.com/pay"), None);
+        assert_eq!(scan(&set, b"https://example.com/pay a\0t\0"), None);
+        assert_eq!(scan(&set, b"https://example.org/get! size"), None);
+        assert_eq!(
+            scan(&set, b"sizesize https://example.org/get!"),
+            Some("Win.Test.Twice")
+        );
+        assert_eq!(
+            scan(&set, b"windows https://example.com/get"),
+            Some("Win.Test.Common")
+        );
+        assert_eq!(
+            scan(&set, b"\r\n\r\n            \r\n"),
+            Some("Win.Test.Either")
+        );
+        assert_eq!(
+            scan(&set, b"WINDOWS https://example.info/up"),
+            Some("Win.Test.Folded")
+        );
+    }
+
+    #[test]
+    fn counting_stops_once_what_is_counted_settles_the_answer() {
+        // Two zero bytes, every run of the last piece, are at every place of a file of zeros: too
+        // costly to count. A missing piece before it settles the answer without it.
+        let (set, _) = logical_set(&[
+            "Win.Test.Settled;Target:0;0&1&(2>2);68747470733a2f2f6578616d706c652e636f6d2f706179;61007400;0000{0-30}0000??01",
+        ]);
+        let file = |middle: &[u8]| {
+            let mut text = b"https://example.com/pay".to_vec();
+            text.extend_from_slice(middle);
+            text.resize(256 << 10, 0);
+            text
+        };
+        let settled = file(b"");
+        let scanned = set.scan(&settled, settled.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, true));
+        let open = file(b"a\0t\0");
+        let scanned = set.scan(&open, open.len() as u64, false);
+        assert_eq!((scanned.found, scanned.complete), (None, false));
     }
 
     #[test]

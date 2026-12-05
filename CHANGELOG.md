@@ -395,6 +395,11 @@ changes are listed here, newest first.
 - The UI opens without a console window.
 
 ### Changed
+- Common pieces of ClamAV logical signatures that cannot hold without a rare one (UTF-16 "at"
+  beside a 66-byte path, "size" and "info" beside a webshell's marker) are no longer searched
+  for in every file but counted once the scan is over, only where the rare one was found, and
+  counting stops as soon as the answer is settled: on the clean corpus, 19% fewer anchors found,
+  and scans as fast as before the short pieces were added, with identical verdicts.
 - The pieces of ClamAV logical signatures that hold only in a file taken out of a container (a
   ZIP, an OLE2 file, an Office document) are no longer checked in files that came out of none,
   where they cannot count: on the clean corpus, 8% fewer such checks, with identical verdicts.
