@@ -66,23 +66,19 @@ else {
 }
 
 @'
-blackshard filming VM: next steps (full runbook: lab\README.md on the host)
+blackshard filming VM
 
-1. Optional: turn off Tamper Protection in Windows Security, then run as admin:
-     C:\lab\Disable-Defender.ps1
-2. As admin:  cd C:\blackshard-dist; .\install.ps1 -AllowUnsigned   then restart.
-   (If C:\blackshard-dist is missing: run C:\lab\Get-BlackshardRelease.ps1 as admin and restart
-    first. It downloads the testing build and test-signs the driver.)
-3. Open blackshard, wait for green + definitions.
-4. Run C:\lab\Test-Isolation.ps1  -> expect: internet OK, host/LAN BLOCKED.
-5. Host: Checkpoint-VM -Name blackshard-film -SnapshotName base
-6. Download sample ZIPs into C:\samples. DO NOT unzip yet.
-7. Host: .\Set-LabNetwork.ps1 -Mode Isolated
-8. Run C:\lab\Test-Isolation.ps1  -> expect: everything BLOCKED.
-9. Unzip samples, run --evaluate-corpus, then host: Checkpoint-VM ... -SnapshotName ready
+The host script lab\Build-FilmingLab.ps1 does the setup from here: Defender off, blackshard installed,
+network checked, 'base' checkpoint. Only samples are left, and you add them by hand:
+
+1. Download the sample ZIPs (BSLAB drive letter may differ), as admin:  F:\guest\Get-GauntletSamples.ps1
+   DO NOT unzip yet.
+2. Pause protection, unzip the samples, run --evaluate-corpus.
+3. On the host, as admin:  lab\Build-FilmingLab.ps1 -Finish   (isolates the VM, tests it, takes 'ready')
 Logs/reports for the host: save them to O:\ (the OUTBOX disk).
 '@ | Set-Content -LiteralPath ([Environment]::GetFolderPath('Desktop') + '\NEXT-STEPS.txt') -Encoding UTF8
 
 Step 'Restarting in 15 s'
+(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o') | Set-Content -LiteralPath C:\lab\setup-done.txt -Encoding ASCII
 Stop-Transcript | Out-Null
 shutdown.exe /r /t 15 /c "blackshard lab setup finished"

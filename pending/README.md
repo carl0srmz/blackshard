@@ -38,6 +38,19 @@ The approved plan is [smart-engine-plan.md](smart-engine-plan.md). Not started. 
 - To update when asked: build with `deploy.ps1`; pack with `lab\Update-LabPayload.ps1` after restoring `ready`; in the VM, in an admin PowerShell: `$d=(Get-Volume -FileSystemLabel BSLAB).DriveLetter; robocopy ${d}:\dist C:\blackshard-dist /MIR /NJH /NJS /NFL /NDL; cd C:\blackshard-dist; attrib -r *; .\enable-test-signing.ps1 -SkipBootConfiguration; .\install.ps1 -AllowUnsigned; Restart-Computer`; open blackshard, wait for green and definitions, check the counters, then retake `ready` (rename the old one to `ready-old`). Elevated vmconnect blocks automated input, so the owner does the in-VM steps.
 - The removed runbooks are in git history: `git show 9a137ba:FILMING.md`, `git show 9a137ba:lab/README.md`, `git show 9a137ba:GAUNTLET.md`.
 
+### Rebuilding the filming VM from nothing: one script
+If the VM is lost, on any Windows 10/11 Pro PC with virtualization on, in an elevated PowerShell:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force; irm https://raw.githubusercontent.com/carl0srmz/blackshard/main/lab/Build-FilmingLab.ps1 -OutFile $env:TEMP\Build-FilmingLab.ps1; & $env:TEMP\Build-FilmingLab.ps1
+```
+
+From a checkout it is just `lab\Build-FilmingLab.ps1`. It clones the repo if needed, installs Git, Rust and the Visual Studio C++ build tools with winget, enables Hyper-V (one restart after a 60 second warning, then it resumes when you sign in), finds a Windows 10 ISO (or downloads Microsoft's 90-day Enterprise evaluation ISO), builds `dist\`, creates the VM, waits for the unattended install, turns Defender off, installs blackshard, waits for the driver and definitions, checks the network walls and takes the `base` checkpoint. Copy `Win10_22H2_English_x64.iso` (SHA-256 `f41ba37aa02dcb552dc61cef5c644e55b5d35a8ebdfac346e70f80321343b506`) to the new PC first to avoid the 90-day limit.
+
+You do three things by hand: sign in once after the Hyper-V restart, click Tamper Protection off in the VM when the script says so (Windows only lets a person do it), and bring in the samples (never automated): in the VM `F:\guest\Get-GauntletSamples.ps1`, then unzip. Then `lab\Build-FilmingLab.ps1 -Finish` isolates the VM, proves it, and takes `ready`.
+
+Written on 5 December without a way to run it end to end: the first real run may need small fixes. It is safe to re-run (every stage checks the real state), logs go to `lab\state\build-*.log`, and `-Rebuild` forces a fresh `dist\`. PowerShell Direct (`Invoke-Command -VMName`) is how the host talks to the guest; if it refuses admin-only commands, that is the first thing to look at.
+
 ## Setting up on a new PC
 - Git, GitHub CLI, the Rust toolchain from `rust-toolchain.toml` plus the `i686-pc-windows-msvc` target, Visual Studio 2022 Build Tools (C++), Python 3.12. `build-driver.ps1` fetches the WDK package itself if no WDK is installed.
 - Keep plenty of disk free: build output grows past 80 GB across worktrees; `cargo clean` is safe.
